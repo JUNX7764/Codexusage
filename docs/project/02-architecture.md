@@ -1,6 +1,6 @@
 # CodexUsage 当前架构概览
 
-> 状态：当前架构摘要。最后核对：2026-11-25。
+> 状态：当前架构摘要。最后核对：2026-12-12。
 > 本文解释模块和边界，不复制函数级规格；具体行为以源码和测试为准。
 
 ## 1. 应用形态
@@ -18,6 +18,8 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | 模块 | 当前职责 |
 |---|---|
 | `CodexAuth` | 读取 Codex CLI 登录态；401 续期时合并并原子写回 `auth.json` |
+| `CredentialStore`（`CodexAuthFileStore` / `ManagedAccountHandle`） | 401 续期读写的凭据存储抽象：CLI 凭据文件（CLI 轮换优先）与托管账号（唯一写者）共用同一套续期与隔离检查 |
+| `ManagedAccountStore` / `AccountLogin` / `AccountMenuEntry` | 托管账号凭据存储、App 内 OAuth 登录（PKCE + loopback 回调）与账号菜单行标题 |
 | `Fetcher` | 额度、重置卡、重置卡使用和 OAuth 请求 |
 | `TokenScanner` | 增量读取 Codex JSONL / zstd 会话并统计模型用量 |
 | `ExternalTokenScanner` | 只读扫描 Proma、Claude Code 和 Hermes，并从去重后的缓存归属工具 |
@@ -32,7 +34,7 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `UpdateChecker` | 检查 GitHub Release 及更新资产 |
 | `UpdateProgressController` | 启动后台更新并恢复、展示进度 |
 | `UsagePanelController` | 原生 `NSPopover`、面板布局、悬停展开与交互 |
-| `AppDelegate` | 系统生命周期（休眠/唤醒暂停与恢复、`NWPathMonitor` 网络恢复、退出前排空写盘）、刷新调度、账户隔离、LaunchAgent 自启和状态聚合 |
+| `AppDelegate` | 系统生命周期（休眠/唤醒暂停与恢复、`NWPathMonitor` 网络恢复、退出前排空写盘）、刷新调度、账户隔离、当前账号解析与切换、LaunchAgent 自启和状态聚合 |
 | `CodexOfflineRegression` | 使用临时目录和假数据的离线自检 |
 
 主入口保留 top-level 形式；构建时在独立临时目录创建合法 `main.swift`，同 `Sources/` 编译。
@@ -41,7 +43,7 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 
 ### 额度与重置卡
 
-`~/.codex/auth.json` → 内存中的认证快照 → OpenAI 请求 → 账户与请求代际校验 → UI 和诊断状态。
+当前显示账号的凭据（`~/.codex/auth.json` 或 App 托管账号存储）→ 内存中的认证快照 → OpenAI 请求 → 账户与请求代际校验 → UI 和诊断状态。切换账号只改变本应用读取哪份凭据，不改写 Codex CLI 的登录态；详见 [18 号文档](18-account-switcher.md)。
 
 本次有效 7d 响应另经代际校验进入周期协调器，不新增额度请求；历史按稳定账户哈希隔离，预览不创建真实仓库。
 

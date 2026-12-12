@@ -1,7 +1,7 @@
 # CodexUsage 开发说明
 
 > **当前工程事实源**。构建、测试、发布或权限行为发生变化时，应在同一个提交中更新本文。
-> 最后核对：2026-11-21。
+> 最后核对：2026-12-12。
 
 ## 文档入口与效力
 
@@ -31,7 +31,8 @@
 ## 调试与自检
 
 ```bash
-# 离线自检：只用临时目录和假凭据，不读真实 Codex 凭据、不联网
+# 离线自检：只用临时目录和假凭据，不读真实 Codex 凭据、不访问外网
+# （账号切换用例会在 127.0.0.1 的临时端口起一次回调监听）
 ./CodexUsage.app/Contents/MacOS/CodexUsage --self-test
 
 # 周期状态机／仓库／协调器：仅使用假账号和临时目录
@@ -43,7 +44,8 @@ python3 -m unittest discover -s tests -p '*_test.py'
 # Shell 语法检查
 bash -n build.sh scripts/update.sh scripts/release.sh
 
-# 真实自检：读取本机凭据、联网拉一次数据后退出；不属于离线测试
+# 真实自检：读取本机凭据、联网拉一次数据后退出；不属于离线测试。跟随当前显示的账号
+# （输出首行 account source 为 cli 或 managed）
 ./CodexUsage.app/Contents/MacOS/CodexUsage --once
 ```
 
@@ -73,7 +75,13 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-quota-history
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-dark --visual-preview-quota-history=25
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-narrow --visual-preview-quota-history=25 --visual-preview-events
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-account-switcher
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-account-switcher-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-account-switcher-click-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-account-switcher-menu --visual-preview-output=/tmp/codex-menu.png
 ```
+
+`--visual-preview-account-switcher` 注入固定的账号夹具（Codex CLI 当前账号、一个托管账号、一个续期失效账号），不读生产账号存储也不读 `~/.codex`。`-test` 变体检查菜单结构、勾选态、高亮联动与动作接线，并经真实动作链切换两次后断言页头邮箱跟随、续期失效行不可选，失败输出 `CodexUsage account switcher test: FAIL: <项>`。`-click-test` 变体用 CGEvent 在真实弹出的菜单上做真实鼠标点击并断言切换生效（合成事件会移动真实光标，结束时移回原位）。`-menu` 变体真实弹出菜单并按屏幕区域截三张图（`-default`、`-row-highlight`、`-add-highlight`，后两张是真实鼠标悬停）；两者都需要真实 GUI 会话，逐个运行且期间不要移动鼠标或点击，面板被外部点击关掉时以非零码退出。账号行必须是标准菜单项（实测 macOS 27：挂自定义视图后系统不画悬停高亮、真实点击不触发 action）。
 
 面板截图与事件回归：
 
@@ -96,6 +104,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 | `Sources/PanelVisuals.swift` / `DeltaChip.swift` / `AnimatedTokenValue.swift` | 柱形与额度槽几何、环比胶囊、每日数值过渡的纯状态 |
 | `Sources/PanelCustomization.swift` | 卡片布局模型（显隐/顺序，JSON 持久化）与原位卡片设置页 |
 | `Sources/PanelHover.swift` | 悬停显示状态面板的几何/时序纯逻辑、偏好与开合控制器（移植自 GlmUsage） |
+| `Sources/AccountSwitcher.swift` | 账号切换：托管账号凭据存储、App 内 OAuth 登录与 loopback 回调监听、账号菜单行模型与标题排布 |
 | `Sources/UsageAttribution.swift` / `UsageComparison.swift` | 来源归属及比较计算 |
 | `vendor/zstddeclib.c` | 上游 zstd v1.5.7 单文件解码源，许可见 `vendor/zstd-LICENSE` |
 | `vendor/zstd_bridge.c` / `.h` | zstd 解码的 C 桥接层 |
@@ -127,6 +136,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 开机自启默认开启：无显式关闭记录（偏好键 `launchAtLogin.enabled`）且 LaunchAgent plist 缺失时，真实启动路径自动安装（Translocation 下静默跳过、写失败仅记日志）；显式关闭写偏好阻止下次自动装回。开关在面板 ⚙ 设置菜单（唯一入口，状态源 `model.loginItem`，preview 基线 .on，不触真实文件；底部 checkbox 已移除）；`update.sh` 继续以 plist 存在与否为自启偏好信号，模板由 `AppDelegate.launchAgentPlistContent(label:executablePath:)` 统一生成（self-test 断言其契约）。
 
 设置菜单（右上角 ⚙ 齿轮按钮）为三段式：「外观与布局」（卡片显示与排序、背景样式子菜单标题携带当前态）／「通用设置」（悬停自动展开、开机自启）／「退出 CodexUsage」（⌘Q）。底栏退出按钮已移除，退出仅存设置菜单；面板窗口内的 ⌘Q 由内容根视图 `PanelRootView.performKeyEquivalent` 兜底转交退出。底栏单行：版本胶囊（pillNeutral 样式，`CodexRole.footer.version`，有新版本时右上角亮 accent 圆点）＋更新时间（成功「HH:mm 更新」；7 天窗口失败/过期时红字「刷新失败」，tooltip 保留最后成功时间原文）＋「数据刷新」pill（`.subtleAccent`，⌘R 经 `makeActionButton` 从 menu item 透传修饰键）。手动刷新在飞位 `manualRefreshInFlight` 仅手动置位（排队等待在飞自动刷新也计在飞），自动轮询不置位，50s 兜底强制清位；闸门真正释放才清位。刷新 pill 的 icon 以 `NSTextAttachment` 合入 attributed title（不走 `imagePosition` 默认排布），宽度按合成串实测 + 相等约束保证左右边距对称；`--visual-preview-quit-hover` 预览旗标已随退出按钮移除，底栏回归走 `verifyFooterChromeForPreview`。
+
+账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号的额度摘要只在 5 分钟慢速档查询，不进面板、不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
 
 更新脚本接收已确认的 Release 标签和正在运行的应用路径，校验包身份、构建版本和实际安装版本后仅处理目标进程。离线脚本测试使用临时应用、伪造进程和网络命令，**不能替代真实安装环境中的更新、回滚和面板点击验收**。
 

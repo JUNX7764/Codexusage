@@ -149,6 +149,8 @@ enum TiboFreshness {
 // 凭证红线：access_token / refresh_token / id_token 只存在于内存，绝不写入日志、
 //   status.json、scan-state.json 或提交；~/.codex/ 只读，唯一例外是 401 刷新成功后
 //   经 AtomicJSONFile 原子合并写回 auth.json 本身（Codex CLI 轮换优先）。
+//   App 内登录的托管账号是第二处凭据落点（Sources/AccountSwitcher.swift 的托管存储，0600），
+//   绝不写入 ~/.codex/；账号切换只改本应用读哪份凭据。
 
 // MARK: - Codex CLI 凭证读取（只读 ~/.codex/auth.json）
 //
@@ -294,11 +296,54 @@ enum CodexAuth {
     }
 
     /// JWT payload claim "https://api.openai.com/profile".email（解码复用 jwtPayload）
-    private static func jwtEmail(_ jwt: String) -> String? {
+    static func jwtEmail(_ jwt: String?) -> String? {
         let obj = jwtPayload(jwt)
         let profile = obj["https://api.openai.com/profile"] as? [String: Any]
         guard let email = (profile?["email"] as? String) ?? (obj["email"] as? String), !email.isEmpty else { return nil }
         return email
+    }
+
+    /// 工作区标识 claim：授权码换到的 token 不带 account_id 字段，与 Codex CLI 一样从 id_token 解出
+    static func chatgptAccountID(idToken: String?, accessToken: String?) -> String? {
+        for jwt in [idToken, accessToken] {
+            let auth = jwtPayload(jwt)["https://api.openai.com/auth"] as? [String: Any]
+            if let id = auth?["chatgpt_account_id"] as? String, !id.isEmpty { return id }
+        }
+        return nil
+    }
+}
+
+/// 401 兜底刷新读写的凭据存储。~/.codex/auth.json 与 Codex CLI 共享（轮换以 CLI 优先、
+/// CAS 合并写回）；App 托管账号是唯一写者。两种存储共用同一套刷新与账号隔离检查。
+protocol CredentialStore {
+    var readFailureMessage: String { get }
+    var writeFailureMessage: String { get }
+    /// 存储上的最新快照；读不到返回 nil
+    func load() -> CodexAuth.Snapshot?
+    /// 先与存储最新值比对再写入轮换结果，返回 (存储当前 accessToken, 是否由本次写入)
+    func commitRotated(expected: CodexAuth.Tokens, accessToken: String, refreshToken: String?, idToken: String?)
+        throws -> (access: String, wrote: Bool)
+    /// 续期被服务端明确拒绝（refresh token 已失效）。默认无操作
+    func refreshRejectedPermanently()
+}
+
+extension CredentialStore {
+    func refreshRejectedPermanently() {}
+}
+
+/// ~/.codex/auth.json（Codex CLI 登录态）
+struct CodexAuthFileStore: CredentialStore {
+    let path: String
+    init(path: String = CodexAuth.authPath) {
+        self.path = path
+    }
+    let readFailureMessage = "auth.json 读取失败"
+    let writeFailureMessage = "写回 auth.json 失败"
+    func load() -> CodexAuth.Snapshot? { CodexAuth.load(at: path) }
+    func commitRotated(expected: CodexAuth.Tokens, accessToken: String, refreshToken: String?, idToken: String?)
+        throws -> (access: String, wrote: Bool) {
+        try CodexAuth.writeBack(at: path, expected: expected, accessToken: accessToken,
+                                refreshToken: refreshToken, idToken: idToken)
     }
 }
 
@@ -310,6 +355,34 @@ struct QuotaWindow {
     var reset: Date?
 }
 
+/// 解析器不建模的额度窗口（实测：Free 套餐为 30 天窗口）：保留原始时长，标签由时长推导
+struct OtherQuotaWindow: Equatable {
+    var seconds: Double
+    var usedPercent: Double
+    var reset: Date?
+
+    private static let units: [(seconds: Double, name: String, bar: String, row: String)] = [
+        (86_400, "天", "D", "d"), (3_600, "小时", "H", "h"), (60, "分钟", "M", "m"), (1, "秒", "S", "s")
+    ]
+    /// 时长落在某个单位的整数倍上（容差半秒）才给标签，否则按未知处理
+    private static func unit(_ seconds: Double) -> (value: Int, name: String, bar: String, row: String)? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        for unit in units {
+            let count = seconds / unit.seconds
+            if count >= 1, abs(count - count.rounded()) * unit.seconds <= 0.5 {
+                return (Int(count.rounded()), unit.name, unit.bar, unit.row)
+            }
+        }
+        return nil
+    }
+    /// 面板行标题：「30 天窗口」
+    var title: String { Self.unit(seconds).map { "\($0.value) \($0.name)窗口" } ?? "额度窗口" }
+    /// 菜单栏标签：「30D」
+    var barLabel: String { Self.unit(seconds).map { "\($0.value)\($0.bar)" } ?? "额度" }
+    /// 账号行标签：「30d」
+    var rowLabel: String { Self.unit(seconds).map { "\($0.value)\($0.row)" } ?? "额度" }
+}
+
 /// fetchQuota 的一次结果（error 非 nil 表示本次失败，UI 保留旧数据并标注）
 struct QuotaData {
     var fiveHourNotApplicable = false
@@ -317,6 +390,7 @@ struct QuotaData {
     var sevenDayUnavailable = false
     var fiveHour: QuotaWindow?
     var sevenDay: QuotaWindow?
+    var otherWindow: OtherQuotaWindow?
     var planType: String?
     var resetCredits: Int?
     var email: String?
@@ -374,6 +448,7 @@ struct UsageData {
     var sevenDayUnavailable = false
     var fiveHour: QuotaWindow?
     var sevenDay: QuotaWindow?
+    var otherWindow: OtherQuotaWindow?
     var planType: String?
     var resetCredits: Int?          // wham/usage 的 available_count（明细失败时的兜底汇总）
     var resetCards: [ResetCard]?    // 明细端点的有效卡列表（nil = 未获取或本次失败）
@@ -406,7 +481,7 @@ enum AccountIsolation {
     static func clear(_ usage: inout UsageData) {
         usage.fiveHourNotApplicable = false
         usage.fiveHourUnavailable = false; usage.sevenDayUnavailable = false
-        usage.fiveHour = nil; usage.sevenDay = nil; usage.planType = nil
+        usage.fiveHour = nil; usage.sevenDay = nil; usage.otherWindow = nil; usage.planType = nil
         usage.resetCredits = nil; usage.resetCards = nil; usage.email = nil
         usage.quotaError = nil; usage.fiveHourError = nil; usage.sevenDayError = nil
         usage.resetCardsError = nil
@@ -415,6 +490,14 @@ enum AccountIsolation {
     static func accepts(capturedGeneration: Int, currentGeneration: Int,
                         capturedIdentity: String?, currentIdentity: String?) -> Bool {
         capturedGeneration == currentGeneration && capturedIdentity == currentIdentity
+    }
+
+    /// 当前账号是否发生变化；变化时推进代次——此前发出的请求回调经 accepts 一律被拒绝
+    static func reconcile(identity: String?, current: inout String?, generation: inout Int) -> Bool {
+        guard identity != current else { return false }
+        current = identity
+        generation += 1
+        return true
     }
 }
 
@@ -561,7 +644,7 @@ enum Fetcher {
     }
 
     static func fetchQuota(auth: CodexAuth.Snapshot? = CodexAuth.load(),
-                           authPath: String = CodexAuth.authPath,
+                           store: CredentialStore? = nil,
                            configuration: URLSessionConfiguration? = nil,
                            completion: @escaping (QuotaData) -> Void) {
         guard let auth = auth else {
@@ -572,10 +655,12 @@ enum Fetcher {
             completion(e)
             return
         }
+        // store 决定 401 时读写哪份凭据：默认 ~/.codex/auth.json；托管账号传自己的句柄
+        let store = store ?? CodexAuthFileStore()
         requestUsage(usageURL, token: auth.tokens.accessToken, accountID: auth.tokens.accountID,
                      configuration: configuration) { obj, status, netErr in
             if status == 401 {
-                attemptRefresh(auth: auth, authPath: authPath, configuration: configuration) { fresh, refreshErr in
+                attemptRefresh(auth: auth, store: store, configuration: configuration) { fresh, refreshErr in
                     guard refreshErr == nil, let fresh = fresh else {
                         var e = QuotaData(email: auth.tokens.email)
                         e.error = refreshErr.map { "HTTP 401（\($0)）" }
@@ -650,12 +735,14 @@ enum Fetcher {
     }
 
     /// 401 兜底刷新。成功返回最新快照与 nil 错误，失败返回原因（绝不包含任何 token 值）。
+    /// store 决定读写对象：~/.codex/auth.json（Codex CLI 轮换优先）或 App 托管账号（唯一写者）；
+    /// 轮换检查、冷却与账号隔离断言对两者一致。
     private static func attemptRefresh(auth: CodexAuth.Snapshot,
-                                       authPath: String = CodexAuth.authPath,
+                                       store: CredentialStore,
                                        configuration: URLSessionConfiguration? = nil,
                                        completion: @escaping (CodexAuth.Snapshot?, String?) -> Void) {
-        guard let current = CodexAuth.load(at: authPath) else {
-            completion(nil, "auth.json 读取失败"); return
+        guard let current = store.load() else {
+            completion(nil, store.readFailureMessage); return
         }
         let oldID = CodexAuth.identity(auth)
         let isStable = oldID?.hasPrefix("account:") == true
@@ -706,16 +793,17 @@ enum Fetcher {
             guard err == nil, status == 200, let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let access = obj["access_token"] as? String, !access.isEmpty else {
+                if refreshRejectedPermanently(status: status, data: data) { store.refreshRejectedPermanently() }
                 completion(nil, err ?? "刷新请求 HTTP \(status)")
                 return
             }
             do {
-                let write = try CodexAuth.writeBack(at: authPath, expected: current.tokens, accessToken: access,
+                let write = try store.commitRotated(expected: current.tokens, accessToken: access,
                     refreshToken: obj["refresh_token"] as? String, idToken: obj["id_token"] as? String)
                 if write.wrote { NSLog("[CodexUsage] OAuth credentials atomically updated") }
-                else { NSLog("[CodexUsage] Codex CLI changed credentials during refresh; kept latest auth.json") }
-                guard let fresh = CodexAuth.load(at: authPath) else {
-                    completion(nil, "刷新后无可用凭证"); return
+                else { NSLog("[CodexUsage] credentials changed during refresh; kept the latest stored value") }
+                guard let fresh = store.load() else {
+                    completion(nil, store.readFailureMessage); return
                 }
                 if isStable {
                     guard CodexAuth.identity(fresh) == oldID else {
@@ -729,8 +817,37 @@ enum Fetcher {
                 completion(fresh, nil)
             } catch {
                 NSLog("[CodexUsage] OAuth credential write failed: %@", error.localizedDescription)
-                completion(nil, "写回 auth.json 失败")
+                completion(nil, store.writeFailureMessage)
             }
+        }
+    }
+
+    /// 续期被明确拒绝且不可恢复（refresh token 已轮换、过期或吊销）。网络错误、限流、
+    /// 服务端 5xx 都不算——那些下次还能续。
+    static func refreshRejectedPermanently(status: Int, data: Data?) -> Bool {
+        guard status == 400 || status == 401 || status == 403,
+              let data = data,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (obj["error"] as? String)?.lowercased() == "invalid_grant"
+    }
+
+    /// App 内登录：授权码换 token（PKCE）。与 401 刷新同一端点、同一 bounded session。
+    static func exchangeLoginCode(_ request: URLRequest?, configuration: URLSessionConfiguration? = nil,
+                                  completion: @escaping (CodexAuth.Tokens?, String?) -> Void) {
+        guard let request = request else { completion(nil, "bad url"); return }
+        perform(request, configuration: configuration) { data, http, err in
+            let status = http?.statusCode ?? 0
+            guard err == nil, status == 200, let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let access = obj["access_token"] as? String, !access.isEmpty else {
+                completion(nil, err ?? "登录请求 HTTP \(status)")
+                return
+            }
+            let idToken = obj["id_token"] as? String
+            completion(CodexAuth.Tokens(accessToken: access,
+                refreshToken: obj["refresh_token"] as? String, idToken: idToken,
+                email: CodexAuth.jwtEmail(idToken),
+                accountID: CodexAuth.chatgptAccountID(idToken: idToken, accessToken: access)), nil)
         }
     }
 
@@ -745,6 +862,10 @@ enum Fetcher {
         var errors = ["5h": "暂未提供", "7d": "暂未提供"]
         var sawFiveHourField = false
         var sawSevenDayField = false
+        // 时长不在 5h/7d 范围、但用量有效的窗口（如 Free 套餐的 30 天）；已知窗口存在时它仍按未知报错
+        var unknownWindow: OtherQuotaWindow?
+        // 已知窗口自身解析失败（非数值时长、用量越界等）：这类响应不能被下面的其它窗口兜底掩盖
+        var malformed = false
 
         // 旧格式（当前实际返回）：rate_limit.primary_window → 5h，secondary_window → 7d，
         // used_percent 直接是已用百分比；limit_window_seconds 用于校验窗口类型
@@ -754,6 +875,7 @@ enum Fetcher {
                 var code = fallback
                 if let rawSeconds = nonNull(w["limit_window_seconds"]) {
                     guard let seconds = CodexNumber.finite(rawSeconds) else {
+                        malformed = true
                         errors[fallback] = "invalid \(fallback.uppercased()) window duration"
                         if fallback == "5h" { sawFiveHourField = true } else { sawSevenDayField = true }
                         continue
@@ -761,6 +883,9 @@ enum Fetcher {
                     if abs(seconds - 18000) <= 60 { code = "5h" }
                     else if abs(seconds - 604800) <= 3600 { code = "7d" }
                     else {
+                        if unknownWindow == nil, let used = CodexNumber.finite(w["used_percent"]), (0...100).contains(used) {
+                            unknownWindow = OtherQuotaWindow(seconds: seconds, usedPercent: used, reset: resetDate(w, now: now))
+                        }
                         errors[fallback] = "invalid \(fallback.uppercased()) window duration"
                         if fallback == "5h" { sawFiveHourField = true } else { sawSevenDayField = true }
                         continue
@@ -771,6 +896,7 @@ enum Fetcher {
                     byCode[code] = (used, resetDate(w, now: now))
                     errors[code] = ""
                 } else {
+                    malformed = true
                     errors[code] = "invalid \(code.uppercased()) used_percent"
                 }
             }
@@ -783,6 +909,7 @@ enum Fetcher {
                 if code == "5h" { sawFiveHourField = true } else { sawSevenDayField = true }
                 guard let used = CodexNumber.finite(e["used"]), used >= 0,
                       let limit = CodexNumber.finite(e["limit"]), limit > 0 else {
+                    malformed = true
                     if byCode[code] == nil { errors[code] = "invalid \(code.uppercased()) used/limit" }
                     continue
                 }
@@ -814,6 +941,15 @@ enum Fetcher {
         else { out.sevenDayError = errors["7d"] }
         if out.fiveHour == nil && out.sevenDay == nil {
             out.error = [out.fiveHourError, out.sevenDayError].compactMap { $0 }.joined(separator: "; ")
+        }
+        // 整个响应没有 5h/7d 窗口、也没有任何解析错误，只有一个其它时长的有效窗口（实测：Free 套餐 30 天）：
+        // 按该窗口展示，5h/7d 两个槽位按「此套餐不提供」处理，不算解析失败
+        if byCode.isEmpty, !malformed, let unknown = unknownWindow {
+            out.otherWindow = unknown
+            out.fiveHourNotApplicable = true
+            out.fiveHourUnavailable = false
+            out.sevenDayUnavailable = false
+            out.fiveHourError = nil; out.sevenDayError = nil; out.error = nil
         }
         return out
     }
@@ -3726,18 +3862,56 @@ private final class PlanBadgeLabel: NSTextField {
 }
 
 final class PanelHeaderView: NSView {
-    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil) {
+    /// accountTarget/accountAction：左上角图标是「切换账号」入口（点击弹出账号菜单）；两者缺一时退回静态图标
+    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil,
+         accountTarget: AnyObject? = nil, accountAction: Selector? = nil) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 12)
-        let icon = NSImageView(image: NSApp.applicationIconImage)
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.setAccessibilityElement(false)
-        NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 32),
-            icon.heightAnchor.constraint(equalToConstant: 32)
-        ])
-        row.addArrangedSubview(icon)
+        if let accountTarget, let accountAction {
+            // 图标 28pt + 右侧下拉箭头；按钮高仍为 32（页头几何不变），四周余量留给 hover 底色（与 ⚙ 同款 8% 灰底）
+            let account = PanelActionButton(frame: .zero)
+            account.style = .plain
+            account.target = accountTarget
+            account.action = accountAction
+            account.translatesAutoresizingMaskIntoConstraints = false
+            account.wantsLayer = true
+            account.layer?.cornerRadius = 9
+            account.isBordered = false
+            account.focusRingType = .none
+            // 按钮内容全是子视图：必须清掉 NSButton 的默认标题「Button」，否则它会画在图标上
+            account.title = ""
+            account.toolTip = "切换账号"
+            account.setAccessibilityLabel("切换账号")
+            account.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            account.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            let icon = NSImageView(image: NSApp.applicationIconImage)
+            icon.imageScaling = .scaleProportionallyDown
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.setAccessibilityElement(false)
+            let chevron = PanelUI.symbol("chevron.down", size: 9, color: .tertiaryLabelColor)
+            account.addSubview(icon)
+            account.addSubview(chevron)
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 28),
+                icon.heightAnchor.constraint(equalToConstant: 28),
+                icon.leadingAnchor.constraint(equalTo: account.leadingAnchor, constant: 3),
+                icon.centerYAnchor.constraint(equalTo: account.centerYAnchor),
+                chevron.leadingAnchor.constraint(greaterThanOrEqualTo: icon.trailingAnchor, constant: 2),
+                chevron.centerXAnchor.constraint(equalTo: account.trailingAnchor, constant: -5),
+                chevron.centerYAnchor.constraint(equalTo: account.centerYAnchor, constant: 1)
+            ])
+            row.addArrangedSubview(account)
+        } else {
+            let icon = NSImageView(image: NSApp.applicationIconImage)
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.setAccessibilityElement(false)
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 32),
+                icon.heightAnchor.constraint(equalToConstant: 32)
+            ])
+            row.addArrangedSubview(icon)
+        }
         let titles = PanelUI.stack(spacing: 2)
         titles.alignment = .leading
         let titleRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 7)
@@ -4075,9 +4249,17 @@ private final class ToolPeriodButton: NSButton {
 /// 面板预览／事件回归共用的子视图枚举（含自身）
 private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants($0) } }
 
-final class UsagePanelController: NSObject, NSPopoverDelegate {
+final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     var onCheckUpdate: (() -> Void)?
     var onConfirmUpdate: ((String, String) -> Void)?
+    // 账号切换（页头图标菜单）的接线：动作与数据都回到 AppDelegate，面板只负责菜单本身
+    var onSelectAccount: ((AccountSource) -> Void)?
+    var onAddAccount: (() -> Void)?
+    var onRemoveAccount: ((String) -> Void)?
+    /// 账号行数据源：每次打开菜单时取最新值（账号列表与额度摘要不进 UsagePanelModel 的增量刷新）
+    var accountRows: (() -> [AccountRowModel])?
+    /// 「添加账号…」是否进行中（浏览器登录尚未回调）
+    var accountLoginActive: (() -> Bool)?
     private var updateConfirmation: (tag: String, notes: String)?
     private var backgroundStyle = PanelBackgroundStyle.parse(UserDefaults.standard.string(forKey: PanelBackgroundStyle.defaultsKey))
     private var workspaceObserver: NSObjectProtocol?
@@ -4391,7 +4573,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         clear(container: headerContainer)
         clear(container: footerContainer)
 
-        let header = PanelHeaderView(model: model, settingsTarget: self, settingsAction: #selector(showPanelSettingsMenu(_:)))
+        let header = PanelHeaderView(model: model, settingsTarget: self, settingsAction: #selector(showPanelSettingsMenu(_:)),
+                                     accountTarget: self, accountAction: #selector(showAccountSwitcherMenu(_:)))
         let headerLine = PanelUI.separator()
         headerContainer.addSubview(header)
         headerContainer.addSubview(headerLine)
@@ -4581,13 +4764,287 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return menu
     }
 
+    /// ⚙ 设置菜单：右缘对齐按钮、在其下方 6pt
     @objc private func showPanelSettingsMenu(_ sender: NSButton) {
-        let menu = makePanelSettingsMenu()
-        // 菜单跟踪会抢走 transient Popover 的 key；沿用背景菜单的做法先摘监控，结束后恢复。
+        popUpMenu(makePanelSettingsMenu(), at: NSPoint(x: sender.bounds.maxX, y: -6), in: sender)
+    }
+
+    // MARK: 账号切换菜单（页头图标）
+
+    /// 账号行 + 「添加账号…」+「移除账号…」（子菜单逐个列出托管账号）。
+    /// 账号行是标准菜单项：点击、悬停高亮、键盘选择与 VoiceOver 都是系统原生行为；当前账号带 state。
+    /// 右对齐的额度摘要用右对齐制表位实现（位置 = 内容宽）。菜单里有子菜单项（「移除账号…」）时，
+    /// 系统会在所有项右侧预留箭头列（实测 macOS 27 为 33pt），摘要与菜单右缘因此隔一个箭头列。
+    func makeAccountSwitcherMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.showsStateColumn = true
+        menu.delegate = self
+        let metrics = AccountMenuMetrics.current
+        let rows = accountRows?() ?? []
+        let content = AccountMenuLayout.contentWidth(for: rows, metrics: metrics)
+        menu.minimumWidth = content
+        for row in rows {
+            let entry = AccountMenuEntry(row: row, contentWidth: content)
+            let item = NSMenuItem(title: row.accessibilityTitle, action: #selector(selectAccountMenuRow(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = row.isCurrent ? .on : .off
+            item.representedObject = entry
+            item.attributedTitle = entry.normal
+            // 设置 attributedTitle 会把 title 覆盖为它的纯文本，完整描述（含「当前显示」等）改由辅助功能帮助承载
+            item.setAccessibilityHelp(row.accessibilityTitle)
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let add = NSMenuItem(title: "添加账号…", action: #selector(addAccountMenuAction), keyEquivalent: "")
+        add.target = self
+        add.isEnabled = !(accountLoginActive?() ?? false)
+        menu.addItem(add)
+        let removable = rows.filter {
+            if case .managed = $0.source { return true }
+            return false
+        }
+        if !removable.isEmpty {
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for row in removable {
+                let item = NSMenuItem(title: row.title, action: #selector(removeAccountMenuRow(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = row.source.encoded
+                submenu.addItem(item)
+            }
+            let remove = NSMenuItem(title: "移除账号…", action: nil, keyEquivalent: "")
+            remove.submenu = submenu
+            menu.addItem(remove)
+        }
+        return menu
+    }
+
+    @objc private func showAccountSwitcherMenu(_ sender: NSButton) {
+        // 左缘对齐页头图标、在其下方 6pt
+        popUpMenu(makeAccountSwitcherMenu(), at: NSPoint(x: sender.bounds.minX, y: -6), in: sender)
+    }
+
+    @objc private func selectAccountMenuRow(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? AccountMenuEntry else { return }
+        onSelectAccount?(entry.row.source)
+    }
+
+    @objc private func addAccountMenuAction() { onAddAccount?() }
+
+    @objc private func removeAccountMenuRow(_ sender: NSMenuItem) {
+        guard let encoded = sender.representedObject as? String,
+              case .managed(let key) = AccountSource(encoded: encoded) else { return }
+        onRemoveAccount?(key)
+    }
+
+    /// 标准菜单项带自定义着色的标题时，系统高亮不会把它换成高亮文字色：这里在两份标题间替换
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        for entry in menu.items {
+            guard let account = entry.representedObject as? AccountMenuEntry else { continue }
+            entry.attributedTitle = entry === item ? account.highlighted : account.normal
+        }
+    }
+
+    /// 弹出菜单并等它关闭（⚙ 设置菜单与账号切换菜单共用）。菜单跟踪会抢走 transient Popover 的 key：
+    /// 先摘事件监控，结束后恢复。
+    func popUpMenu(_ menu: NSMenu, at point: NSPoint, in sender: NSButton) {
+        // 锚点已不在窗口里（面板刚被关掉）时 popUp 会抛异常：直接不弹
+        guard sender.window != nil else { return }
         let hadMonitors = localMonitor != nil || globalMonitor != nil
         if hadMonitors { removeMonitors() }
-        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX, y: -6), in: sender)
+        menu.popUp(positioning: nil, at: point, in: sender)
         if hadMonitors && isOpen { installMonitors() }
+    }
+
+    /// 页头里的「切换账号」图标按钮（账号菜单回归与截图的入口）
+    func accountMenuButtonForPreview() -> NSButton? {
+        descendants(contentController.view).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "切换账号" }
+    }
+
+    /// 页头里的文字（回归断言：切换账号后邮箱跟着变）
+    func headerTextsForPreview() -> [String] {
+        descendants(headerContainer).compactMap { ($0 as? NSTextField)?.stringValue }
+    }
+
+    /// 触发账号菜单第 index 行的动作（经控制器回调到 AppDelegate，与真实点击同一条链）
+    func activateAccountRowForPreview(index: Int) -> Bool {
+        let items = makeAccountSwitcherMenu().items.filter { $0.representedObject is AccountMenuEntry }
+        guard items.indices.contains(index) else { return false }
+        return NSApp.sendAction(items[index].action!, to: items[index].target, from: items[index])
+    }
+
+    /// 账号菜单结构的离线回归：行序与勾选态、菜单宽与制表位、高亮联动、动作接线、底部项。
+    /// 返回 nil 表示通过，否则是第一处不符的描述。
+    func verifyAccountSwitcherForPreview(expectedTitles: [String], currentIndex: Int) -> String? {
+        func check(_ ok: Bool, _ what: String) -> String? { ok ? nil : what }
+        // 页头图标按钮直连控制器的菜单入口
+        guard let button = accountMenuButtonForPreview() else { return "account button missing" }
+        if let miss = check(button.target === self && button.action == #selector(showAccountSwitcherMenu(_:))
+                            && button.toolTip == "切换账号" && button.title.isEmpty, "account button wiring") { return miss }
+        let rows = accountRows?() ?? []
+        let managed = rows.filter { if case .managed = $0.source { return true } else { return false } }
+        let menu = makeAccountSwitcherMenu()
+        let metrics = AccountMenuMetrics.current
+        let rowItems = menu.items.filter { $0.representedObject is AccountMenuEntry }
+        if let miss = check(rowItems.count == expectedTitles.count && rowItems.count == rows.count,
+                            "row count \(rowItems.count)/\(rows.count) of \(menu.items.count) items") { return miss }
+        // 标题内容区宽 = 内容宽；菜单实际宽 = 内容宽 + 标题起点 + 右边距，摘要右缘落在右边距上
+        // 标题内容区宽 = 内容宽 = 制表位位置
+        let content = AccountMenuLayout.contentWidth(for: rows, metrics: metrics)
+        if let miss = check(menu.minimumWidth == content
+                            && content >= AccountMenuLayout.minWidth - metrics.titleX - metrics.trailingInset
+                            && content <= AccountMenuLayout.maxWidth - metrics.titleX - metrics.trailingInset,
+                            "menu content width \(menu.minimumWidth)") { return miss }
+        for (index, item) in rowItems.enumerated() {
+            guard let entry = item.representedObject as? AccountMenuEntry else { return "row \(index) entry" }
+            let ok = entry.row == rows[index]
+                && item.state == (index == currentIndex ? .on : .off)
+                && item.action == #selector(selectAccountMenuRow(_:)) && item.target === self && item.isEnabled
+                && item.view == nil
+                && item.title.contains(expectedTitles[index])
+                && item.attributedTitle?.string == entry.normal.string
+                && entry.normal.string.contains(AccountMenuLayout.plainSummary(rows[index]))
+            if let miss = check(ok, "row \(index)") { return miss }
+        }
+        // 制表位：所有行同一位置 = 内容宽
+        let tabs: [CGFloat] = rowItems.compactMap { item in
+            guard let entry = item.representedObject as? AccountMenuEntry,
+                  let style = entry.normal.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+                  let tab = style.tabStops.first else { return nil }
+            return tab.location
+        }
+        if let miss = check(tabs.count == rowItems.count && tabs.allSatisfy { $0 == content }, "tab stops \(tabs)") { return miss }
+        // 高亮只落在 delegate 指定的行
+        menu.delegate?.menu?(menu, willHighlight: rowItems[currentIndex])
+        func isHighlightedVariant(_ item: NSMenuItem) -> Bool {
+            guard let entry = item.representedObject as? AccountMenuEntry, let title = item.attributedTitle else { return false }
+            return entry.highlighted.isEqual(to: title) && !entry.normal.isEqual(to: title)
+        }
+        let highlighted = rowItems.map(isHighlightedVariant)
+        if let miss = check(highlighted == (0..<rowItems.count).map { $0 == currentIndex }, "highlight \(highlighted)") { return miss }
+        menu.delegate?.menu?(menu, willHighlight: nil)
+        if let miss = check(rowItems.allSatisfy { item in
+            guard let entry = item.representedObject as? AccountMenuEntry, let title = item.attributedTitle else { return false }
+            return entry.normal.isEqual(to: title)
+        }, "highlight not cleared") { return miss }
+        // 选择动作把该行的来源原样交给 AppDelegate
+        var selected: AccountSource?
+        let original = onSelectAccount
+        onSelectAccount = { selected = $0 }
+        let sent = NSApp.sendAction(rowItems[0].action!, to: rowItems[0].target, from: rowItems[0])
+        onSelectAccount = original
+        if let miss = check(sent && selected == rows[0].source, "select action") { return miss }
+        // 底部项
+        if let miss = check(menu.items.contains {
+            $0.title == "添加账号…" && $0.target === self && $0.action == #selector(addAccountMenuAction) && $0.isEnabled
+        }, "add item") { return miss }
+        let removable = menu.items.first { $0.title == "移除账号…" }?.submenu?.items ?? []
+        if let miss = check(removable.count == managed.count, "remove items \(removable.count)") { return miss }
+        return check(zip(removable, managed).allSatisfy {
+            $0.title == $1.title && $0.target === self && $0.representedObject as? String == $1.source.encoded
+        }, "remove item wiring")
+    }
+
+    /// 账号菜单窗口（菜单在独立的系统窗口里，层级与面板 popover 相同，须排除面板自身）
+    private func accountMenuWindowForPreview() -> NSWindow? {
+        NSApp.windows.first { $0.level == .popUpMenu && $0.isVisible && $0 !== contentController.view.window }
+    }
+
+    func accountMenuWindowFrameForPreview() -> NSRect? { accountMenuWindowForPreview()?.frame }
+
+    /// 菜单里第 index 个可选行的屏幕坐标中心（先账号行，再「添加账号…」「移除账号…」）。
+    /// 行高、上下边距与分隔线高度都用 NSMenu.size 差值量得，不依赖私有类。
+    func accountMenuItemCenterForPreview(index: Int, menu: NSMenu) -> NSPoint? {
+        guard let window = accountMenuWindowForPreview() else { return nil }
+        let rowHeight = AccountMenuMetrics.current.rowHeight
+        func height(_ build: (NSMenu) -> Void) -> CGFloat {
+            let probe = NSMenu()
+            probe.autoenablesItems = false
+            build(probe)
+            probe.update()
+            return probe.size.height
+        }
+        let plain = height { $0.addItem(NSMenuItem(title: "x", action: nil, keyEquivalent: "")) }
+        let separated = height {
+            $0.addItem(NSMenuItem(title: "x", action: nil, keyEquivalent: ""))
+            $0.addItem(.separator())
+        }
+        let padding = (plain - rowHeight) / 2
+        let separator = separated - plain
+        var y = window.frame.maxY - padding
+        var selectable = 0
+        for item in menu.items {
+            let itemHeight = item.isSeparatorItem ? separator : rowHeight
+            if !item.isSeparatorItem {
+                if selectable == index { return NSPoint(x: window.frame.midX, y: y - itemHeight / 2) }
+                selectable += 1
+            }
+            y -= itemHeight
+        }
+        return nil
+    }
+
+    /// 把鼠标移到屏幕坐标（CGEvent，真实事件路径）
+    func postMouseForPreview(_ point: NSPoint, type: CGEventType) {
+        let cg = CGPoint(x: point.x, y: NSScreen.screens[0].frame.maxY - point.y)
+        let button: CGMouseButton = .left
+        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: cg, mouseButton: button)?.post(tap: .cghidEventTap)
+    }
+
+    /// 真实弹出账号菜单并截图（--visual-preview-account-switcher-menu）：默认态 → 真实鼠标悬停账号行 →
+    /// 悬停「添加账号…」。截图期间真实鼠标移动会扰动高亮。
+    func captureAccountMenuForPreview(outputPath: String) {
+        guard isOpen, let button = accountMenuButtonForPreview(), button.window != nil else {
+            fputs("CodexUsage account menu capture: panel closed or account button missing\n", stderr); exit(1)
+        }
+        let menu = makeAccountSwitcherMenu()
+        let directory = (outputPath as NSString).deletingLastPathComponent
+        let base = ((outputPath as NSString).lastPathComponent as NSString).deletingPathExtension
+        func capture(_ name: String) {
+            // 菜单窗口由系统单独合成（按窗口编号截不到内容），改按屏幕区域截取，四周多留一圈作对照
+            guard let window = accountMenuWindowForPreview() else {
+                fputs("CodexUsage account menu capture: menu window missing \(name)\n", stderr); exit(1)
+            }
+            let frame = window.frame
+            let region = NSRect(x: frame.minX - 48, y: frame.minY - 24, width: frame.width + 96, height: frame.height + 72)
+            // 屏幕区域截图用全局显示坐标（原点在主屏左上）：y 以主屏（screens[0]）上缘为基准，与菜单在哪块屏无关
+            let top = NSScreen.screens[0].frame.maxY - (region.minY + region.height)
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            let path = directory + "/" + base + "-" + name + ".png"
+            task.arguments = ["-x", "-R", "\(Int(region.minX)),\(Int(top)),\(Int(region.width)),\(Int(region.height))", path]
+            do {
+                try task.run(); task.waitUntilExit()
+            } catch {
+                fputs("CodexUsage account menu capture: failed \(name)\n", stderr); exit(1)
+            }
+            guard task.terminationStatus == 0, FileManager.default.fileExists(atPath: path) else {
+                fputs("CodexUsage account menu capture: failed \(name)\n", stderr); exit(1)
+            }
+        }
+        func hover(_ index: Int) {
+            guard let point = accountMenuItemCenterForPreview(index: index, menu: menu) else {
+                fputs("CodexUsage account menu capture: no item \(index)\n", stderr); exit(1)
+            }
+            postMouseForPreview(point, type: .mouseMoved)
+        }
+        let rowCount = menu.items.filter { $0.representedObject is AccountMenuEntry }.count
+        let steps: [(TimeInterval, () -> Void)] = [
+            (0.8, { capture("default") }),
+            (1.2, { hover(1) }),
+            (1.8, { capture("row-highlight") }),
+            (2.2, { hover(rowCount) }),
+            (2.8, { capture("add-highlight") }),
+            (3.2, { menu.cancelTracking() })
+        ]
+        for (delay, step) in steps {
+            RunLoop.main.add(Timer(timeInterval: delay, repeats: false) { _ in step() }, forMode: .common)
+        }
+        popUpMenu(menu, at: NSPoint(x: button.bounds.minX, y: -6), in: button)
+        print("CodexUsage account menu capture: \(directory)/\(base)-{default,row-highlight,add-highlight}.png")
+        exit(0)
     }
 
     // MARK: 悬停显示状态面板开关（⚙ 设置菜单）
@@ -5548,9 +6005,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// 截取完整系统窗口，包含 Popover 箭头与阴影。
     func savePreviewImage(to path: String) -> Bool {
         guard let window = contentController.view.window else { return false }
+        return saveWindowImage(windowNumber: window.windowNumber, to: path)
+    }
+
+    private func saveWindowImage(windowNumber: Int, to path: String) -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        task.arguments = ["-x", "-l", String(window.windowNumber), path]
+        task.arguments = ["-x", "-l", String(windowNumber), path]
         do { try task.run(); task.waitUntilExit(); return task.terminationStatus == 0 && FileManager.default.fileExists(atPath: path) }
         catch { return false }
     }
@@ -6221,12 +6682,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sevenDayLastOK: Date?
     private var tokensLastOK: Date?
     private var resetCardsLastOK: Date?
+    private var otherWindowLastOK: Date?
     private var tiboLastOK: Date?
     private var extLastOK: Date?
     private var resetUseInFlight = false
     private let pendingResetKey = "pendingResetRedemptionV1"
     private var accountIdentity: String?
     private var accountGeneration = 0
+    // 账号切换（Sources/AccountSwitcher.swift）：托管账号凭据存 App 私有存储，绝不读写 ~/.codex/auth.json；
+    // 非当前账号的额度摘要只供菜单行展示，不进面板、不写周期历史；登录流程同一时刻只跑一个
+    private let managedAccounts = ManagedAccountStore()
+    private var accountSummaries: [String: AccountSummary] = [:]
+    private var accountLoginInFlight = false
+    // 预览/回归的账号夹具：不读生产存储，也不读 ~/.codex/auth.json
+    private var previewAccountRows: [AccountRowModel]?
+    // 最近一次读到的 ~/.codex/auth.json（每个刷新周期开头更新）：账号菜单与后台摘要共用，免得重复读盘
+    private var cliCredentials: (snapshot: CodexAuth.Snapshot?, usesAPIKey: Bool)?
     private var quotaHistoryCoordinator: QuotaCycleCoordinator?
     private var quotaHistorySnapshot = QuotaCycleSnapshot(state: QuotaCycleState(), isLoading: false, isSaved: true)
     private var lastAttemptAt = Date()
@@ -6296,6 +6767,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.onCheckUpdate = { [weak self] in self?.manualUpdateCheck() }
         panelController.onConfirmUpdate = { [weak self] tag, notes in self?.startConfirmedUpdate(tag: tag, notes: notes) }
         panelController.onUseReset = { [weak self] in self?.beginUseReset() }
+        panelController.onSelectAccount = { [weak self] in self?.selectAccount($0) }
+        panelController.onAddAccount = { [weak self] in self?.beginAddAccount() }
+        panelController.onRemoveAccount = { [weak self] in self?.removeManagedAccount(key: $0) }
+        panelController.accountRows = { [weak self] in self?.accountRowsForMenu() ?? [] }
+        panelController.accountLoginActive = { [weak self] in self?.accountLoginInFlight ?? false }
         quotaHistoryCoordinator = QuotaHistoryStartup.make(visualPreview: visualPreview) {
             let historyRoot = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
                 .appendingPathComponent("Library/Application Support/CodexUsage/quota-history", isDirectory: true)
@@ -6645,6 +7121,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if arguments.contains("--visual-preview-models") {
             panelController.expandAllTokenBucketsForPreview()
         }
+        // 账号切换夹具：Codex CLI 当前账号 + 两个托管账号（一个续期失效）；不读生产存储
+        if arguments.contains(where: { $0.hasPrefix("--visual-preview-account-switcher") }) {
+            previewAccountRows = [
+                AccountRowModel(source: .cli, title: "preview@example.com", tag: "CLI", isCurrent: true,
+                                remaining5h: 90, remaining7d: 10, status: .ok),
+                AccountRowModel(source: .managed("preview-team"), title: "team@example.com", tag: nil, isCurrent: false,
+                                remaining5h: 12, remaining7d: 45, status: .ok),
+                AccountRowModel(source: .managed("preview-old"), title: "old-account@example.com", tag: nil, isCurrent: false,
+                                remaining5h: nil, remaining7d: nil, status: .needsReauth)
+            ]
+        }
         if arguments.contains("--visual-preview-tools") { panelController.expandToolsForPreview() }
         if arguments.contains("--visual-preview-daily-collapsed") { panelController.collapseDailyForPreview() }
 
@@ -6674,6 +7161,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     fputs("CodexUsage card settings test: FAIL\n", stderr); exit(1)
                 }
                 print("CodexUsage card settings test: PASS"); exit(0)
+            }
+            if arguments.contains("--visual-preview-account-switcher-test") {
+                guard self.runAccountSwitcherPreviewTest() else {
+                    fputs("CodexUsage account switcher test: FAIL\n", stderr); exit(1)
+                }
+                print("CodexUsage account switcher test: PASS"); exit(0)
+            }
+            if arguments.contains("--visual-preview-account-switcher-click-test") {
+                guard self.runAccountSwitcherClickTest() else {
+                    fputs("CodexUsage account switcher click test: FAIL\n", stderr); exit(1)
+                }
+                print("CodexUsage account switcher click test: PASS"); exit(0)
+            }
+            if arguments.contains("--visual-preview-account-switcher-menu"), let argument = arguments.first(where: { $0.hasPrefix("--visual-preview-output=") }) {
+                self.panelController.captureAccountMenuForPreview(outputPath: String(argument.dropFirst("--visual-preview-output=".count)))
             }
             if arguments.contains("--visual-preview-hover-test") {
                 // 必须用 Timer 而非 dispatch 调度：本块处于 didFinishLaunching 的主队列
@@ -6720,6 +7222,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    /// 账号切换菜单的离线回归（--visual-preview-account-switcher-test）：先查菜单结构，
+    /// 再经「菜单项 action → 控制器回调 → selectAccount」的真实链路切换，断言页头邮箱跟随、
+    /// 续期失效的行不可选。夹具由 configureVisualPreview 注入，不读生产存储。
+    private func runAccountSwitcherPreviewTest() -> Bool {
+        func fail(_ message: String) -> Bool {
+            fputs("CodexUsage account switcher test: FAIL: \(message)\n", stderr)
+            return false
+        }
+        let titles = ["preview@example.com", "team@example.com", "old-account@example.com"]
+        let current = { self.previewAccountRows?.filter { $0.isCurrent }.map { $0.title } }
+        guard ensurePreviewPanelOpen() else { return fail("preview panel did not open") }
+        guard panelController.headerTextsForPreview().contains("preview@example.com") else { return fail("header email") }
+        if let miss = panelController.verifyAccountSwitcherForPreview(expectedTitles: titles, currentIndex: 0) {
+            return fail(miss)
+        }
+        guard panelController.activateAccountRowForPreview(index: 1) else { return fail("second row missing") }
+        let switched = panelController.headerTextsForPreview()
+        guard switched.contains("team@example.com"), !switched.contains("preview@example.com"),
+              current() == ["team@example.com"] else { return fail("header did not follow the switch") }
+        if let miss = panelController.verifyAccountSwitcherForPreview(expectedTitles: titles, currentIndex: 1) {
+            return fail(miss)
+        }
+        guard panelController.activateAccountRowForPreview(index: 2),
+              panelController.headerTextsForPreview().contains("team@example.com"),
+              current() == ["team@example.com"] else { return fail("needs-reauth row was selectable") }
+        guard panelController.activateAccountRowForPreview(index: 0),
+              panelController.headerTextsForPreview().contains("preview@example.com"),
+              current() == ["preview@example.com"] else { return fail("switch back to Codex CLI account") }
+        return panelController.isOpen
+    }
+
+    /// 预览面板偶发打不开：没开就隔一小段重试几次（面板没开时 update(model:) 不会重装页头，
+    /// 回归会误报「页头没跟随切换」）。
+    private func ensurePreviewPanelOpen() -> Bool {
+        for _ in 0..<4 {
+            if panelController.isOpen { return true }
+            guard let statusButton = statusItem.button else { return false }
+            panelController.toggle(anchoredTo: statusButton)
+            let deadline = Date().addingTimeInterval(0.3)
+            while !panelController.isOpen, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        }
+        return panelController.isOpen
+    }
+
+    /// 真实鼠标点击回归（--visual-preview-account-switcher-click-test）：弹出真实账号菜单，用 CGEvent
+    /// 在账号行上做真实点击，断言切换生效、页头邮箱跟随、续期失效行不可选。
+    private func runAccountSwitcherClickTest() -> Bool {
+        func fail(_ message: String) -> Bool {
+            fputs("CodexUsage account switcher click test: FAIL: \(message)\n", stderr)
+            return false
+        }
+        func currentTitle() -> String? { previewAccountRows?.first { $0.isCurrent }?.title }
+        // 等菜单窗口出现且位置稳定 0.3s 再点（固定延时会被菜单弹出时机与淡入动画打乱），悬停 → 按下 → 抬起分拍发
+        func click(row: Int) -> String? {
+            guard panelController.isOpen, let button = panelController.accountMenuButtonForPreview(), button.window != nil else {
+                return "panel closed (isOpen=\(panelController.isOpen), button=\(panelController.accountMenuButtonForPreview() != nil))"
+            }
+            let controller = panelController
+            let menu = controller.makeAccountSwitcherMenu()
+            var trace = "not clicked"
+            var stage = 0
+            var attempts = 0
+            var stable = 0
+            var lastFrame: NSRect?
+            var point: NSPoint?
+            let driver = Timer(timeInterval: 0.1, repeats: true) { timer in
+                switch stage {
+                case 0:
+                    if let frame = controller.accountMenuWindowFrameForPreview() {
+                        if frame == lastFrame { stable += 1 } else { stable = 0; lastFrame = frame }
+                        if stable >= 3 { stage = 1 }
+                    } else {
+                        attempts += 1
+                        if attempts > 25 { trace = "menu window never appeared"; timer.invalidate() }
+                    }
+                case 1:
+                    guard let center = controller.accountMenuItemCenterForPreview(index: row, menu: menu) else {
+                        trace = "no item point (menu \(controller.accountMenuWindowFrameForPreview().map { "\($0)" } ?? "nil"))"
+                        timer.invalidate(); return
+                    }
+                    point = center
+                    controller.postMouseForPreview(center, type: .mouseMoved)
+                    stage = 2
+                case 2:
+                    if let point { controller.postMouseForPreview(point, type: .leftMouseDown) }
+                    stage = 3
+                default:
+                    if let point { controller.postMouseForPreview(point, type: .leftMouseUp) }
+                    trace = "clicked at \(point.map { "\($0)" } ?? "nil") menu \(controller.accountMenuWindowFrameForPreview().map { "\($0)" } ?? "nil")"
+                    timer.invalidate()
+                }
+            }
+            let safety = Timer(timeInterval: 5.0, repeats: false) { _ in menu.cancelTracking() }
+            RunLoop.main.add(driver, forMode: .common)
+            RunLoop.main.add(safety, forMode: .common)
+            controller.popUpMenu(menu, at: NSPoint(x: button.bounds.minX, y: -6), in: button)
+            // 菜单已关闭（点中或提前收起）：驱动与兜底定时器必须立刻停掉，不能留到后续步骤里乱点
+            driver.invalidate()
+            safety.invalidate()
+            return trace
+        }
+        // 菜单偶发没弹出来（环境抖动）：没点成就整体重试
+        func clickWithRetry(row: Int) -> String? {
+            var trace: String?
+            for _ in 0..<3 {
+                trace = click(row: row)
+                if trace?.hasPrefix("clicked") == true { return trace }
+            }
+            return trace
+        }
+        guard ensurePreviewPanelOpen() else { return fail("preview panel did not open") }
+        // 合成事件会移动真实光标：结束前移回原位
+        let cursor = CGEvent(source: nil)?.location
+        defer { if let cursor { CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap) } }
+        guard currentTitle() == "preview@example.com" else { return fail("initial state") }
+        let first = clickWithRetry(row: 1)
+        guard currentTitle() == "team@example.com" else {
+            return fail("click on the second account did not switch (\(first ?? "-"), current=\(currentTitle() ?? "nil"))")
+        }
+        guard panelController.headerTextsForPreview().contains("team@example.com") else { return fail("header did not follow the click (\(first ?? "-"))") }
+        let second = clickWithRetry(row: 0)
+        guard currentTitle() == "preview@example.com" else {
+            return fail("click on the Codex CLI row did not switch back (\(second ?? "-"), current=\(currentTitle() ?? "nil"))")
+        }
+        let third = clickWithRetry(row: 2)
+        guard currentTitle() == "preview@example.com" else {
+            return fail("needs-reauth row must not switch (\(third ?? "-"))")
+        }
+        return panelController.isOpen
     }
 
     /// 实际经 NSEvent 分发验证 Esc 与面板外点击，而非直接调用 close() 冒充通过。
@@ -6860,8 +7493,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performRefresh(_ work: RefreshSchedule.Work) {
-        let initialLoaded = CodexAuth.loadWithMode()
-        let auth = synchronizeAccount(auth: initialLoaded)
+        let credentials = activeCredentials()
+        let auth = synchronizeAccount(auth: credentials.loaded)
         let generation = accountGeneration
         let identity = accountIdentity
         lastAttemptAt = Date()
@@ -6871,11 +7504,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var officialNeedsRetryAfterRotation = false
         var resetCardsNeedRetryAfterRotation = false
         group.enter()
-        Fetcher.fetchQuota(auth: auth) { [weak self] r in
+        Fetcher.fetchQuota(auth: auth, store: credentials.store) { [weak self] r in
             DispatchQueue.main.async {
                 if let self = self {
                     if self.acceptAccountResponse(generation: generation, identity: identity) {
-                        self.applyQuota(r)
+                        self.applyQuota(self.reauthQuotaErrors(r))
                         if let identity = identity, let sample = QuotaHistoryAdapter.observation(r, requestStartedAt: quotaRequestStartedAt, observedAt: Date()) {
                             self.quotaHistoryCoordinator?.observe(sample, identity: identity, generation: generation)
                         }
@@ -6901,7 +7534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             group.enter()
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = OfficialUsageReader.read(expected: auth)
+                let result = OfficialUsageReader.read(expected: auth, current: { credentials.store.load() })
                 DispatchQueue.main.async {
                     if let self = self, self.acceptAccountResponse(generation: generation, identity: identity) {
                         self.applyOfficialResult(result)
@@ -6909,6 +7542,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if case .failure(.identityMismatch) = result { officialNeedsRetryAfterRotation = true }
                     }
                     group.leave()
+                }
+            }
+            // 账号切换菜单的后台摘要：其余账号每个慢速档查一次额度，不进面板、不写周期历史
+            for other in backgroundAccounts() {
+                group.enter()
+                Fetcher.fetchQuota(auth: other.snapshot, store: other.store) { [weak self] result in
+                    DispatchQueue.main.async {
+                        self?.applyAccountSummary(key: other.key, result: result)
+                        group.leave()
+                    }
                 }
             }
             // 重置卡（额度重置卡）：与 token 统计同周期；失败不触发额度 ⚠ 过期标注
@@ -6935,7 +7578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             if work == .full, (officialNeedsRetryAfterRotation || resetCardsNeedRetryAfterRotation),
                let oldTokens = auth?.tokens {
-                let postLoaded = CodexAuth.loadWithMode()
+                let postLoaded = activeCredentials().loaded
                 if let rotatedAuth = postLoaded.snapshot,
                    CodexAuth.identity(rotatedAuth) == identity,
                    !CodexAuth.sameAuth(oldTokens, rotatedAuth.tokens),
@@ -6946,7 +7589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if officialNeedsRetryAfterRotation {
                         retryGroup.enter()
                         DispatchQueue.global(qos: .utility).async { [weak self] in
-                            let retryResult = OfficialUsageReader.read(expected: rotatedAuth)
+                            let retryResult = OfficialUsageReader.read(expected: rotatedAuth, current: { credentials.store.load() })
                             DispatchQueue.main.async {
                                 if let self = self, self.acceptAccountResponse(generation: generation, identity: identity) {
                                     self.applyOfficialResult(retryResult)
@@ -6991,8 +7634,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 用卡后的定向刷新：只拉额度与重置卡明细（不重复触发本机磁盘/SQLite 全量扫描与 Tibo 请求）。
     private func refreshQuotaAndResetCards() {
         guard !visualPreview else { return }
-        let loaded = CodexAuth.loadWithMode()
-        let auth = synchronizeAccount(auth: loaded)
+        let credentials = activeCredentials()
+        let auth = synchronizeAccount(auth: credentials.loaded)
         let generation = accountGeneration
         let identity = accountIdentity
         lastAttemptAt = Date()
@@ -7000,10 +7643,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quotaRequestStartedAt = Date()
         var resetCardsGot401 = false
         group.enter()
-        Fetcher.fetchQuota(auth: auth) { [weak self] r in
+        Fetcher.fetchQuota(auth: auth, store: credentials.store) { [weak self] r in
             DispatchQueue.main.async {
                 if let self = self, self.acceptAccountResponse(generation: generation, identity: identity) {
-                    self.applyQuota(r)
+                    self.applyQuota(self.reauthQuotaErrors(r))
                     if let identity = identity,
                        let sample = QuotaHistoryAdapter.observation(r, requestStartedAt: quotaRequestStartedAt, observedAt: Date()) {
                         self.quotaHistoryCoordinator?.observe(sample, identity: identity, generation: generation)
@@ -7025,7 +7668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         group.notify(queue: .main) { [weak self] in
             guard let self = self else { return }
             if resetCardsGot401, let oldTokens = auth?.tokens {
-                let postLoaded = CodexAuth.loadWithMode()
+                let postLoaded = activeCredentials().loaded
                 if let rotatedAuth = postLoaded.snapshot,
                    CodexAuth.identity(rotatedAuth) == identity,
                    !CodexAuth.sameAuth(oldTokens, rotatedAuth.tokens),
@@ -7046,19 +7689,173 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 一次刷新周期内固定使用的凭据上下文：当前账号快照 + 它对应的存储。
+    /// 401 续期只读写这个 store——托管账号因此永远不会碰到 ~/.codex/auth.json。
+    private struct ActiveCredentials {
+        var loaded: (snapshot: CodexAuth.Snapshot?, usesAPIKey: Bool)
+        var store: CredentialStore
+    }
+
+    private func activeCredentials() -> ActiveCredentials {
+        let file = CodexAuth.loadWithMode()
+        cliCredentials = file
+        guard case .managed(let key) = managedAccounts.activeSource else {
+            return ActiveCredentials(loaded: file, store: CodexAuthFileStore())
+        }
+        guard let account = managedAccounts.account(key: key) else {
+            // 当前指向的托管账号已不存在（存储被外部改动）：回落到 Codex CLI 账号
+            managedAccounts.setActive(.cli)
+            return ActiveCredentials(loaded: file, store: CodexAuthFileStore())
+        }
+        return ActiveCredentials(loaded: (account.snapshot, false), store: managedAccounts.handle(key: key))
+    }
+
+    /// 慢速档后台查询的账号：除当前账号外，菜单里看得到的每一个（CLI 当前登录 + 托管）。
+    /// 托管账号是否单列与菜单行共用 AccountSwitcherRows.isListed——被 CLI 行吸收的不查。
+    private func backgroundAccounts() -> [(key: String, snapshot: CodexAuth.Snapshot, store: CredentialStore)] {
+        guard let file = cliCredentials else { return [] }
+        let active = managedAccounts.activeSource
+        var result: [(key: String, snapshot: CodexAuth.Snapshot, store: CredentialStore)] = []
+        let cliIdentity = CodexAuth.identity(file.snapshot)
+        if active != .cli, let snapshot = file.snapshot, !file.usesAPIKey, cliIdentity != nil {
+            result.append((AccountSource.cli.summaryKey, snapshot, CodexAuthFileStore()))
+        }
+        for account in managedAccounts.all
+        where account.needsReauth == false && active != .managed(account.key)
+            && AccountSwitcherRows.isListed(account, cliIdentity: cliIdentity, active: active) {
+            result.append((account.key, account.snapshot, managedAccounts.handle(key: account.key)))
+        }
+        return result
+    }
+
+    private func applyAccountSummary(key: String, result: QuotaData) {
+        accountSummaries[key] = AccountSummary(result)
+    }
+
+    /// 账号菜单的数据：Codex CLI 当前登录 + 托管账号。预览用固定夹具，不读生产存储也不读 ~/.codex。
+    private func accountRowsForMenu() -> [AccountRowModel] {
+        // 预览只认夹具：没有夹具就是空列表，绝不落到下面去读 ~/.codex 与生产存储
+        if visualPreview { return previewAccountRows ?? [] }
+        let file = cliCredentials ?? CodexAuth.loadWithMode()
+        return AccountSwitcherRows.build(cliSnapshot: file.snapshot, cliUsesAPIKey: file.usesAPIKey,
+                                         managed: managedAccounts.all, summaries: accountSummaries,
+                                         active: managedAccounts.activeSource, live: AccountSummary(current: usage))
+    }
+
+    /// 当前托管账号的续期已被服务端拒绝时，把 401 链路的原始报错换成可操作的提示
+    private func reauthQuotaErrors(_ result: QuotaData) -> QuotaData {
+        guard result.error != nil, case .managed(let key) = managedAccounts.activeSource,
+              managedAccounts.account(key: key)?.needsReauth == true else { return result }
+        var out = result
+        let text = "登录已失效，请点左上角图标重新登录"
+        out.error = text; out.fiveHourError = text; out.sevenDayError = text
+        return out
+    }
+
+    /// 切换当前显示的账号：只改本 App 看哪个账号，不触碰 Codex CLI 登录态。
+    /// 立即清空上一账号的展示并递增代次（迟到的旧响应一律丢弃），随后拉一次全量。
+    private func selectAccount(_ source: AccountSource) {
+        if visualPreview {
+            guard var rows = previewAccountRows, let index = rows.firstIndex(where: { $0.source == source }),
+                  rows[index].status != .needsReauth, rows[index].status != .unavailable else { return }
+            for i in rows.indices { rows[i].isCurrent = rows[i].source == source }
+            previewAccountRows = rows
+            usage.email = rows[index].title   // 预览演示：页头邮箱跟着切
+            rebuildMenu(force: true)
+            return
+        }
+        // 续期失效的托管账号：选它等于重新登录（同身份覆盖旧凭据）
+        if case .managed(let key) = source, managedAccounts.account(key: key)?.needsReauth == true {
+            beginAddAccount(); return
+        }
+        guard source != managedAccounts.activeSource else { return }
+        if case .managed(let key) = source, managedAccounts.account(key: key) == nil { return }
+        managedAccounts.setActive(source)
+        synchronizeAccount()
+        updateUI()
+        refresh(forceFull: true)
+    }
+
+    /// 「添加账号…」：浏览器里走一次 Codex 同款 OAuth 登录，成功后入库并切到新账号。
+    /// 需重新登录的托管账号也走这里——同身份覆盖旧凭据。
+    private func beginAddAccount() {
+        guard !visualPreview, !accountLoginInFlight else { return }
+        accountLoginInFlight = true
+        panelController.setUpdateMessage("请在浏览器中完成登录…")
+        AccountLoginFlow.start(clientID: Fetcher.clientID,
+                               exchange: { Fetcher.exchangeLoginCode($0, completion: $1) },
+                               openBrowser: { NSWorkspace.shared.open($0) }) { [weak self] result in
+            guard let self else { return }
+            self.accountLoginInFlight = false
+            switch result {
+            case .failure(let failure):
+                self.panelController.setUpdateMessage(Self.loginFailureText(failure), dismissAfter: failure == .timedOut ? 4 : 8)
+            case .success(let tokens):
+                self.finishAddAccount(tokens)
+            }
+            self.updateUI()
+        }
+    }
+
+    private func finishAddAccount(_ tokens: CodexAuth.Tokens) {
+        guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
+            panelController.setUpdateMessage("登录结果缺少续期凭据，请重试", dismissAfter: 8); return
+        }
+        // 浏览器里选中的就是 CLI 当前登录的账号：CLI 行已经在展示它，不重复添加
+        if let identity = CodexAuth.identity(CodexAuth.Snapshot(tokens: tokens)),
+           identity == CodexAuth.identity(CodexAuth.load()) {
+            panelController.setUpdateMessage("该账号已是 Codex CLI 当前登录的账号", dismissAfter: 6); return
+        }
+        do {
+            guard let account = try managedAccounts.upsert(tokens: tokens) else {
+                panelController.setUpdateMessage("无法识别该账号，请重试", dismissAfter: 8); return
+            }
+            managedAccounts.setActive(.managed(account.key))
+            accountSummaries[account.key] = nil
+            synchronizeAccount()
+            refresh(forceFull: true)
+            panelController.setUpdateMessage("已添加账号 \(account.tokens.email ?? "")", dismissAfter: 4)
+        } catch ManagedAccountStore.StoreError.newerFormat {
+            panelController.setUpdateMessage("账号数据来自更新版本，请升级 CodexUsage", dismissAfter: 8)
+        } catch {
+            panelController.setUpdateMessage("账号凭据保存失败，请重试", dismissAfter: 8)
+        }
+    }
+
+    private static func loginFailureText(_ failure: AccountLogin.Failure) -> String {
+        switch failure {
+        case .timedOut: return "登录超时，请重试"
+        case .portInUse: return "登录端口被占用，请稍后重试"
+        case .browserUnavailable: return "无法打开浏览器，请重试"
+        case .rejected: return "登录已取消"
+        case .exchangeFailed: return "登录未完成，请重试"
+        }
+    }
+
+    /// 「移除账号…」：移除托管账号的本地凭据（不做网络吊销）。移除的正是当前账号时回落 CLI。
+    private func removeManagedAccount(key: String) {
+        guard !visualPreview, managedAccounts.remove(key: key) else { return }
+        accountSummaries[key] = nil
+        synchronizeAccount()
+        updateUI()
+        refresh(forceFull: true)
+    }
+
     @discardableResult
     private func synchronizeAccount(auth loaded: (snapshot: CodexAuth.Snapshot?, usesAPIKey: Bool)? = nil) -> CodexAuth.Snapshot? {
-        let resolved = loaded ?? CodexAuth.loadWithMode()
+        let resolved = loaded ?? activeCredentials().loaded
         authUsesAPIKey = resolved.usesAPIKey
         let current = CodexAuth.identity(resolved.snapshot)
-        guard current != accountIdentity else { return resolved.snapshot }
-        accountIdentity = current
-        accountGeneration += 1
+        guard AccountIsolation.reconcile(identity: current, current: &accountIdentity, generation: &accountGeneration) else {
+            return resolved.snapshot
+        }
         panelController.resetQuotaHistoryAccount()
         quotaHistorySnapshot = QuotaCycleSnapshot(state: QuotaCycleState(), isLoading: QuotaCycleCoordinator.accountKey(current) != nil, isSaved: true)
         quotaHistoryCoordinator?.activate(accountIdentity: current, generation: accountGeneration)
         AccountIsolation.clear(&usage)
-        fiveHourLastOK = nil; sevenDayLastOK = nil; resetCardsLastOK = nil
+        // 邮箱来自凭据本身，切换后立即显示，不必等额度接口返回
+        usage.email = resolved.snapshot?.tokens.email
+        fiveHourLastOK = nil; sevenDayLastOK = nil; resetCardsLastOK = nil; otherWindowLastOK = nil
         return resolved.snapshot
     }
 
@@ -7238,6 +8035,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.sevenDayError = r.sevenDay == nil ? (r.sevenDayError ?? r.error) : nil
         usage.quotaError = r.error
         usage.email = r.email ?? usage.email
+        // 其它时长的窗口：成功响应才更新（失败保留旧值；账号切换时由 AccountIsolation.clear 清空）
+        if r.error == nil {
+            usage.otherWindow = r.otherWindow
+            otherWindowLastOK = r.otherWindow == nil ? nil : now
+        }
     }
 
     private func applyTokens(_ result: TokenScanner.Result, day: String) {
@@ -7286,6 +8088,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 无数据不算过期——菜单里本就显示"暂无数据"，无需再标注。
     private func isStale(_ lastOK: Date?, hasData: Bool, after: TimeInterval) -> Bool {
         CodexFreshness.isStale(lastSuccess: lastOK, hasData: hasData, now: Date(), after: after)
+    }
+    /// 套餐只有非 5h/7d 的额度窗口（如 Free 的 30 天）：面板、菜单栏与账号行都只展示那一个窗口
+    private var showsOnlyOtherWindow: Bool {
+        usage.otherWindow != nil && usage.fiveHour == nil && usage.sevenDay == nil
     }
     private var fiveHourStale: Bool {
         isStale(fiveHourLastOK, hasData: usage.fiveHour != nil, after: quotaStaleAfter)
@@ -7363,9 +8169,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 菜单栏悬停提示：各来源最后成功时间 + 进行中的更新阶段
     private func barToolTip() -> String {
         var text = "Codex 用量"
-            + (usage.fiveHourNotApplicable ? "" : " · 5H成功 \(fiveHourLastOK.map { Fmt.time($0) } ?? "--")")
-            + " · 7D成功 \(sevenDayLastOK.map { Fmt.time($0) } ?? "--")"
-            + " · Token 最后成功 \(tokensLastOK.map { Fmt.time($0) } ?? "--")"
+        if let other = usage.otherWindow, showsOnlyOtherWindow {
+            text += " · \(other.barLabel)成功 \(otherWindowLastOK.map { Fmt.time($0) } ?? "--")"
+        } else {
+            text += (usage.fiveHourNotApplicable ? "" : " · 5H成功 \(fiveHourLastOK.map { Fmt.time($0) } ?? "--")")
+                + " · 7D成功 \(sevenDayLastOK.map { Fmt.time($0) } ?? "--")"
+        }
+        text += " · Token 最后成功 \(tokensLastOK.map { Fmt.time($0) } ?? "--")"
             + " · 外部最后成功 \(extLastOK.map { Fmt.time($0) } ?? "--")"
             + " · 重置卡最后成功 \(resetCardsLastOK.map { Fmt.time($0) } ?? "--")"
             + " · Tibo 最后成功 \(tiboLastOK.map { Fmt.time($0) } ?? "--")"
@@ -7378,13 +8188,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 菜单栏图片 + toolTip 渲染，不写磁盘。供外观对账定时器（每 5s）直接调用。
     /// 经 RenderedBarKey 去重：明暗、双行文案、剩余档位、单双窗或 toolTip 均未变化时直接跳过，
     /// 避免深色壁纸/双屏等外观差异场景下每 5s 空转重建 NSImage。
+    /// 菜单栏的两行（单行时 line2 为 nil）：5H/7D 两行；Pro 无 5 小时窗口时只画 7D；
+    /// 套餐只有其它时长窗口（如 Free 的 30 天）时只画那一行
+    private func barLines() -> (line1: StackImage.Line, line2: StackImage.Line?) {
+        if let other = usage.otherWindow, showsOnlyOtherWindow {
+            return (StackImage.Line(label: other.barLabel, value: Fmt.remainingPct(other.usedPercent),
+                                    remaining: Fmt.remaining(other.usedPercent)), nil)
+        }
+        let seven = StackImage.Line(label: sevenDayStale ? "⚠ 7D" : "7D",
+                                    value: Fmt.remainingPct(usage.sevenDay?.usedPercent),
+                                    remaining: Fmt.remaining(usage.sevenDay?.usedPercent))
+        if usage.fiveHourNotApplicable { return (seven, nil) }
+        let five = StackImage.Line(label: fiveHourStale ? "⚠ 5H" : "5H",
+                                   value: Fmt.remainingPct(usage.fiveHour?.usedPercent),
+                                   remaining: Fmt.remaining(usage.fiveHour?.usedPercent))
+        return (five, seven)
+    }
+
     private func renderBarImage() {
-        let fiveRemaining = Fmt.remaining(usage.fiveHour?.usedPercent)
-        let sevenRemaining = Fmt.remaining(usage.sevenDay?.usedPercent)
-        let line1Label = fiveHourStale ? "⚠ 5H" : "5H"
-        let line1Value = Fmt.remainingPct(usage.fiveHour?.usedPercent)
-        let line2Label = sevenDayStale ? "⚠ 7D" : "7D"
-        let line2Value = Fmt.remainingPct(usage.sevenDay?.usedPercent)
+        let (line1, line2) = barLines()
         let barAppearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(barAppearance)
         let appDark = isDark(NSApp.effectiveAppearance)
@@ -7392,22 +8214,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let key = RenderedBarKey(
             dark: dark,
             appDark: appDark,
-            line1Label: line1Label,
-            line1Value: line1Value,
-            line2Label: line2Label,
-            line2Value: line2Value,
-            remaining5h: fiveRemaining,
-            remaining7d: sevenRemaining,
-            singleWindow: usage.fiveHourNotApplicable,
+            line1Label: line1.label,
+            line1Value: line1.value,
+            line2Label: line2?.label ?? "",
+            line2Value: line2?.value ?? "",
+            remaining5h: line1.remaining,
+            remaining7d: line2?.remaining,
+            singleWindow: line2 == nil,
             toolTip: toolTip
         )
         guard key != lastRenderedBarKey else { return }
         lastRenderedBarKey = key
         barThemeDark = dark
-        let line1 = StackImage.Line(label: line1Label, value: line1Value, remaining: fiveRemaining)
-        let line2 = StackImage.Line(label: line2Label, value: line2Value, remaining: sevenRemaining)
-        statusItem.button?.image = usage.fiveHourNotApplicable
-            ? StackImage.make(line1: line2, line2: nil) : StackImage.make(line1: line1, line2: line2)
+        statusItem.button?.image = StackImage.make(line1: line1, line2: line2)
         statusItem.button?.title = ""
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
         statusItem.button?.toolTip = toolTip
@@ -7418,14 +8237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func renderBar() {
         renderBarImage()
         guard !visualPreview else { return }
-        let line1Label = fiveHourStale ? "⚠ 5H" : "5H"
-        let line2Label = sevenDayStale ? "⚠ 7D" : "7D"
-        let line1Value = Fmt.remainingPct(usage.fiveHour?.usedPercent)
-        let line2Value = Fmt.remainingPct(usage.sevenDay?.usedPercent)
-        writeStatus(
-            line1: usage.fiveHourNotApplicable ? "\(line2Label) \(line2Value)" : "\(line1Label) \(line1Value)",
-            line2: usage.fiveHourNotApplicable ? "" : "\(line2Label) \(line2Value)"
-        )
+        let (line1, line2) = barLines()
+        writeStatus(line1: "\(line1.label) \(line1.value)", line2: line2.map { "\($0.label) \($0.value)" } ?? "")
     }
 
     // 自诊断：把渲染内容写到本地，便于排查（绝不写任何凭证值）
@@ -7440,6 +8253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "sevenDayRemaining": Fmt.remainingInt(usage.sevenDay),
             "fiveHourReset": usage.fiveHour?.reset.map { Fmt.dayTime($0) } ?? "",
             "sevenDayReset": usage.sevenDay?.reset.map { Fmt.dayTime($0) } ?? "",
+            "otherWindowLabel": usage.otherWindow?.barLabel ?? "",
+            "otherWindowRemaining": usage.otherWindow.flatMap { Fmt.remaining($0.usedPercent) } ?? -1,
+            "otherWindowReset": usage.otherWindow?.reset.map { Fmt.dayTime($0) } ?? "",
             "resetCredits": usage.resetCredits ?? -1,
             "resetCards": cardsNow.map { iso($0.expires) },
             "resetCardsError": usage.resetCardsError ?? "",
@@ -7467,6 +8283,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "quotaError": usage.quotaError ?? "",
             "tokensError": usage.tokensError ?? "",
             "lastAttemptAt": iso(lastAttemptAt),
+            // 当前显示的账号来源：cli = 跟随 ~/.codex/auth.json，managed = App 内登录的托管账号（不含身份与凭据）
+            "accountSource": managedAccounts.activeSource == .cli ? "cli" : "managed",
             "version": BuildInfo.version,
             "updateAvailable": UpdateChecker.shared.available
         ]
@@ -7522,10 +8340,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 remaining: Fmt.remaining(window?.usedPercent), notices: notices), errorLine)
         }
         var quotas: [UsagePanelModel.Quota] = []
-        if !usage.fiveHourNotApplicable { quotas.append(quota("5 小时窗口", usage.fiveHour, isFive: true).0) }
-        let sevenDayQuota = quota("7 天窗口", usage.sevenDay, isFive: false)
-        quotas.append(sevenDayQuota.0)
-        let sevenDayErrorLine = sevenDayQuota.1
+        var sevenDayErrorLine: String?
+        if !showsOnlyOtherWindow {
+            if !usage.fiveHourNotApplicable { quotas.append(quota("5 小时窗口", usage.fiveHour, isFive: true).0) }
+            let sevenDayQuota = quota("7 天窗口", usage.sevenDay, isFive: false)
+            quotas.append(sevenDayQuota.0)
+            sevenDayErrorLine = sevenDayQuota.1
+        }
+        if let other = usage.otherWindow {
+            quotas.append(UsagePanelModel.Quota(title: other.title, resetText: other.reset.map { Fmt.quotaReset($0) } ?? "时间未知",
+                                                remaining: Fmt.remaining(other.usedPercent), notices: []))
+        }
 
         var resetSection: UsagePanelModel.ResetSection?
         if let storedCards = usage.resetCards {
@@ -7746,7 +8571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             version: displayVersion,
             refreshItem: refreshItem,
             loginItem: loginItem,
-            quotaLastOKText: sevenDayLastOK.map { Fmt.time($0) } ?? "",
+            quotaLastOKText: (sevenDayLastOK ?? otherWindowLastOK).map { Fmt.time($0) } ?? "",
             sevenDayErrorLine: sevenDayErrorLine,
             refreshInFlight: manualRefreshInFlight)
         panelController.update(model: model)
@@ -7754,7 +8579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func beginUseReset() {
         guard !visualPreview, !resetUseInFlight else { return }
-        let initialLoaded = CodexAuth.loadWithMode()
+        let initialLoaded = activeCredentials().loaded
         guard let initialAuth = synchronizeAccount(auth: initialLoaded),
               let identity = CodexAuth.identity(initialAuth),
               identity == accountIdentity, identity.hasPrefix("account:") else {
@@ -7790,7 +8615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         // Confirmation may have been open while the user switched accounts or Codex CLI rotated tokens.
-        let postModalLoaded = CodexAuth.loadWithMode()
+        let postModalLoaded = activeCredentials().loaded
         guard let freshAuth = postModalLoaded.snapshot, CodexAuth.identity(freshAuth) == identity else {
             synchronizeAccount(auth: postModalLoaded); updateUI(); return
         }
@@ -10110,7 +10935,7 @@ enum CodexOfflineRegression {
                 FetcherFixtureProtocol.lock.unlock()
                 let qSem = DispatchSemaphore(value: 0)
                 var qOut = QuotaData()
-                Fetcher.fetchQuota(auth: hashSnap, authPath: hashAuthPath, configuration: mockFetcherConfig) { res in
+                Fetcher.fetchQuota(auth: hashSnap, store: CodexAuthFileStore(path: hashAuthPath), configuration: mockFetcherConfig) { res in
                     qOut = res; qSem.signal()
                 }
                 _ = qSem.wait(timeout: .now() + 5)
@@ -10127,7 +10952,7 @@ enum CodexOfflineRegression {
                 FetcherFixtureProtocol.lock.unlock()
                 let failSem = DispatchSemaphore(value: 0)
                 var failOut = QuotaData()
-                Fetcher.fetchQuota(auth: noRtSnap, authPath: noRtAuthPath, configuration: mockFetcherConfig) { res in
+                Fetcher.fetchQuota(auth: noRtSnap, store: CodexAuthFileStore(path: noRtAuthPath), configuration: mockFetcherConfig) { res in
                     failOut = res; failSem.signal()
                 }
                 _ = failSem.wait(timeout: .now() + 5)
@@ -10154,6 +10979,411 @@ enum CodexOfflineRegression {
                     accessToken: realAccessJWT, refreshToken: nil, idToken: emptySubID, email: nil, accountID: ""))
                 try expect(CodexAuth.identity(emptyCoalesce) == "account:u-real|acct-real",
                            "CodexAuth.identity did not treat empty strings as missing")
+            }
+
+            // 账号切换：托管账号存储、App 内登录协议与回调监听（仅 loopback）、
+            // 托管账号续期不触碰 ~/.codex/auth.json、菜单行模型、账号代次。全部用临时目录与假凭据。
+            do {
+                func accountTokens(_ idToken: String, _ access: String, _ refresh: String) -> CodexAuth.Tokens {
+                    CodexAuth.Tokens(accessToken: access, refreshToken: refresh, idToken: idToken,
+                                     email: CodexAuth.jwtEmail(idToken),
+                                     accountID: CodexAuth.chatgptAccountID(idToken: idToken, accessToken: nil))
+                }
+                let idA = try jwt(["sub": "user-a", "email": "a@example.invalid",
+                                   "https://api.openai.com/auth": ["chatgpt_account_id": "acct-a"]])
+                let idB = try jwt(["sub": "user-b", "email": "b@example.invalid",
+                                   "https://api.openai.com/auth": ["chatgpt_account_id": "acct-b"]])
+                let idC = try jwt(["sub": "user-c", "email": "c@example.invalid",
+                                   "https://api.openai.com/auth": ["chatgpt_account_id": "acct-c"]])
+                let identityA = "account:user-a|acct-a"
+
+                // 1) 存储：空存储跟随 Codex CLI；稳定身份入库；文件 0600 且不含用户标识/邮箱明文
+                let accountsPath = root.appendingPathComponent("managed/accounts-v1.json").path
+                let store = ManagedAccountStore(path: accountsPath)
+                try expect(store.all.isEmpty && store.activeSource == .cli, "new account store must follow Codex CLI")
+                guard let accountA = try store.upsert(tokens: accountTokens(idA, "a-1", "r-1"), now: now) else {
+                    throw Failure(description: "stable identity was not accepted by the account store")
+                }
+                try expect(accountA.identity == identityA && accountA.key == ManagedAccountStore.key(forIdentity: identityA)
+                           && accountA.key.count == 16 && !accountA.needsReauth, "managed account key or identity wrong")
+                let unstable = try store.upsert(tokens: CodexAuth.Tokens(accessToken: "opaque", refreshToken: "r", idToken: nil,
+                                                                        email: nil, accountID: nil))
+                try expect(unstable == nil, "identity without a stable subject or workspace was stored")
+                try expect(ManagedAccountStore(path: accountsPath).all == [accountA], "managed account did not round-trip")
+                let storedPermissions = try FileManager.default.attributesOfItem(atPath: accountsPath)[.posixPermissions] as! NSNumber
+                let directoryPermissions = try FileManager.default.attributesOfItem(
+                    atPath: (accountsPath as NSString).deletingLastPathComponent)[.posixPermissions] as! NSNumber
+                try expect(storedPermissions.intValue == 0o600 && directoryPermissions.intValue & 0o077 == 0,
+                       "managed account file or directory is not owner-only")
+                let backupExcluded = (try? URL(fileURLWithPath: accountsPath)
+                    .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true
+                try expect(backupExcluded, "managed account file is not excluded from backups")
+                let rawStore = String(data: try Data(contentsOf: URL(fileURLWithPath: accountsPath)), encoding: .utf8) ?? ""
+                // account_id 是请求头必需的凭据字段，照常落盘；用户标识与邮箱只存在于 JWT 内，不得出现明文
+                try expect(!rawStore.contains("user-a") && !rawStore.contains("a@example.invalid"),
+                       "account identity leaked into the store file")
+
+                // 2) 选择与移除：选择落盘；指向不存在的账号被忽略；移除当前账号回落 Codex CLI
+                guard let accountB = try store.upsert(tokens: accountTokens(idB, "b-1", "r-b"), now: now.addingTimeInterval(60)) else {
+                    throw Failure(description: "second managed account was not stored")
+                }
+                store.setActive(.managed(accountB.key))
+                try expect(store.activeSource == .managed(accountB.key)
+                           && ManagedAccountStore(path: accountsPath).activeSource == .managed(accountB.key),
+                       "selected account was not persisted")
+                store.setActive(.managed("missing"))
+                try expect(store.activeSource == .managed(accountB.key), "missing managed account was selected")
+                try expect(store.remove(key: accountB.key) && store.activeSource == .cli && !store.remove(key: accountB.key),
+                       "removing the selected account must fall back to Codex CLI")
+
+                // 3) 重新登录：同身份覆盖凭据、保留添加时间、清除失效标记
+                store.handle(key: accountA.key).refreshRejectedPermanently()
+                try expect(store.account(key: accountA.key)?.needsReauth == true, "rejected refresh was not recorded")
+                guard let relogin = try store.upsert(tokens: accountTokens(idA, "a-2", "r-2"), now: now.addingTimeInterval(120)) else {
+                    throw Failure(description: "re-login was not stored")
+                }
+                try expect(relogin.key == accountA.key && relogin.addedAt == accountA.addedAt && !relogin.needsReauth
+                           && relogin.tokens.accessToken == "a-2", "re-login must replace credentials in place")
+
+                // 4) 菜单行：Codex CLI 行固定第一；与 CLI 同身份的托管账号不单列；摘要取 5 小时/7 天剩余
+                let cliSnapshot = CodexAuth.Snapshot(tokens: accountTokens(idA, "cli-access", "cli-refresh"))
+                guard let accountC = try store.upsert(tokens: accountTokens(idC, "c-1", "r-c"), now: now.addingTimeInterval(300)) else {
+                    throw Failure(description: "third managed account was not stored")
+                }
+                var summaryQuota = QuotaData()
+                summaryQuota.fiveHour = QuotaWindow(usedPercent: 88, reset: nil)
+                summaryQuota.sevenDay = QuotaWindow(usedPercent: 55, reset: nil)
+                summaryQuota.planType = "plus"
+                var live = UsageData()
+                live.fiveHour = QuotaWindow(usedPercent: 10, reset: nil)
+                live.sevenDay = QuotaWindow(usedPercent: 90, reset: nil)
+                let rows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: store.all,
+                                                     summaries: [accountC.key: AccountSummary(summaryQuota)],
+                                                     active: .cli, live: AccountSummary(current: live))
+                try expect(rows.map(\.title) == ["a@example.invalid", "c@example.invalid"]
+                           && rows[0].tag == "CLI" && rows[0].isCurrent && rows[0].remaining5h == 90 && rows[0].remaining7d == 10
+                           && rows[0].status == .ok, "Codex CLI row must come first with the panel's live values")
+                try expect(rows[1].source == .managed(accountC.key) && rows[1].tag == nil && !rows[1].isCurrent
+                           && rows[1].remaining5h == 12 && rows[1].remaining7d == 45 && rows[1].status == .ok,
+                       "managed row must show its background summary")
+                let managedActive = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountC],
+                    summaries: ["cli": AccountSummary(summaryQuota)], active: .managed(accountC.key), live: AccountSummary(current: live))
+                try expect(managedActive.map(\.title) == ["a@example.invalid", "c@example.invalid"]
+                           && managedActive[0].isCurrent == false && managedActive[0].remaining7d == 45
+                           && managedActive[1].isCurrent && managedActive[1].remaining5h == 90,
+                       "managed account selection must move the live values to its row")
+                // 与 CLI 同身份的托管账号是当前账号时仍单列（带勾选），否则菜单里没有当前行
+                let sameIdentity = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountA, accountC],
+                    summaries: [:], active: .managed(accountA.key), live: AccountSummary(current: live))
+                try expect(sameIdentity.map(\.source) == [.cli, .managed(accountA.key), .managed(accountC.key)]
+                           && sameIdentity[1].isCurrent && !sameIdentity[0].isCurrent && sameIdentity[0].status == .loading,
+                       "selected managed account must stay listed even when Codex CLI logs into the same account")
+                let signedOut = AccountSwitcherRows.build(cliSnapshot: nil, cliUsesAPIKey: false, managed: [], summaries: [:], active: .cli,
+                                                          live: AccountSummary(current: UsageData()))
+                let apiKey = AccountSwitcherRows.build(cliSnapshot: nil, cliUsesAPIKey: true, managed: [], summaries: [:], active: .cli,
+                                                       live: AccountSummary(current: UsageData()))
+                try expect(signedOut[0].title == "未登录 Codex" && signedOut[0].status == .unavailable
+                           && apiKey[0].title == "API Key 登录" && apiKey[0].status == .unavailable,
+                       "Codex CLI row must explain a missing or API-key login")
+                try expect(AccountMenuLayout.plainSummary(rows[0]) == "5h 90% · 7d 10%"
+                           && AccountMenuLayout.plainSummary(AccountRowModel(source: .cli, title: "t", tag: nil, isCurrent: true,
+                               remaining5h: nil, remaining7d: 7, status: .ok)) == "7d 7%",
+                       "summary text must list only the applicable windows")
+                let longTitle = String(repeating: "very.long.email", count: 6) + "@example.invalid"
+                let metrics = AccountMenuMetrics.current
+                let wideRow = AccountRowModel(source: .managed("k"), title: longTitle, tag: nil,
+                                              isCurrent: false, remaining5h: 100, remaining7d: 100, status: .ok)
+                let wideContent = AccountMenuLayout.contentWidth(for: [wideRow], metrics: metrics)
+                let wideTitle = AccountMenuLayout.attributedTitle(wideRow, contentWidth: wideContent, highlighted: false)
+                let wideStyle = wideTitle.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+                try expect(AccountMenuLayout.truncated(longTitle, to: 80, attributes: [.font: AccountMenuLayout.titleFont]).hasSuffix("…")
+                           && wideContent == AccountMenuLayout.maxWidth - metrics.titleX - metrics.trailingInset
+                           && wideStyle?.tabStops.first?.location == wideContent
+                           && wideStyle?.tabStops.first?.alignment == .right
+                           && wideTitle.string.hasPrefix("very.long.email") && wideTitle.string.contains("…\t")
+                           && wideTitle.string.hasSuffix("5h 100% · 7d 100%"),
+                       "over-long account title must truncate inside the maximum menu width")
+                try expect(metrics.rowHeight >= 16 && metrics.titleX == metrics.textInset + metrics.stateColumn,
+                       "native menu metrics were not measured")
+
+                // 其它时长的额度窗口（实测 Free 套餐：30 天窗口、secondary_window 为 null）
+                let freeQuota = Fetcher.parseUsage(["plan_type": "free", "rate_limit": [
+                    "primary_window": ["used_percent": 0, "limit_window_seconds": 2_592_000, "reset_after_seconds": 2_592_000],
+                    "secondary_window": NSNull()
+                ]], now: now, email: "free@example.invalid")
+                try expect(freeQuota.error == nil && freeQuota.fiveHourError == nil && freeQuota.sevenDayError == nil
+                           && freeQuota.fiveHour == nil && freeQuota.sevenDay == nil
+                           && freeQuota.fiveHourNotApplicable && !freeQuota.fiveHourUnavailable && !freeQuota.sevenDayUnavailable
+                           && freeQuota.otherWindow?.seconds == 2_592_000 && freeQuota.otherWindow?.usedPercent == 0
+                           && freeQuota.otherWindow?.title == "30 天窗口" && freeQuota.otherWindow?.barLabel == "30D"
+                           && freeQuota.otherWindow?.rowLabel == "30d" && freeQuota.otherWindow?.reset != nil,
+                           "a plan whose only window is not 5h/7d must not be reported as a parse failure")
+                // 已有已知窗口时未知时长仍按未知报错；已知窗口自身损坏时不被其它窗口兜底掩盖
+                try expect(badDuration.fiveHour == nil && badDuration.fiveHourError != nil && badDuration.otherWindow == nil,
+                           "unknown window duration next to a known window must stay an error")
+                let brokenKnown = Fetcher.parseUsage(["rate_limit": [
+                    "primary_window": ["used_percent": "bad", "limit_window_seconds": 18_000],
+                    "secondary_window": ["used_percent": 30, "limit_window_seconds": 2_592_000]
+                ]], now: now, email: nil)
+                try expect(brokenKnown.error != nil && brokenKnown.otherWindow == nil,
+                           "a malformed known window must not be masked by an unknown one")
+                try expect(OtherQuotaWindow(seconds: 3_600, usedPercent: 1, reset: nil).barLabel == "1H"
+                           && OtherQuotaWindow(seconds: 5_400, usedPercent: 1, reset: nil).title == "90 分钟窗口"
+                           && OtherQuotaWindow(seconds: 12_345, usedPercent: 1, reset: nil).barLabel == "12345S"
+                           && OtherQuotaWindow(seconds: 0, usedPercent: 1, reset: nil).barLabel == "额度",
+                           "other-window labels must follow the duration")
+                var freeSummaryQuota = QuotaData()
+                freeSummaryQuota.otherWindow = OtherQuotaWindow(seconds: 2_592_000, usedPercent: 12, reset: nil)
+                let freeRows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [], summaries: [:],
+                                                         active: .cli, live: AccountSummary(freeSummaryQuota))
+                try expect(freeRows.count == 1 && freeRows[0].status == .ok && freeRows[0].otherLabel == "30d"
+                           && freeRows[0].otherRemaining == 88 && AccountMenuLayout.plainSummary(freeRows[0]) == "30d 88%"
+                           && freeRows[0].accessibilityTitle.contains("30d 剩余 88%"),
+                           "account row must show the plan's own window")
+
+                // 5) 托管账号 401 续期：轮换只写进托管存储，~/.codex/auth.json 夹具逐字节不变
+                let cliAuthPath = root.appendingPathComponent("switch-auth.json").path
+                let cliDocument = try JSONSerialization.data(withJSONObject: authDocument("cli-a", "cli-r", "cli-i", "untouched"))
+                try cliDocument.write(to: URL(fileURLWithPath: cliAuthPath))
+                let mock = URLSessionConfiguration.ephemeral
+                mock.protocolClasses = [FetcherFixtureProtocol.self]
+                let usageBody = Data("{\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000},\"secondary_window\":{\"used_percent\":34,\"limit_window_seconds\":604800}}}".utf8)
+                func setHandler(_ handler: @escaping (URLRequest) -> (Int, [String: String], Data)) {
+                    FetcherFixtureProtocol.lock.lock()
+                    FetcherFixtureProtocol.handler = handler
+                    FetcherFixtureProtocol.lock.unlock()
+                }
+                func fetchQuota(_ snapshot: CodexAuth.Snapshot?, store: CredentialStore) -> QuotaData {
+                    let sem = DispatchSemaphore(value: 0)
+                    var result = QuotaData()
+                    Fetcher.fetchQuota(auth: snapshot, store: store, configuration: mock) { result = $0; sem.signal() }
+                    _ = sem.wait(timeout: .now() + 5)
+                    return result
+                }
+                setHandler { request in
+                    if request.url?.absoluteString == Fetcher.refreshURL {
+                        return (200, [:], Data("{\"access_token\":\"a-3\",\"refresh_token\":\"r-3\"}".utf8))
+                    }
+                    return request.value(forHTTPHeaderField: "Authorization") == "Bearer a-3" ? (200, [:], usageBody) : (401, [:], Data())
+                }
+                let rotatedResult = fetchQuota(store.account(key: accountA.key)?.snapshot, store: store.handle(key: accountA.key))
+                try expect(rotatedResult.error == nil && rotatedResult.fiveHour?.usedPercent == 12 && rotatedResult.sevenDay?.usedPercent == 34,
+                       "managed account 401 refresh failed (error=\(rotatedResult.error ?? "nil"))")
+                let rotated = store.account(key: accountA.key)
+                try expect(rotated?.tokens.accessToken == "a-3" && rotated?.tokens.refreshToken == "r-3" && rotated?.identity == identityA
+                           && rotated?.needsReauth == false, "rotation was not stored for the managed account")
+                let cliDocumentAfter = try Data(contentsOf: URL(fileURLWithPath: cliAuthPath))
+                try expect(cliDocumentAfter == cliDocument, "managed account refresh touched the Codex CLI auth file")
+
+                // 6) 续期被服务端明确拒绝 → 标记需重新登录；额度报错换成可操作的提示
+                setHandler { request in
+                    if request.url?.absoluteString == Fetcher.refreshURL {
+                        return (400, [:], Data("{\"error\":\"invalid_grant\"}".utf8))
+                    }
+                    return (401, [:], Data())
+                }
+                let rejectedResult = fetchQuota(store.account(key: accountC.key)?.snapshot, store: store.handle(key: accountC.key))
+                try expect(rejectedResult.error != nil && store.account(key: accountC.key)?.needsReauth == true,
+                       "invalid_grant must mark the managed account as needing re-login")
+                let needsReauthRows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: store.all,
+                                                                summaries: [:], active: .cli, live: AccountSummary(current: live))
+                try expect(needsReauthRows.last?.status == .needsReauth, "re-login row must show the needs-reauth state")
+                try expect(Fetcher.refreshRejectedPermanently(status: 400, data: Data("{\"error\":\"invalid_grant\"}".utf8))
+                           && Fetcher.refreshRejectedPermanently(status: 403, data: Data("{\"error\":\"invalid_grant\"}".utf8))
+                           && !Fetcher.refreshRejectedPermanently(status: 400, data: Data("{\"error\":\"other\"}".utf8))
+                           && !Fetcher.refreshRejectedPermanently(status: 500, data: Data("{\"error\":\"invalid_grant\"}".utf8))
+                           && !Fetcher.refreshRejectedPermanently(status: 200, data: Data())
+                           && !Fetcher.refreshRejectedPermanently(status: 400, data: nil),
+                       "refresh rejection classification wrong")
+
+                // 7) 授权码换 token：email 与 workspace 取自 id_token
+                setHandler { _ in (200, [:], Data("{\"access_token\":\"x\",\"refresh_token\":\"y\",\"id_token\":\"\(idC)\"}".utf8)) }
+                let exchangeSem = DispatchSemaphore(value: 0)
+                var exchangedTokens: CodexAuth.Tokens?
+                var exchangeError: String?
+                let exchangeRequest = AccountLogin.exchangeRequest(code: "c-1", pending: AccountLogin.Pending(verifier: "v", state: "s", port: 1457),
+                                                                  clientID: Fetcher.clientID)
+                Fetcher.exchangeLoginCode(exchangeRequest, configuration: mock) { exchangedTokens = $0; exchangeError = $1; exchangeSem.signal() }
+                _ = exchangeSem.wait(timeout: .now() + 5)
+                try expect(exchangeError == nil && exchangedTokens?.accessToken == "x" && exchangedTokens?.refreshToken == "y"
+                           && exchangedTokens?.email == "c@example.invalid" && exchangedTokens?.accountID == "acct-c",
+                       "login token exchange did not derive email and workspace from the id_token")
+
+                // 8) 登录协议：PKCE（RFC 7636 测试向量）、authorize 参数、回调判定、换 token 请求
+                guard let verifier = AccountLogin.randomBase64URL(count: 32) else { throw Failure(description: "random generator failed") }
+                try expect(verifier.count == 43 && AccountLogin.challenge(for: verifier).count == 43
+                           && AccountLogin.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                       "PKCE S256 challenge wrong")
+                let pending = AccountLogin.Pending(verifier: verifier, state: "st-123", port: 1457)
+                guard let authorizeURL = pending.authorizeURL(clientID: "app_test"),
+                      let authorizeQuery = URLComponents(url: authorizeURL, resolvingAgainstBaseURL: false)?.queryItems else {
+                    throw Failure(description: "authorize URL could not be built")
+                }
+                func query(_ items: [URLQueryItem], _ name: String) -> String? { items.first { $0.name == name }?.value }
+                try expect(authorizeURL.absoluteString.hasPrefix(AccountLogin.authorizeEndpoint + "?")
+                           && query(authorizeQuery, "redirect_uri") == "http://127.0.0.1:1457/auth/callback"
+                           && query(authorizeQuery, "code_challenge") == AccountLogin.challenge(for: verifier)
+                           && query(authorizeQuery, "code_challenge_method") == "S256" && query(authorizeQuery, "state") == "st-123"
+                           && query(authorizeQuery, "scope")?.contains("offline_access") == true
+                           && query(authorizeQuery, "client_id") == "app_test" && query(authorizeQuery, "response_type") == "code",
+                       "authorize URL is missing required parameters")
+                let callbackQuery = AccountLogin.callbackTarget(requestLine: "GET /auth/callback?code=abc%2Bdef&state=st-123 HTTP/1.1")
+                try expect(callbackQuery?.path == "/auth/callback" && query(callbackQuery?.query ?? [], "code") == "abc+def"
+                           && AccountLogin.callbackTarget(requestLine: "POST /auth/callback HTTP/1.1") == nil,
+                       "callback request line not parsed")
+                let validCallback = [URLQueryItem(name: "state", value: "st-123"), URLQueryItem(name: "code", value: "c-1")]
+                try expect(AccountLogin.evaluate(path: "/auth/callback", query: validCallback, state: "st-123") == .code("c-1")
+                           && AccountLogin.evaluate(path: "/auth/callback", query: validCallback, state: "other") == .ignore
+                           && AccountLogin.evaluate(path: "/auth/callback", query: [URLQueryItem(name: "state", value: "st-123")], state: "st-123") == .ignore
+                           && AccountLogin.evaluate(path: "/favicon.ico", query: validCallback, state: "st-123") == .ignore,
+                       "callback must be ignored unless state and code match")
+                try expect(AccountLogin.evaluate(path: "/auth/callback", query: [URLQueryItem(name: "error", value: "access_denied")],
+                                                 state: "st-123") == .denied("access_denied"), "authorization error not surfaced")
+                guard let tokenRequest = AccountLogin.exchangeRequest(code: "c+1", pending: pending, clientID: "app_test"),
+                      let tokenBody = tokenRequest.httpBody else { throw Failure(description: "token request could not be built") }
+                let tokenForm = String(data: tokenBody, encoding: .utf8) ?? ""
+                try expect(tokenRequest.httpMethod == "POST" && tokenRequest.url?.absoluteString == Fetcher.refreshURL
+                           && tokenForm.components(separatedBy: "&").sorted() == [
+                               "client_id=app%5Ftest", "code=c%2B1",
+                               "code_verifier=\(verifier.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? verifier)",
+                               "grant_type=authorization%5Fcode",
+                               "redirect_uri=http%3A%2F%2F127%2E0%2E0%2E1%3A1457%2Fauth%2Fcallback"].sorted(),
+                       "token exchange request malformed")
+
+                // 9) 存储保护：更新版本写的文件只读；损坏文件按空处理；写盘失败不留下半截状态
+                let futurePath = root.appendingPathComponent("accounts-future.json").path
+                let futureData = Data("{\"schema\":2,\"active\":\"cli\",\"accounts\":[]}".utf8)
+                try futureData.write(to: URL(fileURLWithPath: futurePath))
+                let future = ManagedAccountStore(path: futurePath)
+                var newerFormatRejected = false
+                do { _ = try future.upsert(tokens: accountTokens(idB, "b", "r")) } catch ManagedAccountStore.StoreError.newerFormat { newerFormatRejected = true }
+                let futureDataAfter = try Data(contentsOf: URL(fileURLWithPath: futurePath))
+                try expect(future.all.isEmpty && future.activeSource == .cli && newerFormatRejected && futureDataAfter == futureData,
+                       "store written by a newer version must stay read-only")
+                let corruptPath = root.appendingPathComponent("accounts-corrupt.json").path
+                try Data("{not json".utf8).write(to: URL(fileURLWithPath: corruptPath))
+                try expect(ManagedAccountStore(path: corruptPath).all.isEmpty && ManagedAccountStore(path: corruptPath).activeSource == .cli,
+                       "corrupt store must behave as empty")
+                let failing = ManagedAccountStore(path: accountsPath, writer: { _, _ in
+                    throw NSError(domain: "CodexUsage.SelfTest", code: 1)
+                })
+                var writeFailed = false
+                do { _ = try failing.upsert(tokens: accountTokens(idB, "b-9", "r-9")) } catch { writeFailed = true }
+                try expect(writeFailed && !failing.all.contains { $0.identity == "account:user-b|acct-b" }
+                           && ManagedAccountStore(path: accountsPath).all.count == 2,
+                       "failed store write must not leave a half-added account")
+
+                // 10) 端到端（仅 loopback）：端口被占则回退；state 不符的请求被拒且不打断登录；
+                //     真实回调经换 token 请求带回与浏览器所见一致的 PKCE；回调与超时都只生效一次
+                func pump(_ seconds: TimeInterval, _ done: () -> Bool) -> Bool {
+                    let deadline = Date().addingTimeInterval(seconds)
+                    while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+                    return done()
+                }
+                func requestLoopback(_ url: URL) -> (Int, String) {
+                    let sem = DispatchSemaphore(value: 0)
+                    var result: (Int, String) = (0, "")
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 5
+                    URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, _ in
+                        result = ((response as? HTTPURLResponse)?.statusCode ?? 0, String(data: data ?? Data(), encoding: .utf8) ?? "")
+                        sem.signal()
+                    }.resume()
+                    _ = sem.wait(timeout: .now() + 8)
+                    return result
+                }
+                let ready = DispatchSemaphore(value: 0)
+                let blockerParameters = NWParameters.tcp
+                blockerParameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                let blocker = try NWListener(using: blockerParameters)
+                blocker.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+                blocker.newConnectionHandler = { $0.cancel() }
+                blocker.start(queue: DispatchQueue(label: "CodexUsage-self-test.blocker"))
+                defer { blocker.cancel() }
+                guard ready.wait(timeout: .now() + 3) == .success, let blockedPort = blocker.port?.rawValue else {
+                    throw Failure(description: "could not occupy a loopback port for the fallback check")
+                }
+                var opened: URL?
+                var tokenExchangeRequest: URLRequest?
+                var loginCalls = 0
+                var loginResult: Result<CodexAuth.Tokens, AccountLogin.Failure>?
+                AccountLoginFlow.start(clientID: Fetcher.clientID, ports: [blockedPort, 0], timeout: 8,
+                                       exchange: { request, completion in
+                    tokenExchangeRequest = request
+                    completion(accountTokens(idC, "new-access", "new-refresh"), nil)
+                }, openBrowser: { opened = $0; return true }) { loginCalls += 1; loginResult = $0 }
+                guard pump(4, { opened != nil }), let opened, loginCalls == 0 else {
+                    throw Failure(description: "login flow did not reach the browser step")
+                }
+                let openedQuery = URLComponents(url: opened, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let redirect = query(openedQuery, "redirect_uri") ?? ""
+                guard var callback = URLComponents(string: redirect), let loginPort = callback.port,
+                      loginPort != blockedPort else { throw Failure(description: "login listener did not fall back from the occupied port") }
+                callback.queryItems = [URLQueryItem(name: "state", value: "bogus"), URLQueryItem(name: "code", value: "evil")]
+                let bogus = requestLoopback(callback.url!)
+                try expect(bogus.0 == 400 && loginCalls == 0, "callback with a wrong state must be rejected without ending the login")
+                let shownChallenge = query(openedQuery, "code_challenge") ?? ""
+                callback.queryItems = [URLQueryItem(name: "state", value: query(openedQuery, "state") ?? ""),
+                                       URLQueryItem(name: "code", value: "the-code")]
+                let accepted = requestLoopback(callback.url!)
+                try expect(accepted.0 == 200 && accepted.1.contains("登录成功") && pump(4, { loginCalls > 0 }) && loginCalls == 1,
+                       "valid callback was not accepted")
+                guard let tokenExchangeRequest, let exchangeBody = tokenExchangeRequest.httpBody else {
+                    throw Failure(description: "login callback did not produce a token exchange request")
+                }
+                let exchangeForm = String(data: exchangeBody, encoding: .utf8) ?? ""
+                let sentVerifier = exchangeForm.components(separatedBy: "&").first { $0.hasPrefix("code_verifier=") }
+                    .flatMap { String($0.dropFirst("code_verifier=".count)).removingPercentEncoding } ?? ""
+                try expect(sentVerifier.count == 43 && AccountLogin.challenge(for: sentVerifier) == shownChallenge
+                           && exchangeForm.contains("code=the%2Dcode") && exchangeForm.contains("redirect_uri=http%3A%2F%2F127%2E0%2E0%2E1%3A\(loginPort)%2Fauth%2Fcallback"),
+                       "token exchange must carry the PKCE verifier and redirect shown to the browser")
+                guard case .success(let loginTokens)? = loginResult, loginTokens.accessToken == "new-access" else {
+                    throw Failure(description: "login flow did not deliver the exchanged tokens")
+                }
+                _ = pump(0.3, { loginCalls > 1 })
+                try expect(loginCalls == 1, "login completion fired more than once")
+
+                var timeoutResult: Result<CodexAuth.Tokens, AccountLogin.Failure>?
+                var timeoutCalls = 0
+                AccountLoginFlow.start(clientID: Fetcher.clientID, ports: [0], timeout: 0.3,
+                                       exchange: { _, completion in completion(nil, "unexpected exchange") },
+                                       openBrowser: { _ in true }) { timeoutCalls += 1; timeoutResult = $0 }
+                guard pump(4, { timeoutCalls > 0 }) else { throw Failure(description: "login timeout never fired") }
+                guard case .failure(.timedOut)? = timeoutResult else { throw Failure(description: "login timeout was not reported") }
+                var browserResult: Result<CodexAuth.Tokens, AccountLogin.Failure>?
+                AccountLoginFlow.start(clientID: Fetcher.clientID, ports: [0], timeout: 5,
+                                       exchange: { _, completion in completion(nil, "unexpected exchange") },
+                                       openBrowser: { _ in false }) { browserResult = $0 }
+                guard pump(4, { browserResult != nil }) else { throw Failure(description: "browser failure never surfaced") }
+                guard case .failure(.browserUnavailable)? = browserResult else { throw Failure(description: "browser failure was not reported") }
+
+                // 监听器结束即释放：既不被自身回调持有，也不留下连接
+                weak var weakListener: AccountLoginListener?
+                var listenerFinished = false
+                autoreleasepool {
+                    let owned = AccountLoginListener(state: "st", onReady: { _ in }, onFinish: { _ in listenerFinished = true })
+                    weakListener = owned
+                    owned.start(ports: [0])
+                    _ = pump(2, { false })
+                    owned.cancel()
+                    _ = pump(2, { listenerFinished })
+                }
+                try expect(listenerFinished && weakListener == nil, "login listener outlived its completion")
+
+                // 11) 账号切换只推进一次代次；旧代次的迟到响应被拒绝
+                var currentIdentity: String? = "account:a"
+                var generation = 3
+                try expect(AccountIsolation.reconcile(identity: "account:b", current: &currentIdentity, generation: &generation)
+                           && currentIdentity == "account:b" && generation == 4, "account switch must advance the generation")
+                try expect(!AccountIsolation.reconcile(identity: "account:b", current: &currentIdentity, generation: &generation)
+                           && generation == 4, "repeated reconciliation must not advance the generation again")
+                try expect(!AccountIsolation.accepts(capturedGeneration: 3, currentGeneration: generation,
+                                                    capturedIdentity: "account:a", currentIdentity: currentIdentity),
+                       "late response from the previous account was accepted")
+                try expect(AccountSource(encoded: AccountSource.managed("k1").encoded) == .managed("k1")
+                           && AccountSource(encoded: "managed:") == .cli && AccountSource(encoded: "garbage") == .cli
+                           && AccountSource.cli.summaryKey == "cli" && AccountSource.managed("k1").summaryKey == "k1",
+                       "account source encoding round-trip failed")
             }
 
             // Batch 2 UI/Updater/Accessibility 离线回归：
@@ -10341,7 +11571,7 @@ enum CodexOfflineRegression {
                            "detached status button show must not leave panel open or presentedByHover stuck true")
             }
 
-            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, token value transition, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions)")
+            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, token value transition, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
             return 0
         } catch {
             fputs("CodexUsage --self-test: FAIL: \(error)\n", stderr)
@@ -10364,8 +11594,10 @@ func onceMode() {
     var cardsErrVar: String?
     var tiboVar: TiboFetchOutcome?
     var extVar: ExternalTokenScanner.Result?
+    let activeAccount = ManagedAccountStore.activeForDiagnostics()
+    print("account source: \(activeAccount.store is ManagedAccountHandle ? "managed" : "cli")")
     group.enter()
-    Fetcher.fetchQuota { r in
+    Fetcher.fetchQuota(auth: activeAccount.snapshot, store: activeAccount.store) { r in
         onceLock.lock(); quotaVar = r; onceLock.unlock()
         group.leave()
     }
@@ -10382,7 +11614,7 @@ func onceMode() {
         group.leave()
     }
     group.enter()
-    Fetcher.fetchResetCards { c, e in
+    Fetcher.fetchResetCards(auth: activeAccount.snapshot) { c, e in
         onceLock.lock(); cardsVar = c; cardsErrVar = e; onceLock.unlock()
         group.leave()
     }
@@ -10412,6 +11644,10 @@ func onceMode() {
         }
         print(line("5h", q.fiveHour))
         print(line("7d", q.sevenDay))
+        if let other = q.otherWindow {
+            print("other window: \(other.barLabel) remaining=\(Fmt.remainingPct(other.usedPercent))"
+                  + " reset=\(other.reset.map { Fmt.dayTime($0) } ?? "--")")
+        }
         if let rc = q.resetCredits { print("reset credits: \(rc)") }
         if let e = q.error { print("quota error: \(e)") }
     } else {
@@ -10484,13 +11720,14 @@ func onceMode() {
     }
 
     let ok = quota != nil && quota?.error == nil
-        && (quota?.fiveHour != nil || quota?.sevenDay != nil)
+        && (quota?.fiveHour != nil || quota?.sevenDay != nil || quota?.otherWindow != nil)
         && scan != nil && scan?.error == nil
     exit(ok ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--official-usage-check") {
-    switch OfficialUsageReader.read(expected: CodexAuth.load()) {
+    let activeAccount = ManagedAccountStore.activeForDiagnostics()
+    switch OfficialUsageReader.read(expected: activeAccount.snapshot, current: { activeAccount.store.load() }) {
     case .success(let snapshot):
         let sampled = Date()
         let sampleDay = LocalScanDay.key(sampled)
