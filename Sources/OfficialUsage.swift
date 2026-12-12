@@ -72,12 +72,16 @@ enum OfficialUsageReader {
         return request
     }
 
+    /// current 返回同一账号的最新凭据，用于请求前后两次复核（默认读 authPath）；
+    /// App 托管账号传自己存储的读取闭包，不经过 ~/.codex/auth.json。
     static func read(expected: CodexAuth.Snapshot?, timeout: TimeInterval = 15,
                      authPath: String = CodexAuth.authPath,
+                     current: (() -> CodexAuth.Snapshot?)? = nil,
                      configuration: URLSessionConfiguration = .ephemeral) -> Result<OfficialUsageSnapshot, Failure> {
+        let latest = current ?? { CodexAuth.load(at: authPath) }
         guard let expected = expected, let identity = CodexAuth.identity(expected),
               let request = request(expected: expected),
-              let before = CodexAuth.load(at: authPath), CodexAuth.sameAuth(expected.tokens, before.tokens),
+              let before = latest(), CodexAuth.sameAuth(expected.tokens, before.tokens),
               CodexAuth.identity(before) == identity else { return .failure(.identityMismatch) }
         let delegate = BoundedProfileDelegate()
         configuration.timeoutIntervalForRequest = timeout; configuration.timeoutIntervalForResource = timeout
@@ -86,7 +90,7 @@ enum OfficialUsageReader {
         let waited = delegate.finished.wait(timeout: .now() + timeout)
         if waited != .success { task.cancel(); session.invalidateAndCancel(); return .failure(.timeout) }
         session.finishTasksAndInvalidate()
-        guard let after = CodexAuth.load(at: authPath), CodexAuth.sameAuth(expected.tokens, after.tokens),
+        guard let after = latest(), CodexAuth.sameAuth(expected.tokens, after.tokens),
               CodexAuth.identity(after) == identity else { return .failure(.identityMismatch) }
         guard delegate.error == nil, !delegate.overflow else { return .failure(.unavailable) }
         if delegate.status == 401 { return .failure(.unauthorized) }

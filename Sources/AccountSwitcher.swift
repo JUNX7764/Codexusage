@@ -1,0 +1,949 @@
+import AppKit
+import CryptoKit
+import Network
+import Security
+
+// MARK: - 账号切换：托管账号存储 + App 内登录
+//
+// Codex 的 refresh token 是一次性轮换的：一份凭据被任一实例续期后，其余副本全部失效
+// （openai/codex #15502）。多账号因此不能靠拷贝 ~/.codex/auth.json 实现——托管账号必须是
+// 本 App 独立发起的 OAuth 登录，凭据只存 App 私有存储、只由本 App 续期。
+// ~/.codex/auth.json 仍只属于 Codex CLI：托管账号的读写与续期不经过它，CLI 账号沿用 CodexAuth 链路。
+
+/// 当前生效账号的来源。cli = 跟随 ~/.codex/auth.json（Codex CLI 登录态，与引入账号切换前一致）；
+/// managed = App 内登录的托管账号，以存储内的稳定键标识。
+enum AccountSource: Equatable {
+    case cli
+    case managed(String)
+
+    var encoded: String {
+        switch self {
+        case .cli: return "cli"
+        case .managed(let key): return "managed:" + key
+        }
+    }
+
+    init(encoded: String) {
+        let key = String(encoded.dropFirst("managed:".count))
+        self = encoded.hasPrefix("managed:") && !key.isEmpty ? .managed(key) : .cli
+    }
+}
+
+struct ManagedAccount: Equatable {
+    var key: String
+    var tokens: CodexAuth.Tokens
+    var addedAt: Date
+    /// 续期被服务端明确拒绝（refresh token 已失效），需用户重新登录；凭据原样保留只为展示邮箱
+    var needsReauth: Bool
+
+    var snapshot: CodexAuth.Snapshot { CodexAuth.Snapshot(tokens: tokens) }
+    /// 与 ~/.codex/auth.json 账号同一套稳定身份（account:<sub>|<workspace>），周期历史分区天然一致
+    var identity: String? { CodexAuth.identity(snapshot) }
+
+    static func == (lhs: ManagedAccount, rhs: ManagedAccount) -> Bool {
+        lhs.key == rhs.key && lhs.addedAt == rhs.addedAt && lhs.needsReauth == rhs.needsReauth
+            && lhs.tokens.email == rhs.tokens.email && CodexAuth.sameAuth(lhs.tokens, rhs.tokens)
+    }
+}
+
+/// 托管账号凭据存储：~/Library/Application Support/CodexUsage/accounts-v1.json（0600，目录 0700）。
+/// 本 App 是唯一写者：文件只在首次访问时读一次，此后读走内存、写立即落盘；所有入口都在锁内，
+/// 401 续期回调来自 URLSession 队列也能安全写入。身份不落盘，加载后由凭据现算。
+final class ManagedAccountStore {
+    typealias Writer = (_ data: Data, _ path: String) throws -> Void
+
+    private struct StoredAccount: Codable {
+        var key: String
+        var accessToken: String
+        var refreshToken: String?
+        var idToken: String?
+        var accountID: String?
+        var addedAt: Date
+        var needsReauth: Bool
+
+        var model: ManagedAccount {
+            ManagedAccount(key: key, tokens: CodexAuth.Tokens(accessToken: accessToken, refreshToken: refreshToken,
+                idToken: idToken, email: CodexAuth.jwtEmail(idToken), accountID: accountID),
+                addedAt: addedAt, needsReauth: needsReauth)
+        }
+    }
+
+    private struct Header: Decodable { var schema: Int? }
+
+    private struct Document: Codable {
+        var schema = 1
+        var active = AccountSource.cli.encoded
+        var accounts: [StoredAccount] = []
+    }
+
+    enum StoreError: Error {
+        /// 文件由更新版本的 CodexUsage 写入：本版本只读，不用旧格式覆盖
+        case newerFormat
+        case writeFailed
+    }
+
+    static func defaultPath() -> String {
+        NSHomeDirectory() + "/Library/Application Support/CodexUsage/accounts-v1.json"
+    }
+
+    /// 身份只以哈希前缀出现在文件里，与 QuotaCycleCoordinator.accountKey 的做法一致
+    static func key(forIdentity identity: String) -> String {
+        SHA256.hash(data: Data(("managed-account-v1|" + identity).utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private let lock = NSLock()
+    private let path: String
+    private let writer: Writer
+    private var document = Document()
+    private var isLoaded = false
+    private var isNewerFormat = false
+
+    init(path: String = ManagedAccountStore.defaultPath(),
+         writer: @escaping Writer = { data, target in try AtomicJSONFile.replace(data, at: target) }) {
+        self.path = path
+        self.writer = writer
+    }
+
+    // 调用方持锁
+    private func loadIfNeeded() {
+        guard !isLoaded else { return }
+        isLoaded = true
+        // 文件缺失或无法解析按空处理；损坏文件原样保留，直到下一次成功写入才被替换
+        guard let data = FileManager.default.contents(atPath: path) else { return }
+        // 更新版本写的文件不能被本版本的旧格式覆盖：降级运行期间整个存储只读
+        if let schema = (try? JSONDecoder().decode(Header.self, from: data))?.schema, schema != 1 {
+            isNewerFormat = true
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode(Document.self, from: data) else { return }
+        document = decoded
+        if let key = activeKeyLocked, accountLocked(key: key) == nil {
+            document.active = AccountSource.cli.encoded
+        }
+    }
+
+    private var activeSourceLocked: AccountSource { AccountSource(encoded: document.active) }
+    private var activeKeyLocked: String? {
+        if case .managed(let key) = activeSourceLocked { return key }
+        return nil
+    }
+
+    private func accountLocked(key: String) -> ManagedAccount? {
+        document.accounts.first { $0.key == key }?.model
+    }
+
+    /// 落盘失败只记日志（不含任何凭据内容）；返回是否写成功
+    @discardableResult
+    private func persistLocked() -> Bool {
+        guard !isNewerFormat else { return false }
+        do {
+            try writer(try JSONEncoder().encode(document), path)
+            excludeFromBackupLocked()
+            return true
+        } catch {
+            NSLog("[CodexUsage] managed account store write failed: %@", (error as NSError).domain)
+            return false
+        }
+    }
+
+    /// 凭据文件不进 Time Machine 等备份
+    private func excludeFromBackupLocked() {
+        var url = URL(fileURLWithPath: path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    var activeSource: AccountSource {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return activeSourceLocked
+    }
+
+    func account(key: String) -> ManagedAccount? {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return accountLocked(key: key)
+    }
+
+    var all: [ManagedAccount] {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return document.accounts.map { $0.model }.sorted { $0.addedAt < $1.addedAt }
+    }
+
+    /// 切换当前账号；指向不存在的托管账号时忽略，不改变现状
+    func setActive(_ source: AccountSource) {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        if case .managed(let key) = source, accountLocked(key: key) == nil { return }
+        guard source != activeSourceLocked else { return }
+        document.active = source.encoded
+        persistLocked()
+    }
+
+    /// 登录成功后入库：按稳定身份定键，同身份覆盖旧凭据（重新登录）并清除失效标记。
+    /// 必须先落盘再返回——刚换到的 refresh token 只存在这一份，写不进去就不算添加成功。
+    /// 身份不稳定（缺 sub 或 workspace）的登录不接受，返回 nil。
+    @discardableResult
+    func upsert(tokens: CodexAuth.Tokens, now: Date = Date()) throws -> ManagedAccount? {
+        let identity = CodexAuth.identity(CodexAuth.Snapshot(tokens: tokens))
+        guard let identity, identity.hasPrefix("account:") else { return nil }
+        let key = Self.key(forIdentity: identity)
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        var accounts = document.accounts
+        var stored = StoredAccount(key: key, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
+            idToken: tokens.idToken, accountID: tokens.accountID, addedAt: now, needsReauth: false)
+        if let index = accounts.firstIndex(where: { $0.key == key }) {
+            stored.addedAt = accounts[index].addedAt
+            accounts[index] = stored
+        } else {
+            accounts.append(stored)
+        }
+        guard !isNewerFormat else { throw StoreError.newerFormat }
+        let previous = document
+        document.accounts = accounts
+        guard persistLocked() else {
+            document = previous
+            throw StoreError.writeFailed
+        }
+        return stored.model
+    }
+
+    /// 移除托管账号；移除的正是当前账号时回落到 Codex CLI 账号。返回是否真的移除了
+    @discardableResult
+    func remove(key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        guard let index = document.accounts.firstIndex(where: { $0.key == key }) else { return false }
+        document.accounts.remove(at: index)
+        if activeKeyLocked == key { document.active = AccountSource.cli.encoded }
+        persistLocked()
+        return true
+    }
+
+    /// 401 续期使用某个账号的读写句柄：只读写该账号，绝不触碰 ~/.codex/auth.json
+    func handle(key: String) -> ManagedAccountHandle { ManagedAccountHandle(store: self, key: key) }
+
+    /// 命令行诊断（--once / --official-usage-check）按「当前显示账号」取凭据，与面板同源
+    static func activeForDiagnostics() -> (snapshot: CodexAuth.Snapshot?, store: CredentialStore) {
+        let store = ManagedAccountStore()
+        let file = CodexAuth.loadWithMode()
+        if case .managed(let key) = store.activeSource, let account = store.account(key: key) {
+            return (account.snapshot, store.handle(key: key))
+        }
+        return (file.snapshot, CodexAuthFileStore())
+    }
+
+    // 句柄入口（同样持锁）
+    fileprivate func rotate(key: String, expected: CodexAuth.Tokens, accessToken: String,
+                            refreshToken: String?, idToken: String?) -> (access: String, wrote: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        guard let index = document.accounts.firstIndex(where: { $0.key == key }) else { return ("", false) }
+        // 与 auth.json 写回同一纪律：只改 token 字段，比对失败即放弃（另一路续期已先完成）
+        guard CodexAuth.sameAuth(expected, document.accounts[index].model.tokens) else {
+            return (document.accounts[index].accessToken, false)
+        }
+        document.accounts[index].accessToken = accessToken
+        if let refreshToken, !refreshToken.isEmpty { document.accounts[index].refreshToken = refreshToken }
+        if let idToken, !idToken.isEmpty { document.accounts[index].idToken = idToken }
+        document.accounts[index].needsReauth = false
+        // 写盘失败时内存仍保留新凭据（本进程可继续用），重启后读到旧凭据会经 invalid_grant 转为需重新登录
+        return (accessToken, persistLocked())
+    }
+
+    fileprivate func markNeedsReauth(key: String) {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        guard let index = document.accounts.firstIndex(where: { $0.key == key }),
+              !document.accounts[index].needsReauth else { return }
+        document.accounts[index].needsReauth = true
+        persistLocked()
+    }
+}
+
+final class ManagedAccountHandle: CredentialStore {
+    private let store: ManagedAccountStore
+    private let key: String
+    init(store: ManagedAccountStore, key: String) {
+        self.store = store
+        self.key = key
+    }
+    let readFailureMessage = "账号凭据不可用"
+    let writeFailureMessage = "保存账号凭据失败"
+    func load() -> CodexAuth.Snapshot? { store.account(key: key)?.snapshot }
+    func commitRotated(expected: CodexAuth.Tokens, accessToken: String, refreshToken: String?, idToken: String?)
+        throws -> (access: String, wrote: Bool) {
+        store.rotate(key: key, expected: expected, accessToken: accessToken, refreshToken: refreshToken, idToken: idToken)
+    }
+    func refreshRejectedPermanently() { store.markNeedsReauth(key: key) }
+}
+
+// MARK: - 账号菜单行模型
+
+/// 非当前账号的额度摘要：慢速档每 5 分钟查一次，只供菜单行展示，不进面板、不写周期历史
+struct AccountSummary: Equatable {
+    var remaining5h: Int?
+    var remaining7d: Int?
+    /// 套餐只有非 5h/7d 窗口时的标签与剩余（如 Free 套餐的 30 天窗口：「30d」/100）
+    var otherLabel: String?
+    var otherRemaining: Int?
+    var failed = false
+
+    init() {}
+    init(_ result: QuotaData) {
+        remaining5h = result.fiveHourNotApplicable ? nil : Fmt.remaining(result.fiveHour?.usedPercent)
+        remaining7d = Fmt.remaining(result.sevenDay?.usedPercent)
+        otherLabel = result.otherWindow?.rowLabel
+        otherRemaining = result.otherWindow.flatMap { Fmt.remaining($0.usedPercent) }
+        failed = result.error != nil
+    }
+
+    /// 当前账号直接取面板已合并的数值
+    init(current usage: UsageData) {
+        self.init()
+        remaining5h = usage.fiveHourNotApplicable ? nil : Fmt.remaining(usage.fiveHour?.usedPercent)
+        remaining7d = Fmt.remaining(usage.sevenDay?.usedPercent)
+        otherLabel = usage.otherWindow?.rowLabel
+        otherRemaining = usage.otherWindow.flatMap { Fmt.remaining($0.usedPercent) }
+        failed = usage.quotaError != nil
+    }
+}
+
+struct AccountRowModel: Equatable {
+    enum Status: Equatable { case ok, loading, needsReauth, unavailable, failed }
+    var source: AccountSource
+    var title: String
+    /// 行内来源标记：仅 Codex CLI 当前登录的账号带 "CLI"
+    var tag: String?
+    var isCurrent: Bool
+    var remaining5h: Int?
+    var remaining7d: Int?
+    var otherLabel: String? = nil
+    var otherRemaining: Int? = nil
+    var status: Status
+
+    /// 完整的辅助功能描述（邮箱、来源、是否当前、额度），挂在菜单项的辅助功能帮助上
+    var accessibilityTitle: String {
+        var parts = [title]
+        if let tag { parts.append(tag == "CLI" ? "Codex CLI 登录账号" : tag) }
+        if isCurrent { parts.append("当前显示") }
+        switch status {
+        case .ok:
+            if let remaining5h { parts.append("5 小时剩余 \(remaining5h)%") }
+            if let remaining7d { parts.append("7 天剩余 \(remaining7d)%") }
+            if let otherLabel, let otherRemaining { parts.append("\(otherLabel) 剩余 \(otherRemaining)%") }
+        case .loading: parts.append("额度加载中")
+        case .needsReauth: parts.append("需要重新登录")
+        case .unavailable: parts.append("无额度数据")
+        case .failed: parts.append("额度查询失败")
+        }
+        return parts.joined(separator: "，")
+    }
+}
+
+enum AccountSwitcherRows {
+    /// 组装菜单行：Codex CLI 当前登录账号固定第一行，其后是按添加顺序的托管账号。
+    /// 托管账号与 CLI 当前账号身份相同时不单列（CLI 行优先；CLI 换号后它自然重新出现），
+    /// 但它正是当前显示的账号时必须保留——否则菜单里没有带勾选的行。
+    /// `live` 是当前账号的面板实时值；非当前账号取 5 分钟摘要。
+    static func build(cliSnapshot: CodexAuth.Snapshot?, cliUsesAPIKey: Bool, managed: [ManagedAccount],
+                      summaries: [String: AccountSummary], active: AccountSource, live: AccountSummary) -> [AccountRowModel] {
+        let cliIdentity = CodexAuth.identity(cliSnapshot)
+        let cliSummary: AccountSummary? = cliSnapshot == nil ? nil : (active == .cli ? live : summaries[AccountSource.cli.summaryKey])
+        var rows = [AccountRowModel(
+            source: .cli,
+            title: cliSnapshot?.tokens.email ?? (cliUsesAPIKey ? "API Key 登录" : "未登录 Codex"),
+            tag: "CLI",
+            isCurrent: active == .cli,
+            remaining5h: cliUsesAPIKey ? nil : cliSummary?.remaining5h,
+            remaining7d: cliUsesAPIKey ? nil : cliSummary?.remaining7d,
+            otherLabel: cliUsesAPIKey ? nil : cliSummary?.otherLabel,
+            otherRemaining: cliUsesAPIKey ? nil : cliSummary?.otherRemaining,
+            status: cliSnapshot == nil || cliUsesAPIKey ? .unavailable : status(cliSummary))]
+        for account in managed where isListed(account, cliIdentity: cliIdentity, active: active) {
+            let summary = active == .managed(account.key) ? live : summaries[account.key]
+            rows.append(AccountRowModel(
+                source: .managed(account.key),
+                title: account.tokens.email ?? accountTitle(account.tokens.accountID),
+                tag: nil,
+                isCurrent: active == .managed(account.key),
+                remaining5h: summary?.remaining5h,
+                remaining7d: summary?.remaining7d,
+                otherLabel: summary?.otherLabel,
+                otherRemaining: summary?.otherRemaining,
+                status: account.needsReauth ? .needsReauth : status(summary)))
+        }
+        return rows
+    }
+
+    /// 托管账号是否在菜单里单列：与 Codex CLI 当前账号同身份、且不是当前账号的托管账号被 CLI 行吸收。
+    /// 菜单行与后台摘要共用这一条规则，避免两处各写一遍后走样。
+    static func isListed(_ account: ManagedAccount, cliIdentity: String?, active: AccountSource) -> Bool {
+        guard active != .managed(account.key) else { return true }
+        return !(cliIdentity != nil && account.identity == cliIdentity)
+    }
+
+    /// 还没有摘要 = 加载中；摘要标记失败 = 查询失败
+    private static func status(_ summary: AccountSummary?) -> AccountRowModel.Status {
+        guard let summary else { return .loading }
+        return summary.failed ? .failed : .ok
+    }
+
+    static func accountTitle(_ accountID: String?) -> String {
+        guard let accountID, accountID.count >= 4 else { return "已添加账号" }
+        return "账号 ····" + String(accountID.suffix(4))
+    }
+}
+
+extension AccountSource {
+    var summaryKey: String {
+        switch self {
+        case .cli: return "cli"
+        case .managed(let key): return key
+        }
+    }
+}
+
+// MARK: - 账号菜单行（标准菜单项 + 制表位右对齐摘要）
+//
+// 账号行用标准 NSMenuItem：点击、悬停高亮、键盘选择与 VoiceOver 全部是系统原生行为。
+// 实测 macOS 27：给菜单项挂自定义视图后，系统不画悬停高亮，真实鼠标点击也不触发它的 action。
+// 右对齐的额度摘要用右对齐制表位实现：制表位位置 = 内容宽；菜单里有子菜单项时，系统会在所有项
+// 右侧预留箭头列（实测 33pt），摘要与菜单右缘因此隔一个箭头列。高亮时整体换成菜单高亮文字色。
+
+/// 当前系统菜单的原生度量（用 NSMenu.size 差值量得，不写死常量）
+struct AccountMenuMetrics: Equatable {
+    var rowHeight: CGFloat
+    /// 标准项标题距菜单左缘（无勾选列时）
+    var textInset: CGFloat
+    /// 勾选列宽：任一菜单项带 state 时，系统为所有标准项预留
+    var stateColumn: CGFloat
+    var trailingInset: CGFloat
+
+    /// 账号行标题的起点（与带勾选列的标准项标题对齐）
+    var titleX: CGFloat { textInset + stateColumn }
+
+    static let fallback = AccountMenuMetrics(rowHeight: 22, textInset: 14, stateColumn: 18, trailingInset: 14)
+
+    static func measure() -> AccountMenuMetrics {
+        func menu(_ titles: [String], state: NSControl.StateValue = .off) -> NSMenu {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for (index, title) in titles.enumerated() {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.state = index == 0 ? state : .off
+                menu.addItem(item)
+            }
+            menu.update()
+            return menu
+        }
+        let one = menu(["Standard One"]).size
+        let two = menu(["Standard One", "Standard Two"]).size
+        let single = menu(["A"]).size.width, double = menu(["AA"]).size.width
+        // 菜单宽 = 左边距 + 文本 + 右边距；文本宽度用多一个字符的差值消掉
+        let insets = single - (double - single)
+        let rowHeight = two.height - one.height
+        let stateColumn = menu(["Standard One"], state: .on).size.width - one.width
+        guard rowHeight >= 16, insets >= 8, stateColumn >= 4 else { return .fallback }
+        return AccountMenuMetrics(rowHeight: rowHeight.rounded(), textInset: (insets / 2).rounded(),
+                                  stateColumn: stateColumn.rounded(), trailingInset: (insets / 2).rounded())
+    }
+
+    /// 量一次即缓存；量不出合理值时退回保守常量
+    static let current = measure()
+}
+
+enum AccountMenuLayout {
+    static let minWidth: CGFloat = 248
+    static let maxWidth: CGFloat = 372
+    /// 标题与来源标记、来源标记与额度摘要之间的最小间距
+    static let tagGap: CGFloat = 6
+    static let columnGap: CGFloat = 14
+
+    static let titleFont = NSFont.menuFont(ofSize: 0)
+    static let tagFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    static let summaryFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+
+    /// 额度摘要文字。highlighted 时整体用菜单高亮文字色，与标准项一致
+    static func summary(_ row: AccountRowModel, highlighted: Bool) -> NSAttributedString {
+        if highlighted {
+            return NSAttributedString(string: plainSummary(row), attributes: [
+                .font: summaryFont, .foregroundColor: NSColor.selectedMenuItemTextColor])
+        }
+        var attributes: [NSAttributedString.Key: Any] = [.font: summaryFont, .foregroundColor: NSColor.secondaryLabelColor]
+        guard row.status == .ok else {
+            // 非正常态整句一个颜色；文案与 plainSummary 同源
+            switch row.status {
+            case .needsReauth: attributes[.foregroundColor] = PanelAccent.codex.color
+            case .failed: attributes[.foregroundColor] = NSColor.systemRed
+            default: break
+            }
+            return NSAttributedString(string: plainSummary(row), attributes: attributes)
+        }
+        let result = NSMutableAttributedString()
+        for (index, window) in windows(row).enumerated() {
+            if index > 0 { result.append(NSAttributedString(string: " · ", attributes: [.font: summaryFont, .foregroundColor: NSColor.tertiaryLabelColor])) }
+            result.append(NSAttributedString(string: window.0 + " ", attributes: attributes))
+            result.append(NSAttributedString(string: "\(window.1)%", attributes: [
+                .font: summaryFont, .foregroundColor: RemainingColorTier(remaining: window.1).color()]))
+        }
+        if result.length == 0 { result.append(NSAttributedString(string: "—", attributes: attributes)) }
+        return result
+    }
+
+    /// 摘要的纯文本（高亮态与宽度计算共用）
+    static func plainSummary(_ row: AccountRowModel) -> String {
+        switch row.status {
+        case .ok:
+            let parts = windows(row).map { "\($0.0) \($0.1)%" }
+            return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+        case .loading: return "加载中…"
+        case .needsReauth: return "需重新登录"
+        case .unavailable: return "—"
+        case .failed: return "查询失败"
+        }
+    }
+
+    /// 该行适用的额度窗口（标签 + 剩余）：5 小时、7 天、套餐自有的其它时长
+    private static func windows(_ row: AccountRowModel) -> [(String, Int)] {
+        [row.remaining5h.map { ("5h", $0) }, row.remaining7d.map { ("7d", $0) }, otherWindow(row)].compactMap { $0 }
+    }
+
+    /// 套餐自有的窗口（标签 + 剩余），两个字段都齐才算
+    private static func otherWindow(_ row: AccountRowModel) -> (String, Int)? {
+        guard let label = row.otherLabel, let remaining = row.otherRemaining else { return nil }
+        return (label, remaining)
+    }
+
+    private static func tagWidth(_ row: AccountRowModel) -> CGFloat {
+        row.tag.map { ceil(($0 as NSString).size(withAttributes: [.font: tagFont]).width) + tagGap } ?? 0
+    }
+
+    /// 各行「标题 + 来源标记 + 间距 + 摘要」的自然宽度，夹在菜单最小宽与最大宽之间（均扣除标题起点与右边距）。
+    /// 它同时是制表位位置：摘要右缘 = 标题起点 + 内容宽。菜单里有子菜单项时，系统还会在所有项右侧预留
+    /// 箭头列（实测 macOS 27 为 33pt），摘要与菜单右缘的间距因此比右边距宽一个箭头列。
+    static func contentWidth(for rows: [AccountRowModel], metrics: AccountMenuMetrics) -> CGFloat {
+        var widest: CGFloat = 0
+        for row in rows {
+            let title = (row.title as NSString).size(withAttributes: [.font: titleFont]).width
+            let summary = ceil(summary(row, highlighted: false).size().width)
+            widest = max(widest, title + tagWidth(row) + columnGap + summary)
+        }
+        let minimum = minWidth - metrics.titleX - metrics.trailingInset
+        let maximum = maxWidth - metrics.titleX - metrics.trailingInset
+        return min(max(ceil(widest), minimum), maximum)
+    }
+
+    /// 一行账号的菜单项标题：邮箱居左（放不下时尾部截断）、摘要右对齐于制表位（位置 = 内容宽）
+    static func attributedTitle(_ row: AccountRowModel, contentWidth: CGFloat, highlighted: Bool) -> NSAttributedString {
+        let titleColor = highlighted ? NSColor.selectedMenuItemTextColor : NSColor.textColor
+        let titleAttributes: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: titleColor]
+        let summary = summary(row, highlighted: highlighted)
+        let available = max(contentWidth - tagWidth(row) - columnGap - ceil(summary.size().width), 0)
+        let result = NSMutableAttributedString()
+        result.append(NSAttributedString(string: truncated(row.title, to: available, attributes: titleAttributes), attributes: titleAttributes))
+        if let tag = row.tag {
+            result.append(NSAttributedString(string: "  " + tag, attributes: [
+                .font: tagFont,
+                .foregroundColor: highlighted ? NSColor.selectedMenuItemTextColor.withAlphaComponent(0.72) : .secondaryLabelColor]))
+        }
+        result.append(NSAttributedString(string: "\t", attributes: titleAttributes))
+        result.append(summary)
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .right, location: contentWidth, options: [:])]
+        style.lineBreakMode = .byTruncatingTail
+        result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: result.length))
+        return result
+    }
+
+    /// 单行尾部截断：放不下时保留放得下的最长前缀加省略号
+    static func truncated(_ text: String, to width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> String {
+        guard (text as NSString).size(withAttributes: attributes).width > width else { return text }
+        var prefix = Substring(text)
+        while !prefix.isEmpty, ((prefix + "…") as NSString).size(withAttributes: attributes).width > width {
+            prefix = prefix.dropLast()
+        }
+        return prefix.isEmpty ? "" : prefix + "…"
+    }
+}
+
+/// 账号菜单项携带的数据：菜单项的 representedObject；高亮切换时在两份标题之间替换
+final class AccountMenuEntry: NSObject {
+    let row: AccountRowModel
+    let normal: NSAttributedString
+    let highlighted: NSAttributedString
+
+    init(row: AccountRowModel, contentWidth: CGFloat) {
+        self.row = row
+        normal = AccountMenuLayout.attributedTitle(row, contentWidth: contentWidth, highlighted: false)
+        highlighted = AccountMenuLayout.attributedTitle(row, contentWidth: contentWidth, highlighted: true)
+    }
+}
+
+// MARK: - App 内登录（OAuth 授权码 + PKCE）
+
+/// 协议参数对齐 Codex CLI（codex-rs/login）：client_id 复用其公开值，回调只监听 loopback。
+enum AccountLogin {
+    enum Failure: Equatable, Error {
+        /// 超时未收到回调，或本 App 主动取消
+        case timedOut
+        case portInUse
+        case browserUnavailable
+        /// 授权服务器在回调里返回 error（如 access_denied）
+        case rejected(String)
+        case exchangeFailed(String)
+    }
+
+    static let authorizeEndpoint = "https://auth.openai.com/oauth/authorize"
+    static let callbackPath = "/auth/callback"
+    static let scope = "openid profile email offline_access"
+    /// 1455 被占用（如同时有 codex login 在跑）时回退 1457，与上游一致
+    static let ports: [UInt16] = [1455, 1457]
+    static let timeout: TimeInterval = 600
+
+    struct Pending: Equatable {
+        let verifier: String
+        let state: String
+        let port: UInt16
+
+        /// 与 Codex CLI 一致用 127.0.0.1（监听也只绑 IPv4 loopback，避免 localhost 解析到 ::1）
+        var redirectURI: String { "http://127.0.0.1:\(port)\(AccountLogin.callbackPath)" }
+
+        /// prompt=select_account 让授权页弹出账号选择：浏览器若已登录着 CLI 那个账号，不加会直接授权它
+        func authorizeURL(clientID: String) -> URL? {
+            let items = [
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "client_id", value: clientID),
+                URLQueryItem(name: "redirect_uri", value: redirectURI),
+                URLQueryItem(name: "scope", value: AccountLogin.scope),
+                URLQueryItem(name: "code_challenge", value: AccountLogin.challenge(for: verifier)),
+                URLQueryItem(name: "code_challenge_method", value: "S256"),
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "id_token_add_organizations", value: "true"),
+                URLQueryItem(name: "originator", value: "codex-cli-rs"),
+                URLQueryItem(name: "prompt", value: "select_account")
+            ]
+            var components = URLComponents(string: AccountLogin.authorizeEndpoint)
+            components?.queryItems = items
+            return components?.url
+        }
+    }
+
+    static func randomBase64URL(count: Int) -> String? {
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else { return nil }
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// PKCE S256：BASE64URL(SHA256(verifier))
+    static func challenge(for verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// 请求行 "GET <target> HTTP/1.1" → (路径, 查询参数)
+    static func callbackTarget(requestLine: String) -> (path: String, query: [URLQueryItem])? {
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2, parts[0].uppercased() == "GET",
+              let components = URLComponents(string: "http://127.0.0.1" + parts[1]) else { return nil }
+        return (components.path, components.queryItems ?? [])
+    }
+
+    /// 回调请求的判定
+    enum CallbackVerdict: Equatable {
+        /// 授权成功，拿 code 去换 token
+        case code(String)
+        /// 授权服务器在回调里带了 error（如 access_denied）
+        case denied(String)
+        /// 不是本次回调（路径不符 / state 不符 / 缺 code）：拒绝该请求并继续等
+        case ignore
+    }
+
+    /// state 比对不通过只拒绝本次请求、不终止登录：乱入的请求（预取、扫描）不能打断真正的回调
+    static func evaluate(path: String, query: [URLQueryItem], state: String) -> CallbackVerdict {
+        guard path == callbackPath else { return .ignore }
+        if let error = query.first(where: { $0.name == "error" })?.value, !error.isEmpty {
+            return .denied(error)
+        }
+        guard let returned = query.first(where: { $0.name == "state" })?.value,
+              constantTimeEqual(returned, state),
+              let code = query.first(where: { $0.name == "code" })?.value, !code.isEmpty else { return .ignore }
+        return .code(code)
+    }
+
+    static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Data(lhs.utf8), right = Data(rhs.utf8)
+        guard left.count == right.count else { return false }
+        var difference: UInt8 = 0
+        for index in left.indices { difference |= left[index] ^ right[index] }
+        return difference == 0
+    }
+
+    static func exchangeRequest(code: String, pending: Pending, clientID: String) -> URLRequest? {
+        guard let url = URL(string: Fetcher.refreshURL) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let fields = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", pending.redirectURI),
+                      ("client_id", clientID), ("code_verifier", pending.verifier)]
+        let body = fields.map { name, value -> String in
+            let encoded = value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value
+            return "\(name)=\(encoded)"
+        }.joined(separator: "&")
+        request.httpBody = body.data(using: .utf8)
+        return request.httpBody == nil ? nil : request
+    }
+}
+
+/// 本地回调监听：只绑 127.0.0.1，只服务本次登录。端口从前往后试，被占用（如同时有
+/// codex login 在跑）换下一个。所有状态只在私有队列上读写，对外回调统一回主线程。
+final class AccountLoginListener {
+    private let queue = DispatchQueue(label: "com.local.codex-usage.account-login", qos: .userInitiated)
+    private let state: String
+    private let onReady: (UInt16) -> Void
+    private let onFinish: (Result<String, AccountLogin.Failure>) -> Void
+    // 以下仅 queue 上访问
+    private var listener: NWListener?
+    private var connections: [NWConnection] = []
+    private var finished = false
+
+    init(state: String, onReady: @escaping (UInt16) -> Void,
+         onFinish: @escaping (Result<String, AccountLogin.Failure>) -> Void) {
+        self.state = state
+        self.onReady = onReady
+        self.onFinish = onFinish
+    }
+
+    /// 传 0 让系统分配临时端口（离线自检用）
+    func start(ports: [UInt16]) {
+        queue.async { self.bind(ports, index: 0) }
+    }
+
+    func cancel(_ reason: AccountLogin.Failure = .timedOut) {
+        queue.async { self.finish(reason) }
+    }
+
+    private func bind(_ ports: [UInt16], index: Int) {
+        guard !finished, index < ports.count else {
+            finish(.portInUse)
+            return
+        }
+        let port = ports[index]
+        let parameters = NWParameters.tcp
+        // 不复用本地端口：与其它进程共占同一端口时回调会被内核分给对方
+        parameters.allowLocalEndpointReuse = false
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback),
+                                                               port: port == 0 ? .any : NWEndpoint.Port(rawValue: port)!)
+        do {
+            let listener = try NWListener(using: parameters)
+            self.listener = listener
+            listener.stateUpdateHandler = { [weak self] state in
+                self?.listenerStateChanged(state, ports: ports, index: index)
+            }
+            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+            listener.start(queue: queue)
+        } catch {
+            self.listener = nil
+            bind(ports, index: index + 1)
+        }
+    }
+
+    private func listenerStateChanged(_ state: NWListener.State, ports: [UInt16], index: Int) {
+        guard !finished, let listener else { return }
+        switch state {
+        case .ready:
+            listener.stateUpdateHandler = nil
+            let port = listener.port?.rawValue ?? ports[index]
+            DispatchQueue.main.async { self.onReady(port) }
+        case .waiting, .failed:
+            // 端口被占用（如同时有 codex login 在跑）或暂不可用：换下一个端口，全部失败才报错
+            listener.stateUpdateHandler = nil
+            listener.cancel()
+            self.listener = nil
+            bind(ports, index: index + 1)
+        case .setup, .cancelled:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    /// 同时保持的连接上限：正常只有浏览器一次回调，超出只可能是本机其它进程在占连接
+    private static let maximumConnections = 32
+
+    private func accept(_ connection: NWConnection) {
+        guard !finished, connections.count < Self.maximumConnections else {
+            connection.cancel()
+            return
+        }
+        connections.append(connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection else { return }
+            switch state {
+            case .ready: self.receive(connection, buffer: Data())
+            case .failed, .cancelled: self.drop(connection)
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func drop(_ connection: NWConnection) {
+        connection.stateUpdateHandler = nil
+        connections.removeAll { $0 === connection }
+    }
+
+    private func receive(_ connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            let headerComplete = buffer.range(of: Data("\r\n\r\n".utf8)) != nil
+            if error == nil, !isComplete, !headerComplete, buffer.count < 65_536 {
+                self.receive(connection, buffer: buffer)
+                return
+            }
+            self.respond(to: connection, request: buffer)
+        }
+    }
+
+    /// 只读到请求头即应答；响应发完之后才收尾，避免先关连接让浏览器看不到结果页
+    private func respond(to connection: NWConnection, request: Data) {
+        let lineEnd = request.firstIndex(of: 0x0A) ?? request.endIndex
+        let requestLine = String(data: request.prefix(upTo: lineEnd), encoding: .utf8) ?? ""
+        var status = "404 Not Found"
+        var body = "<h2>Not found</h2>"
+        var outcome: Result<String, AccountLogin.Failure>?
+        if let target = AccountLogin.callbackTarget(requestLine: requestLine) {
+            status = "400 Bad Request"
+            body = "<h2>登录未完成</h2><p>请回到 CodexUsage 重试。</p>"
+            switch AccountLogin.evaluate(path: target.path, query: target.query, state: state) {
+            case .code(let code):
+                status = "200 OK"
+                body = "<h2>登录成功</h2><p>可以关闭此页，回到 CodexUsage。</p>"
+                outcome = .success(code)
+            case .denied(let error):
+                outcome = .failure(.rejected(error))
+            case .ignore:
+                break
+            }
+        }
+        let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>CodexUsage</title></head>"
+            + "<body style=\"font-family:-apple-system;text-align:center;padding:48px\">\(body)</body></html>"
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"
+            + "Referrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'"
+            + "\r\nConnection: close\r\nContent-Length: \(html.utf8.count)\r\n\r\n"
+        let content = Data((head + html).utf8)
+        connection.send(content: content, contentContext: NWConnection.ContentContext(identifier: "response"),
+                        isComplete: true, completion: .contentProcessed { [weak self] _ in
+            if let outcome { self?.finish(outcome, keeping: connection) }
+        })
+        // 被忽略的请求、或对端读完结果页后不断开的情况：稍后回收连接
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            connection.cancel()
+            self?.drop(connection)
+        }
+    }
+
+    /// 结束监听。keeping：刚应答完的连接留到对端收到结果页再回收
+    private func finish(_ reason: AccountLogin.Failure, keeping served: NWConnection? = nil) {
+        finish(.failure(reason), keeping: served)
+    }
+
+    private func finish(_ result: Result<String, AccountLogin.Failure>, keeping served: NWConnection? = nil) {
+        guard !finished else { return }
+        finished = true
+        listener?.stateUpdateHandler = nil
+        listener?.cancel()
+        listener = nil
+        for connection in connections where connection !== served {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
+        connections.removeAll { $0 !== served }
+        if let served { queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.drop(served) } }
+        DispatchQueue.main.async { self.onFinish(result) }
+    }
+}
+
+enum AccountLoginFlow {
+    typealias Exchange = (_ request: URLRequest?, _ completion: @escaping (CodexAuth.Tokens?, String?) -> Void) -> Void
+
+    private final class ListenerBox {
+        var listener: AccountLoginListener?
+    }
+
+    /// 回调只生效一次：超时、取消与真实回调可能先后到达
+    private final class Once {
+        private let lock = NSLock()
+        private var done = false
+        private let body: (Result<CodexAuth.Tokens, AccountLogin.Failure>) -> Void
+        init(_ body: @escaping (Result<CodexAuth.Tokens, AccountLogin.Failure>) -> Void) { self.body = body }
+        func call(_ result: Result<CodexAuth.Tokens, AccountLogin.Failure>) {
+            lock.lock()
+            let first = !done
+            done = true
+            lock.unlock()
+            if first { body(result) }
+        }
+    }
+
+    /// 一次登录：生成 PKCE 与 state → 监听就绪后打开浏览器 → 收到 code 换 token。
+    /// completion 只在主线程回调一次。
+    static func start(clientID: String, ports: [UInt16] = AccountLogin.ports, timeout: TimeInterval = AccountLogin.timeout,
+                      exchange: @escaping Exchange, openBrowser: @escaping (URL) -> Bool,
+                      completion: @escaping (Result<CodexAuth.Tokens, AccountLogin.Failure>) -> Void) {
+        let once = Once { result in DispatchQueue.main.async { completion(result) } }
+        guard let verifier = AccountLogin.randomBase64URL(count: 32),
+              let state = AccountLogin.randomBase64URL(count: 32) else {
+            once.call(.failure(.browserUnavailable))
+            return
+        }
+        var pending: AccountLogin.Pending?
+        var timeoutWork: DispatchWorkItem?
+        var cancel: ((AccountLogin.Failure) -> Void)?
+        // onReady / onFinish 都回主线程，以下闭包只在主线程上读写
+        // 监听器由盒子唯一持有：登录结束（onFinish 必达：回调、超时、端口失败、浏览器失败）时解除，
+        // 既不会在 start 返回后被提前释放，也不会因闭包互相持有而泄漏
+        let box = ListenerBox()
+        let listener = AccountLoginListener(state: state, onReady: { port in
+            let current = AccountLogin.Pending(verifier: verifier, state: state, port: port)
+            pending = current
+            guard let url = current.authorizeURL(clientID: clientID), openBrowser(url) else {
+                cancel?(.browserUnavailable)
+                return
+            }
+            let work = DispatchWorkItem { cancel?(.timedOut) }
+            timeoutWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+        }, onFinish: { result in
+            timeoutWork?.cancel()
+            box.listener = nil
+            switch result {
+            case .failure(let failure):
+                once.call(.failure(failure))
+            case .success(let code):
+                guard let pending else {
+                    once.call(.failure(.exchangeFailed("登录状态丢失")))
+                    return
+                }
+                exchange(AccountLogin.exchangeRequest(code: code, pending: pending, clientID: clientID)) { tokens, error in
+                    DispatchQueue.main.async {
+                        if let tokens { once.call(.success(tokens)) }
+                        else { once.call(.failure(.exchangeFailed(error ?? "unknown"))) }
+                    }
+                }
+            }
+        })
+        box.listener = listener
+        cancel = { [weak box] reason in box?.listener?.cancel(reason) }
+        listener.start(ports: ports)
+    }
+}
