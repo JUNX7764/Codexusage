@@ -97,6 +97,7 @@ final class ManagedAccountStore {
     private var document = Document()
     private var isLoaded = false
     private var isNewerFormat = false
+    private var accountListKnown = false
 
     init(path: String = ManagedAccountStore.defaultPath(),
          writer: @escaping Writer = { data, target in try AtomicJSONFile.replace(data, at: target) }) {
@@ -109,7 +110,12 @@ final class ManagedAccountStore {
         guard !isLoaded else { return }
         isLoaded = true
         // 文件缺失或无法解析按空处理；损坏文件原样保留，直到下一次成功写入才被替换
-        guard let data = FileManager.default.contents(atPath: path) else { return }
+        let data: Data
+        do { data = try Data(contentsOf: URL(fileURLWithPath: path)) }
+        catch {
+            accountListKnown = (error as? CocoaError)?.code == .fileReadNoSuchFile
+            return
+        }
         // 更新版本写的文件不能被本版本的旧格式覆盖：降级运行期间整个存储只读
         if let schema = (try? JSONDecoder().decode(Header.self, from: data))?.schema, schema != 1 {
             isNewerFormat = true
@@ -117,6 +123,7 @@ final class ManagedAccountStore {
         }
         guard let decoded = try? JSONDecoder().decode(Document.self, from: data) else { return }
         document = decoded
+        accountListKnown = true
         if let key = activeKeyLocked, accountLocked(key: key) == nil {
             document.active = AccountSource.cli.encoded
         }
@@ -138,6 +145,7 @@ final class ManagedAccountStore {
         guard !isNewerFormat else { return false }
         do {
             try writer(try JSONEncoder().encode(document), path)
+            accountListKnown = true
             excludeFromBackupLocked()
             return true
         } catch {
@@ -166,48 +174,60 @@ final class ManagedAccountStore {
         return accountLocked(key: key)
     }
 
+    // 读取失败、损坏或新版存储不能视为单账号。无需生成和排序全部账号模型。
+    var knownAccountCount: Int? {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        return accountListKnown ? document.accounts.count : nil
+    }
+
     var all: [ManagedAccount] {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
         return document.accounts.map { $0.model }.sorted { $0.addedAt < $1.addedAt }
     }
 
-    /// 切换当前账号；指向不存在的托管账号时忽略，不改变现状
-    func setActive(_ source: AccountSource) {
+    /// 用户发起的列表和选择变更以写盘成功为准。调用方持锁，凭据轮换另有失败处理。
+    private func commitLocked(_ next: Document) -> Bool {
+        let previous = document
+        document = next
+        guard persistLocked() else { document = previous; return false }
+        return true
+    }
+
+    @discardableResult
+    func setActive(_ source: AccountSource) -> Bool {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
-        if case .managed(let key) = source, accountLocked(key: key) == nil { return }
-        guard source != activeSourceLocked else { return }
-        document.active = source.encoded
-        persistLocked()
+        if case .managed(let key) = source, accountLocked(key: key) == nil { return false }
+        guard source != activeSourceLocked else { return true }
+        var next = document
+        next.active = source.encoded
+        return commitLocked(next)
     }
 
     /// 登录成功后入库：按稳定身份定键，同身份覆盖旧凭据（重新登录）并清除失效标记。
     /// 必须先落盘再返回——刚换到的 refresh token 只存在这一份，写不进去就不算添加成功。
     /// 身份不稳定（缺 sub 或 workspace）的登录不接受，返回 nil。
     @discardableResult
-    func upsert(tokens: CodexAuth.Tokens, now: Date = Date()) throws -> ManagedAccount? {
+    func upsert(tokens: CodexAuth.Tokens, activate: Bool = false, now: Date = Date()) throws -> ManagedAccount? {
         let identity = CodexAuth.identity(CodexAuth.Snapshot(tokens: tokens))
         guard let identity, identity.hasPrefix("account:") else { return nil }
         let key = Self.key(forIdentity: identity)
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
-        var accounts = document.accounts
+        var next = document
         var stored = StoredAccount(key: key, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
             idToken: tokens.idToken, accountID: tokens.accountID, addedAt: now, needsReauth: false)
-        if let index = accounts.firstIndex(where: { $0.key == key }) {
-            stored.addedAt = accounts[index].addedAt
-            accounts[index] = stored
+        if let index = next.accounts.firstIndex(where: { $0.key == key }) {
+            stored.addedAt = next.accounts[index].addedAt
+            next.accounts[index] = stored
         } else {
-            accounts.append(stored)
+            next.accounts.append(stored)
         }
         guard !isNewerFormat else { throw StoreError.newerFormat }
-        let previous = document
-        document.accounts = accounts
-        guard persistLocked() else {
-            document = previous
-            throw StoreError.writeFailed
-        }
+        if activate { next.active = AccountSource.managed(key).encoded }
+        guard commitLocked(next) else { throw StoreError.writeFailed }
         return stored.model
     }
 
@@ -217,23 +237,22 @@ final class ManagedAccountStore {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
         guard let index = document.accounts.firstIndex(where: { $0.key == key }) else { return false }
-        document.accounts.remove(at: index)
-        if activeKeyLocked == key { document.active = AccountSource.cli.encoded }
-        persistLocked()
-        return true
+        var next = document
+        next.accounts.remove(at: index)
+        if activeKeyLocked == key { next.active = AccountSource.cli.encoded }
+        return commitLocked(next)
     }
 
     /// 401 续期使用某个账号的读写句柄：只读写该账号，绝不触碰 ~/.codex/auth.json
     func handle(key: String) -> ManagedAccountHandle { ManagedAccountHandle(store: self, key: key) }
 
     /// 命令行诊断（--once / --official-usage-check）按「当前显示账号」取凭据，与面板同源
-    static func activeForDiagnostics() -> (snapshot: CodexAuth.Snapshot?, store: CredentialStore) {
-        let store = ManagedAccountStore()
-        let file = CodexAuth.loadWithMode()
-        if case .managed(let key) = store.activeSource, let account = store.account(key: key) {
-            return (account.snapshot, store.handle(key: key))
+    func activeForDiagnostics() -> (source: AccountSource, snapshot: CodexAuth.Snapshot?, store: CredentialStore) {
+        let source = activeSource
+        if case .managed(let key) = source, let account = account(key: key) {
+            return (source, account.snapshot, handle(key: key))
         }
-        return (file.snapshot, CodexAuthFileStore())
+        return (.cli, CodexAuth.loadWithMode().snapshot, CodexAuthFileStore())
     }
 
     // 句柄入口（同样持锁）
@@ -254,11 +273,12 @@ final class ManagedAccountStore {
         return (accessToken, persistLocked())
     }
 
-    fileprivate func markNeedsReauth(key: String) {
+    fileprivate func markNeedsReauth(key: String, expected: CodexAuth.Tokens) {
         lock.lock(); defer { lock.unlock() }
         loadIfNeeded()
         guard let index = document.accounts.firstIndex(where: { $0.key == key }),
-              !document.accounts[index].needsReauth else { return }
+              !document.accounts[index].needsReauth,
+              CodexAuth.sameAuth(expected, document.accounts[index].model.tokens) else { return }
         document.accounts[index].needsReauth = true
         persistLocked()
     }
@@ -278,13 +298,15 @@ final class ManagedAccountHandle: CredentialStore {
         throws -> (access: String, wrote: Bool) {
         store.rotate(key: key, expected: expected, accessToken: accessToken, refreshToken: refreshToken, idToken: idToken)
     }
-    func refreshRejectedPermanently() { store.markNeedsReauth(key: key) }
+    func refreshRejectedPermanently(expected: CodexAuth.Tokens) { store.markNeedsReauth(key: key, expected: expected) }
 }
 
 // MARK: - 账号菜单行模型
 
 /// 非当前账号的额度摘要：慢速档每 5 分钟查一次，只供菜单行展示，不进面板、不写周期历史
 struct AccountSummary: Equatable {
+    // CLI 行的位置固定，登录账号会变。后台结果必须与发起查询时的账号一致。
+    let cliIdentity: String?
     var remaining5h: Int?
     var remaining7d: Int?
     /// 套餐只有非 5h/7d 窗口时的标签与剩余（如 Free 套餐的 30 天窗口：「30d」/100）
@@ -292,8 +314,8 @@ struct AccountSummary: Equatable {
     var otherRemaining: Int?
     var failed = false
 
-    init() {}
-    init(_ result: QuotaData) {
+    init(_ result: QuotaData, cliIdentity: String? = nil) {
+        self.cliIdentity = cliIdentity
         remaining5h = result.fiveHourNotApplicable ? nil : Fmt.remaining(result.fiveHour?.usedPercent)
         remaining7d = Fmt.remaining(result.sevenDay?.usedPercent)
         otherLabel = result.otherWindow?.rowLabel
@@ -303,7 +325,7 @@ struct AccountSummary: Equatable {
 
     /// 当前账号直接取面板已合并的数值
     init(current usage: UsageData) {
-        self.init()
+        cliIdentity = nil
         remaining5h = usage.fiveHourNotApplicable ? nil : Fmt.remaining(usage.fiveHour?.usedPercent)
         remaining7d = Fmt.remaining(usage.sevenDay?.usedPercent)
         otherLabel = usage.otherWindow?.rowLabel
@@ -352,7 +374,9 @@ enum AccountSwitcherRows {
     static func build(cliSnapshot: CodexAuth.Snapshot?, cliUsesAPIKey: Bool, managed: [ManagedAccount],
                       summaries: [String: AccountSummary], active: AccountSource, live: AccountSummary) -> [AccountRowModel] {
         let cliIdentity = CodexAuth.identity(cliSnapshot)
-        let cliSummary: AccountSummary? = cliSnapshot == nil ? nil : (active == .cli ? live : summaries[AccountSource.cli.summaryKey])
+        let cached = summaries[AccountSource.cli.summaryKey]
+        let matching = cliIdentity != nil && cached?.cliIdentity == cliIdentity ? cached : nil
+        let cliSummary: AccountSummary? = cliSnapshot == nil ? nil : (active == .cli ? live : matching)
         var rows = [AccountRowModel(
             source: .cli,
             title: cliSnapshot?.tokens.email ?? (cliUsesAPIKey ? "API Key 登录" : "未登录 Codex"),
@@ -389,7 +413,8 @@ enum AccountSwitcherRows {
     /// 还没有摘要 = 加载中；摘要标记失败 = 查询失败
     private static func status(_ summary: AccountSummary?) -> AccountRowModel.Status {
         guard let summary else { return .loading }
-        return summary.failed ? .failed : .ok
+        if summary.failed { return .failed }
+        return summary.remaining5h == nil && summary.remaining7d == nil && summary.otherRemaining == nil ? .loading : .ok
     }
 
     static func accountTitle(_ accountID: String?) -> String {
@@ -827,7 +852,7 @@ final class AccountLoginListener {
             switch AccountLogin.evaluate(path: target.path, query: target.query, state: state) {
             case .code(let code):
                 status = "200 OK"
-                body = "<h2>登录成功</h2><p>可以关闭此页，回到 CodexUsage。</p>"
+                body = "<h2>已收到授权</h2><p>可以关闭此页，回到 CodexUsage 查看登录结果。</p>"
                 outcome = .success(code)
             case .denied(let error):
                 outcome = .failure(.rejected(error))

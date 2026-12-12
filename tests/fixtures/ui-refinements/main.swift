@@ -68,6 +68,33 @@ case "tokenTransition":
     s.set(-1, at: 15, animated: true)
     check(s.target == nil && !s.isAnimating, "negative values do not animate")
     print("PASS: tokenTransition")
+case "cardDisclosure":
+    let suiteName = "card-disclosure-\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suiteName)!
+    defer { store.removePersistentDomain(forName: suiteName) }
+    var layout = PanelCardLayout.load(store: store)
+    check(layout.collapsed == [.tools, .response, .cache], "default details collapsed")
+    check(layout.visibleOrder == PanelCardID.allCases, "disclosure must not hide cards")
+    let legacy = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "quota"], "hidden": ["tokens"]])
+    store.set(legacy, forKey: PanelCardLayout.defaultsKey)
+    layout = PanelCardLayout.load(store: store)
+    check(layout.order.first == .daily && !layout.isVisible(.tokens) && layout.collapsed == [.tools, .response, .cache],
+          "legacy order and hidden cards survive new defaults")
+    for id in PanelCardID.allCases { layout.setExpanded(true, for: id) }
+    layout.save(store: store)
+    check(PanelCardLayout.load(store: store).collapsed.isEmpty, "explicitly opened details survive restart")
+    for id in PanelCardID.allCases { layout.setExpanded(false, for: id) }
+    check(layout.collapsed == [.daily, .quotaHistory, .tokens, .tools, .response, .cache], "only interactive cards can collapse")
+    layout.setVisible(false, for: .cache)
+    layout.move(.cache, direction: .up)
+    layout.save(store: store)
+    var reopened = PanelCardLayout.load(store: store)
+    check(reopened == layout, "collapsed, hidden and reordered cards survive restart together")
+    reopened.setVisible(true, for: .cache)
+    check(!reopened.isExpanded(.cache), "showing a hidden card must preserve disclosure")
+    PanelCardLayout.default.save(store: store)
+    check(PanelCardLayout.load(store: store) == .default, "reset restores compact defaults")
+    print("PASS: cardDisclosure")
 case "layoutModel":
     check(PanelCardLayout.default.order == PanelCardID.allCases, "default order")
     check(PanelCardLayout.default.visibleOrder == PanelCardID.allCases, "default visibility")

@@ -44,9 +44,11 @@ echo "== 编译 Swift 源码（universal: arm64 + x86_64）=="
 # 必须显式指定部署目标：本机 CLT 默认 target 是 macosx28.0（比当前系统 macOS 27 新），
 # 缺省编译出的二进制 minos=28.0 会被 LaunchServices 拒绝（"不能与此版本 macOS 配合使用"）。
 cp "$DIR/CodexUsage.swift" "$BUILD_TEMP/main.swift"
+# Sources 只放随应用编译的模块。离线自检仍随包提供，唯一顶层入口为 main.swift。
+SOURCES=("$DIR"/Sources/*.swift)
 for ARCH in arm64 x86_64; do
     swiftc -O -target ${ARCH}-apple-macos13.0 -import-objc-header "$DIR/vendor/zstd_bridge.h" \
-        -o "$BUILD_TEMP/CodexUsage-${ARCH}" "$BUILD_TEMP/main.swift" "$DIR/Sources/RefreshScheduling.swift" "$DIR/Sources/OfficialUsage.swift" "$DIR/Sources/DailyUsageView.swift" "$DIR/Sources/UsageAttribution.swift" "$DIR/Sources/UsageComparison.swift" "$DIR/Sources/QuotaCycleHistory.swift" "$DIR/Sources/QuotaCycleStore.swift" "$DIR/Sources/QuotaCycleCoordinator.swift" "$DIR/Sources/QuotaCycleHistoryView.swift" "$DIR/Sources/PanelVisuals.swift" "$DIR/Sources/DeltaChip.swift" "$DIR/Sources/AnimatedTokenValue.swift" "$DIR/Sources/PanelCustomization.swift" "$DIR/Sources/PanelHover.swift" "$DIR/Sources/AccountSwitcher.swift" "$BUILD_TEMP/zstd_${ARCH}.o"
+        -o "$BUILD_TEMP/CodexUsage-${ARCH}" "$BUILD_TEMP/main.swift" "${SOURCES[@]}" "$BUILD_TEMP/zstd_${ARCH}.o"
 done
 lipo -create -output "$DIR/CodexUsage-bin" \
     "$BUILD_TEMP/CodexUsage-arm64" "$BUILD_TEMP/CodexUsage-x86_64"

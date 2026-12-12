@@ -3,7 +3,6 @@ import AppKit
 // Controller owns this object; rebuilding an AppKit view does not reset the page or selection.
 final class QuotaCycleUIState {
     var browser = QuotaCycleBrowser()
-    var expanded = true
     var hover: UUID?
     func reset() { browser = QuotaCycleBrowser(); hover = nil }
 }
@@ -11,22 +10,26 @@ final class QuotaCycleUIState {
 final class QuotaCycleHistoryView: NSView {
     private var snapshot: QuotaCycleSnapshot
     private let available: Bool
+    private let otherWindowOnly: Bool
     private var now: Date
     private let state: QuotaCycleUIState
     private let earlier = NSButton(title: "‹", target: nil, action: nil)
     private let newer = NSButton(title: "›", target: nil, action: nil)
     private let more = NSButton(title: "更早记录", target: nil, action: nil)
-    private let legend = NSTextField(labelWithString: "上限  ·  已用")
+    private let legend = NSTextField(labelWithString: "")
     private let detail1 = NSTextField(labelWithString: "")
     private let chart: QuotaCycleChart
+    private lazy var contentHeight = heightAnchor.constraint(equalToConstant: 132)
     override var isFlipped: Bool { true }
 
-    init(snapshot: QuotaCycleSnapshot, available: Bool, state: QuotaCycleUIState, now: Date = Date()) {
+    init(snapshot: QuotaCycleSnapshot, available: Bool, state: QuotaCycleUIState,
+         otherWindowOnly: Bool = false, now: Date = Date()) {
         self.snapshot = snapshot; self.available = available; self.state = state; self.now = now
+        self.otherWindowOnly = otherWindowOnly
         chart = QuotaCycleChart(state: state, snapshot: snapshot, now: now)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 132).isActive = true
+        contentHeight.isActive = true
         for view in [earlier, newer, more, legend, detail1, chart] { addSubview(view) }
         for button in [earlier, newer, more] { button.bezelStyle = .inline; button.target = self; button.font = .systemFont(ofSize: 11) }
         earlier.action = #selector(showEarlier); newer.action = #selector(showNewer); more.action = #selector(showMore)
@@ -36,10 +39,9 @@ final class QuotaCycleHistoryView: NSView {
         legendText.append(NSAttributedString(string: "■ 距上限   ", attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]))
         legendText.append(NSAttributedString(string: "● 当前", attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: PanelAccent.codex.color]))
         legend.attributedStringValue = legendText
-        for field in [detail1] {
-            field.font = .systemFont(ofSize: 10); field.lineBreakMode = .byTruncatingTail
-            field.textColor = .secondaryLabelColor; field.maximumNumberOfLines = 1
-        }
+        detail1.font = .systemFont(ofSize: 10)
+        detail1.lineBreakMode = .byTruncatingTail
+        detail1.maximumNumberOfLines = 1
         detail1.textColor = .labelColor
         chart.changed = { [weak self] in self?.refresh() }
         refresh()
@@ -48,6 +50,10 @@ final class QuotaCycleHistoryView: NSView {
     override func layout() {
         super.layout()
         let width = bounds.width
+        if chart.isHidden {
+            detail1.frame = NSRect(x: 0, y: 2, width: width, height: 15)
+            return
+        }
         legend.frame = NSRect(x: 0, y: 0, width: max(50, width - 132), height: 19)
         more.frame = NSRect(x: max(0, width - 132), y: 0, width: 78, height: 19)
         earlier.frame = NSRect(x: width - 51, y: 0, width: 24, height: 19)
@@ -70,6 +76,11 @@ final class QuotaCycleHistoryView: NSView {
     }
     private func refresh() {
         let records = state.browser.records
+        if chart.isHidden != records.isEmpty {
+            for view in [chart, legend, earlier, newer] as [NSView] { view.isHidden = records.isEmpty }
+            contentHeight.constant = records.isEmpty ? 19 : 132
+            needsLayout = true
+        }
         let visible = state.browser.visible
         let first = visible.first.flatMap { item in records.firstIndex { $0.id == item.id } } ?? 0
         earlier.isEnabled = first > max(0, records.count - state.browser.visibleLimit)
@@ -86,10 +97,14 @@ final class QuotaCycleHistoryView: NSView {
             detail1.setAccessibilityHelp(fullDescription)
             chart.setAccessibilityValue(fullDescription)
         } else {
-            detail1.stringValue = snapshot.isLoading ? "正在读取历史" : (!available ? "无法确认稳定账户，暂不记录" : "从首次成功读取额度后开始记录")
+            if snapshot.isLoading { detail1.stringValue = "正在读取历史" }
+            else if !available { detail1.stringValue = "无法确认稳定账户，暂不记录" }
+            else if otherWindowOnly { detail1.stringValue = "当前套餐没有 7 天额度窗口，暂无周期记录" }
+            else { detail1.stringValue = "首次读取到 7 天额度和重置时间后开始记录" }
             if !snapshot.isSaved { detail1.stringValue = "历史未保存 · " + detail1.stringValue }
             detail1.toolTip = detail1.stringValue
             detail1.setAccessibilityHelp(detail1.stringValue)
+            chart.setAccessibilityValue(nil)
         }
         chart.needsDisplay = true
     }
@@ -206,7 +221,12 @@ final class QuotaCycleChart: NSView {
         return index >= 0 && index < visible.count ? visible[index] : nil
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-    override func mouseMoved(with event: NSEvent) { state.hover = cycle(at: event)?.id; changed?() }
+    override func mouseMoved(with event: NSEvent) {
+        let id = cycle(at: event)?.id
+        guard state.hover != id else { return }
+        state.hover = id
+        changed?()
+    }
     override func mouseExited(with event: NSEvent) { state.hover = nil; changed?() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {

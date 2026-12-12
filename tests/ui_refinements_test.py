@@ -37,5 +37,8 @@ class UIRefinementsTest(unittest.TestCase):
     def test_layout_model(self):
         self.run_case('layoutModel')
 
+    def test_card_disclosure(self):
+        self.run_case('cardDisclosure')
+
 if __name__ == '__main__':
     unittest.main()

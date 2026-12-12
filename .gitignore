@@ -6,6 +6,9 @@ CodexUsage-bin
 AppIcon.iconset/
 icon_1024x1024.png
 
+# 项目内的测试、截图与临时构建
+.tmp/
+
 # Python 测试缓存
 __pycache__/
 

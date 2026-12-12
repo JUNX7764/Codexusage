@@ -11,6 +11,7 @@ struct QuotaCycleSnapshot: Equatable {
     let state: QuotaCycleState
     let isLoading: Bool
     let isSaved: Bool
+    var isEmpty: Bool { state.current == nil && state.closed.isEmpty }
 }
 
 // All state and I/O belong to queue. The lock guards activation synchronously, including
@@ -124,17 +125,29 @@ final class QuotaCycleCoordinator {
         }
     }
     // A confirmed operation remains a fact for its original partition after a switch.
-    func recordRedemption(_ evidence: QuotaRedemptionEvidence, identity: String, generation: Int) {
-        guard let key = Self.accountKey(identity) else { return }
+    func recordRedemption(_ evidence: QuotaRedemptionEvidence, identity: String, generation: Int,
+                          completion: ((Bool) -> Void)? = nil) {
+        guard let key = Self.accountKey(identity) else {
+            if let completion = completion { schedule { completion(false) } }
+            return
+        }
         lock.lock(); let token = activation; lock.unlock()
         queue.async {
             var p = self.partition(key)
             let before = p.state
             self.reducer.record(evidence, into: &p.state)
-            guard before != p.state else { return }
-            self.save(&p, key: key, at: evidence.responseAt, force: true)
-            self.partitions[key] = p
-            self.publish(QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved), key: key, generation: generation, token: token)
+            // A failed write must be retried even if the reducer already holds this
+            // event in memory. An unchanged, already-saved event is idempotent.
+            if before != p.state || !p.saved {
+                self.save(&p, key: key, at: evidence.responseAt, force: true)
+                self.partitions[key] = p
+                self.publish(QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved), key: key, generation: generation, token: token)
+            }
+            let recorded = p.state.redemptions.contains {
+                $0.operationHash == evidence.operationHash &&
+                    ($0.status == .reset || ($0.status == evidence.status && $0.responseAt >= evidence.responseAt))
+            }
+            if let completion = completion { self.schedule { completion(recorded && p.saved) } }
         }
     }
     // Test synchronization only; no real sleeps or network.

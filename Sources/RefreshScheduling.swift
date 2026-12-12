@@ -1,5 +1,115 @@
 import Foundation
 
+/// Main-thread request broker: active quota requests bypass the background
+/// limit and reuse a matching in-flight request. Background work never joins
+/// the main refresh group and queued work is discarded on sleep or changes.
+final class AccountQuotaScheduler<Input, Output> {
+    typealias Start = (Input, @escaping (Output) -> Void) -> Void
+    private final class Flight {
+        let key: String
+        let input: Input
+        let background: Bool
+        var valid = true
+        var completions: [(Output) -> Void] = []
+        var backgroundCompletion: ((Output) -> Void)?
+        init(key: String, input: Input, background: Bool, completion: @escaping (Output) -> Void) {
+            self.key = key; self.input = input; self.background = background
+            if background { backgroundCompletion = completion } else { completions = [completion] }
+        }
+    }
+    private struct Pending {
+        let key: String
+        let input: Input
+        let start: Start
+        let completion: (Output) -> Void
+    }
+    private let matches: (Input, Input) -> Bool
+    private let limit: Int
+    private var flights: [Flight] = []
+    private var pending: [Pending] = []
+    private var paused = false
+
+    init(limit: Int = 2, matches: @escaping (Input, Input) -> Bool) {
+        self.limit = max(1, limit); self.matches = matches
+    }
+    private func matchingFlight(key: String, input: Input) -> Flight? {
+        flights.first { $0.valid && $0.key == key && matches($0.input, input) }
+    }
+    func active(key: String, input: Input, start: @escaping Start, completion: @escaping (Output) -> Void) {
+        pending.removeAll { $0.key == key }
+        if let flight = matchingFlight(key: key, input: input) {
+            flight.completions.append(completion)
+        } else {
+            launch(key: key, input: input, background: false, start: start, completion: completion)
+        }
+    }
+    func background(key: String, input: Input, start: @escaping Start, completion: @escaping (Output) -> Void) {
+        guard !paused else { return }
+        if let flight = matchingFlight(key: key, input: input) {
+            flight.backgroundCompletion = completion
+            return
+        }
+        pending.removeAll { $0.key == key }
+        pending.append(Pending(key: key, input: input, start: start, completion: completion))
+        drain()
+    }
+    func discardPending() { pending.removeAll() }
+    func invalidate(key: String) {
+        pending.removeAll { $0.key == key }
+        for flight in flights where flight.key == key { flight.valid = false }
+    }
+    func invalidateAll() {
+        discardPending()
+        for flight in flights { flight.valid = false }
+    }
+    func setPaused(_ value: Bool) {
+        paused = value
+        if value { discardPending() } else { drain() }
+    }
+    private func drain() {
+        while !paused && !pending.isEmpty && flights.lazy.filter({ $0.background }).count < limit {
+            let item = pending.removeFirst()
+            launch(key: item.key, input: item.input, background: true, start: item.start, completion: item.completion)
+        }
+    }
+    private func launch(key: String, input: Input, background: Bool, start: @escaping Start,
+                        completion: @escaping (Output) -> Void) {
+        let flight = Flight(key: key, input: input, background: background, completion: completion)
+        flights.append(flight)
+        start(input) { [weak self, flight] output in
+            guard let self else { return }
+            self.flights.removeAll { $0 === flight }
+            flight.backgroundCompletion?(output)
+            for completion in flight.completions { completion(output) }
+            self.drain()
+        }
+    }
+}
+
+/// Tickets are assigned when a request actually starts, not when a subscriber
+/// joins it. A later start or a mutation invalidates earlier responses.
+struct AccountRequestFreshness {
+    enum Channel { case quota, cards, official }
+    struct Ticket: Equatable {
+        fileprivate let epoch: Int
+        fileprivate let sequence: Int
+    }
+    private var epoch = 0
+    private var nextSequence = 0
+    private var latest: [String: [Channel: Ticket]] = [:]
+    mutating func begin(key: String, channel: Channel) -> Ticket {
+        nextSequence += 1
+        let ticket = Ticket(epoch: epoch, sequence: nextSequence)
+        latest[key, default: [:]][channel] = ticket
+        return ticket
+    }
+    func accepts(_ ticket: Ticket, key: String, channel: Channel) -> Bool {
+        ticket.epoch == epoch && latest[key]?[channel] == ticket
+    }
+    mutating func invalidate(key: String) { latest[key] = nil }
+    mutating func invalidateAll() { epoch += 1; latest.removeAll() }
+}
+
 /// Owned by AppDelegate on the main thread. Keep the five-minute cadence even if
 /// a quota request overlaps a deadline. Several missed deadlines coalesce.
 struct RefreshSchedule {
@@ -9,6 +119,9 @@ struct RefreshSchedule {
     private var lastTick: Date?
     private var active = false
     private var pendingFull = false
+    var isActive: Bool { active }
+
+    mutating func abandon() { active = false; pendingFull = false }
 
     mutating func request(manual: Bool, now: Date) -> Work? {
         if let last = lastTick, now < last { nextDue = nil }

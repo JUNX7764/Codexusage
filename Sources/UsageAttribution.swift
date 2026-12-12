@@ -24,6 +24,16 @@ enum UsageAttribution {
         let matches = roots.indices.filter { path.hasPrefix(roots[$0].hasSuffix("/") ? roots[$0] : roots[$0] + "/") }
         return matches.sorted { roots[$0].count == roots[$1].count ? $0 < $1 : roots[$0].count > roots[$1].count }.first
     }
+
+    /// 本机扫描不带账号归属。只有沿用原先的单 CLI 账号场景时，兼容旧的今日补值；
+    /// 即使托管账号与 CLI 身份相同，历史日志仍可能包含此前其他账号的数据。
+    static func allowsLocalTodayFill(source: AccountSource, managedAccountCount: Int?) -> Bool {
+        source == .cli && managedAccountCount == 0
+    }
+
+    static func officialTodayFill(source: AccountSource, managedAccountCount: Int?, localTotal: Double?) -> Double? {
+        allowsLocalTodayFill(source: source, managedAccountCount: managedAccountCount) ? localTotal : nil
+    }
 }
 
 struct LocalUsageTotals {

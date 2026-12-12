@@ -49,7 +49,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --once
 ```
 
-固定假数据视觉预览不联网，也不写真实 `status.json`：
+固定假数据视觉预览不联网，也不写真实 `status.json`。`--visual-preview-free` 模拟从双窗口切到 30 天窗口，可叠加 `--visual-preview-states` 检查旧值、最后成功时间和失败提示。
 
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview
@@ -63,6 +63,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-updating-install
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-narrow
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-pro
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-free
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-free --visual-preview-states
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tools
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-full
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-daily-collapsed
@@ -89,6 +91,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-output=/tmp/codex-panel.png
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-dark --visual-preview-scroll-end --visual-preview-output=/tmp/codex-panel-bottom.png
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-events
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-narrow --visual-preview-account-switcher --visual-preview-events
 ```
 
 悬停时序回归 `--visual-preview-hover-test` 需要真实 GUI 会话（预览图标会真实出现在菜单栏），逐个运行且运行期间不要移动鼠标：测试先用 `detachTrackingForTesting()` 断开真实 tracking，再以固定几何/指针注入合成驱动状态机；等待步骤经 Timer 调度进入（不能从主队列 dispatch 块内嵌套 `RunLoop.run(until:)`，否则 show/hide 的 asyncAfter 会被饿死，GlmUsage 移植时的实测教训）。失败时输出 `CodexUsage hover test: FAIL <步骤>` 并以非零码退出。
@@ -97,12 +100,16 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 | 文件 | 说明 |
 |---|---|
-| `CodexUsage.swift` | 入口、AppKit UI、原有数据层、更新控制和离线自检 |
+| `CodexUsage.swift` | 唯一入口、AppKit UI、账号请求与更新控制 |
+| `Sources/TokenScanner.swift` / `ExternalTokenScanner.swift` | Codex 本机会话扫描与外部工具用量扫描 |
+| `Sources/OfflineRegression.swift` | 随应用编译的离线自检与测试夹具 |
+| `Sources/RefreshScheduling.swift` | 主刷新调度、后台账号请求合并和响应顺序检查 |
+| `Sources/ResetRedemptionStore.swift` | 重置卡请求按账号隔离、旧记录迁移及重试保护 |
 | `Sources/OfficialUsage.swift` | 账号用量只读请求、账号快照校验和严格解析 |
 | `Sources/DailyUsageView.swift` | 日期图表、悬停／键盘查看和工具占比条 |
 | `Sources/QuotaCycleHistory.swift` / `QuotaCycleStore.swift` / `QuotaCycleCoordinator.swift` / `QuotaCycleHistoryView.swift` | 额度轮次状态机、隔离存储、异步协调与原生图表 |
 | `Sources/PanelVisuals.swift` / `DeltaChip.swift` / `AnimatedTokenValue.swift` | 柱形与额度槽几何、环比胶囊、每日数值过渡的纯状态 |
-| `Sources/PanelCustomization.swift` | 卡片布局模型（显隐/顺序，JSON 持久化）与原位卡片设置页 |
+| `Sources/PanelCustomization.swift` | 卡片布局模型（显隐、顺序、折叠状态，JSON 持久化）与原位卡片设置页 |
 | `Sources/PanelHover.swift` | 悬停显示状态面板的几何/时序纯逻辑、偏好与开合控制器（移植自 GlmUsage） |
 | `Sources/AccountSwitcher.swift` | 账号切换：托管账号凭据存储、App 内 OAuth 登录与 loopback 回调监听、账号菜单行模型与标题排布 |
 | `Sources/UsageAttribution.swift` / `UsageComparison.swift` | 来源归属及比较计算 |
@@ -123,21 +130,21 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 「模型响应」与「缓存命中」使用同一次扫描中的 `token_usage_record` 逐请求终值，旧文件仅以 `token_count.info.last_token_usage` 整文件回退，不与前一管线叠加。响应耗时按 `task_started`／工具输出到用量记录的边界重建，采用端到端口径；无有效缓存证据时命中率为空。两张卡片复用现有五分钟调度，不新增网络请求、定时器或数据源。
 
-官方用量通过 `GET /backend-api/wham/profiles/me` 只读请求，使用已有认证快照及 `ChatGPT-Account-ID`，查询本身不续期；401 等待额度链路按既有规则处理。请求结果接受前后核对账号身份和凭据，失败保留同账号上次成功值。官方数据及本机扫描随约五分钟调度，鼠标与控件交互只使用缓存。图表及比较遵循[官方客户端稀疏活动桶显示行为](https://github.com/openai/codex/blob/2c502d8b3d382dd609179164f31396d95deee55c/codex-rs/tui/src/analytics/activity_chart.rs)：非空官方日数组范围内缺桶按零，范围外与未知来源不外推；以本地今日为 D，官方日桶尚未含当日时以与用量情况同口径的本机合并今日用量（Codex 与外部工具之和）补足（描边空心柱，界面文案不标注来源），源日期时区未确认不阻止相邻标签计算。缺失范围、空数据或查询过期时显示数据不足。
+官方用量通过 `GET /backend-api/wham/profiles/me` 只读请求，使用已有认证快照及 `ChatGPT-Account-ID`，查询本身不续期；401 等待额度链路按既有规则处理。请求结果接受前后核对账号身份和凭据，失败保留同账号上次成功值。官方数据及本机扫描随约五分钟调度，鼠标与控件交互只使用缓存。图表及比较遵循[官方客户端稀疏活动桶显示行为](https://github.com/openai/codex/blob/2c502d8b3d382dd609179164f31396d95deee55c/codex-rs/tui/src/analytics/activity_chart.rs)：非空官方日数组范围内缺桶按零，范围外与未知来源不外推；以本地今日为 D，缺少官方今日桶时，仅 CLI 且托管账号数确认为零才允许用本机合计补值。描边空心柱、浮层和比较提示区分补值来源，托管账号列表读取失败时禁用补值，源日期时区未确认不阻止相邻标签计算。缺失范围、空数据或查询过期时显示数据不足。
 
 构建时在专属临时目录生成合法 `main.swift` 并编译 `Sources/`；真实只读能力可通过 `--official-usage-check` 检查，该命令联网，只输出成功或失败类别及日／周比较是否可计算的布尔值，不输出日期、账号或个人用量。
 
-额度周期历史只消费现有 7d 请求中本次有效的数据，以稳定账户身份派生哈希分区；缺少稳定身份时不落盘。首次周期开始时间是推算，提前重置来源未确认，跨观测缺口不补造轮次；窗口变化须下一样本确认，缺口确认关闭的全程零用量窗口不入史、以锚定样本重启。重置卡 `already_redeemed` 仅确认原请求，单独出现时即使携带原请求时间也不独立生成边界；已有同操作的 `reset` 证据不会被覆盖。面板内每屏显示 6 轮，初始浏览最近 12 轮，可继续加载更早轮次；预览不创建真实历史仓库。
+额度周期历史只消费现有 7d 请求中本次有效的数据，以稳定账户身份派生哈希分区；缺少稳定身份时不落盘。首次周期开始时间是推算，提前重置来源未确认，跨观测缺口不补造轮次；窗口变化须下一样本确认，缺口确认关闭的全程零用量窗口不入史、以锚定样本重启。待核对请求从 `pendingResetRedemptionV1` 迁移到按账号隔离的 `pendingResetRedemptionsV2`。网络请求前先保存操作标识，明确结果先写回待处理记录，周期历史确认保存后才清除。恢复已确认结果仅写历史。重置卡 `already_redeemed` 仅确认原请求，单独出现时即使携带原请求时间也不独立生成边界；已有同操作的 `reset` 证据不会被覆盖。无记录时仅显示状态说明，首条记录到达后恢复完整图表。面板内每屏显示 6 轮，初始浏览最近 12 轮，可继续加载更早轮次；预览不创建真实历史仓库。
 
-面板卡片设置只作用于九张业务卡片的显隐与纵向顺序，改动即时写入本机偏好；「隐藏」不同于折叠，隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归使用默认布局基线，不读取也不写入生产偏好（截图可用 `--visual-preview-hide-cards=` 注入）。
+九张卡片的显隐与纵向顺序、六张可折叠卡片的开合状态共用本机偏好 `panelCardLayoutV1`。旧布局缺少 `collapsed` 时保留原有显隐与排序，默认收起工具明细、模型响应和缓存命中。空数组表示全部展开。「隐藏」不同于折叠，隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归使用默认布局基线，不读取也不写入生产偏好（截图可用 `--visual-preview-hide-cards=` 注入）。
 
 悬停显示状态面板默认开启：驻留 0.2s 自动打开、离开图标+面板组 0.30s 延迟收起、图标-面板间 8pt 桥区计入保持区、边界判定含 maxX/maxY；悬停打开的面板首次点击（含面板内点击）转固定常开（pin），普通常开点击关闭。开关在面板 ⚙ 设置菜单（「悬停自动展开」），切换即时生效；生产写偏好 `panel.hoverOpen.enabled`，预览不读生产偏好也不落盘（基线默认开，开关只翻运行时状态）。悬停打开与点击打开共用 `AppDelegate.openPanel(byHover:)` 的「打开即最新」全路径；面板关闭时 `popoverDidClose` 幂等复位呈现标记并丢弃未决 hover 转换。
 
 开机自启默认开启：无显式关闭记录（偏好键 `launchAtLogin.enabled`）且 LaunchAgent plist 缺失时，真实启动路径自动安装（Translocation 下静默跳过、写失败仅记日志）；显式关闭写偏好阻止下次自动装回。开关在面板 ⚙ 设置菜单（唯一入口，状态源 `model.loginItem`，preview 基线 .on，不触真实文件；底部 checkbox 已移除）；`update.sh` 继续以 plist 存在与否为自启偏好信号，模板由 `AppDelegate.launchAgentPlistContent(label:executablePath:)` 统一生成（self-test 断言其契约）。
 
-设置菜单（右上角 ⚙ 齿轮按钮）为三段式：「外观与布局」（卡片显示与排序、背景样式子菜单标题携带当前态）／「通用设置」（悬停自动展开、开机自启）／「退出 CodexUsage」（⌘Q）。底栏退出按钮已移除，退出仅存设置菜单；面板窗口内的 ⌘Q 由内容根视图 `PanelRootView.performKeyEquivalent` 兜底转交退出。底栏单行：版本胶囊（pillNeutral 样式，`CodexRole.footer.version`，有新版本时右上角亮 accent 圆点）＋更新时间（成功「HH:mm 更新」；7 天窗口失败/过期时红字「刷新失败」，tooltip 保留最后成功时间原文）＋「数据刷新」pill（`.subtleAccent`，⌘R 经 `makeActionButton` 从 menu item 透传修饰键）。手动刷新在飞位 `manualRefreshInFlight` 仅手动置位（排队等待在飞自动刷新也计在飞），自动轮询不置位，50s 兜底强制清位；闸门真正释放才清位。刷新 pill 的 icon 以 `NSTextAttachment` 合入 attributed title（不走 `imagePosition` 默认排布），宽度按合成串实测 + 相等约束保证左右边距对称；`--visual-preview-quit-hover` 预览旗标已随退出按钮移除，底栏回归走 `verifyFooterChromeForPreview`。
+设置菜单（右上角 ⚙ 齿轮按钮）为三段式：「外观与布局」（卡片显示与排序、背景样式子菜单标题携带当前态）／「通用设置」（悬停自动展开、开机自启）／「退出 CodexUsage」（⌘Q）。底栏退出按钮已移除，退出仅存设置菜单；面板窗口内的 ⌘Q 由内容根视图 `PanelRootView.performKeyEquivalent` 兜底转交退出。底栏单行：版本胶囊（pillNeutral 样式，`CodexRole.footer.version`，有新版本时右上角亮 accent 圆点）＋更新时间（成功「HH:mm 更新」；7 天窗口或套餐唯一窗口失败/过期时红字「刷新失败」，tooltip 保留最后成功时间原文）＋「数据刷新」pill（`.subtleAccent`，⌘R 经 `makeActionButton` 从 menu item 透传修饰键）。手动刷新在飞位 `manualRefreshInFlight` 仅手动置位（排队等待在飞自动刷新也计在飞），自动轮询不置位，50s 兜底强制清位；闸门真正释放才清位。刷新 pill 的 icon 以 `NSTextAttachment` 合入 attributed title（不走 `imagePosition` 默认排布），宽度按合成串实测 + 相等约束保证左右边距对称；`--visual-preview-quit-hover` 预览旗标已随退出按钮移除，底栏回归走 `verifyFooterChromeForPreview`。
 
-账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号的额度摘要只在 5 分钟慢速档查询，不进面板、不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
+账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号摘要由独立队列处理，最多同时查询两个，主刷新不等待它们。仅用于菜单的结果不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
 
 更新脚本接收已确认的 Release 标签和正在运行的应用路径，校验包身份、构建版本和实际安装版本后仅处理目标进程。离线脚本测试使用临时应用、伪造进程和网络命令，**不能替代真实安装环境中的更新、回滚和面板点击验收**。
 

@@ -138,7 +138,7 @@ private final class ChartHoverLabel: NSView {
 
 final class DailyUsageChart: NSView {
     /// 图元口径：官方日桶 / 官方范围内缺桶（官方客户端按 0 渲染）/ 本机扫描补今日 / 缺失。
-    enum Entry { case reported(Double), inferredZero, scanned(Double), missing }
+    enum Entry: Equatable { case reported(Double), inferredZero, scanned(Double), missing }
     private var days: [(String, Entry)] = []
     private var todayKey: String?
     var selectedIndexForPreview: Int? { selection }
@@ -154,8 +154,8 @@ final class DailyUsageChart: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
 
-    /// 近 30 个日历日止于今日（官方最大源日期更晚时以其为界）；官方缺今日桶时以与用量情况同口径的本机合并用量补并描边标注未结束。
-    private static func entries(snapshot: OfficialUsageSnapshot?, scannedToday: Double?) -> ([(String, Entry)], String?) {
+    /// 近 30 个日历日止于今日（官方最大源日期更晚时以其为界）；允许补值时用描边柱区分。
+    static func entries(snapshot: OfficialUsageSnapshot?, scannedToday: Double?, now: Date = Date()) -> ([(String, Entry)], String?) {
         var entries: [(String, Entry)] = []
         var today: String?
         if let snapshot = snapshot, !snapshot.days.isEmpty {
@@ -166,7 +166,6 @@ final class DailyUsageChart: NSView {
             formatter.timeZone = .current
             formatter.calendar = calendar
             formatter.dateFormat = "yyyy-MM-dd"
-            let now = Date()
             let todayName = formatter.string(from: now)
             today = todayName
             let end = max(todayName, snapshot.maxDay ?? todayName)
@@ -178,7 +177,9 @@ final class DailyUsageChart: NSView {
                     switch snapshot.day(day) {
                     case .reported(let value): entry = .reported(value)
                     case .inferredZero: entry = .inferredZero
-                    case .missing: entry = day == todayName && scannedToday != nil ? .scanned(scannedToday!) : .missing
+                    case .missing:
+                        if day == todayName, let scannedToday { entry = .scanned(scannedToday) }
+                        else { entry = .missing }
                     }
                     entries.append((day, entry))
                 }
@@ -197,7 +198,7 @@ final class DailyUsageChart: NSView {
         addSubview(hover)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("用量简析图，使用左右方向键查看日期")
+        setAccessibilityLabel("账号用量简析图，使用左右方向键查看日期")
     }
     required init?(coder: NSCoder) { fatalError() }
     func update(snapshot: OfficialUsageSnapshot?, scannedToday: Double?) {
@@ -205,9 +206,8 @@ final class DailyUsageChart: NSView {
         let data = Self.entries(snapshot: snapshot, scannedToday: scannedToday)
         days = data.0
         todayKey = data.1
+        // didSet 同时更新图形和辅助功能，日期没变时也要显示新数值。
         selection = selectedDate.flatMap { key in days.firstIndex { $0.0 == key } }
-        needsDisplay = true
-        updateAccessibility()
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -222,7 +222,9 @@ final class DailyUsageChart: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard !days.isEmpty else { return }
         let x = convert(event.locationInWindow, from: nil).x
-        selection = min(days.count - 1, max(0, Int(x / max(1, bounds.width) * CGFloat(days.count))))
+        let index = min(days.count - 1, max(0, Int(x / max(1, bounds.width) * CGFloat(days.count))))
+        // 同一根柱内移动时避免反复重启数值动画。
+        if selection != index { selection = index }
     }
     override func mouseExited(with event: NSEvent) { selection = nil }
     override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self); mouseMoved(with: event) }
@@ -237,6 +239,7 @@ final class DailyUsageChart: NSView {
         guard let index = selection else {
             hover.isHidden = true
             hover.finishImmediately()
+            setAccessibilityValue(nil)
             return
         }
         let day = days[index]
@@ -245,7 +248,7 @@ final class DailyUsageChart: NSView {
         case .reported(let amount):
             hoverValue = .amount(amount, suffix: day.0 == todayKey ? " Token（今日未结束）" : " Token")
         case .scanned(let amount):
-            hoverValue = .amount(amount, suffix: " Token（今日未结束）")
+            hoverValue = .amount(amount, suffix: " Token（本机补值，今日未结束）")
         case .inferredZero:
             hoverValue = .amount(0, suffix: " Token（无活动记录）")
         case .missing:

@@ -23,7 +23,7 @@ enum UsageComparison {
         return .percent((current - prior) / prior * 100)
     }
     /// 以本地今日为 D：日环比 = 今日（未结束）对比昨日；周环比 = 最近 7 日（含今日）对比此前 7 日。
-    /// 官方日桶尚未包含当日时，今日取 `todayFill`（与用量情况同口径的本机合并今日用量）；界面文案不区分补足来源。
+    /// 官方日桶尚未包含当日时，允许的兼容场景可传入本机合并今日用量，并标明来源。
     static func evaluate(snapshot: OfficialUsageSnapshot?, now: Date, todayFill: Double? = nil) -> (Item, Item) {
         let source = "来源：官方账号用量"
         let weeklyFormula = "两组7日总量比较：（最近7日总量−前7日总量）÷前7日总量×100%"
@@ -64,7 +64,9 @@ enum UsageComparison {
             }
             let value = compare(total(current), total(prior))
             let inferred = indexes.contains { snapshot.day(dates[$0]) == .inferredZero }
-            let note = value == .insufficient ? "；数值无效" : (inferred ? "；范围内无活动记录日期按 0 计" : "")
+            let usedFill = indexes.contains(0) && snapshot.day(dates[0]) == .missing && todayFill != nil
+            let note = (value == .insufficient ? "；数值无效" : (inferred ? "；范围内无活动记录日期按 0 计" : ""))
+                + (usedFill ? "；今日为本机补值" : "")
             return Item(value: value, description: prefix + note)
         }
         return (item(dailyRange, indexes: 0..<2, current: 0..<1, prior: 1..<2),

@@ -1,7 +1,6 @@
 import AppKit
 
-// 面板卡片布局模型与原位设置页：稳定卡片 ID + 顺序 + 显隐集合，JSON 存 UserDefaults。
-// 仅显隐与纵向顺序；页头、footer、更新提示与凭据恢复区不参与配置。隐藏 ≠ 收起：隐藏的卡片仍照常获取数据。
+// 卡片顺序、显隐和折叠状态共用稳定 ID。隐藏和折叠均不影响数据刷新。
 enum PanelCardID: String, CaseIterable, Codable {
     case quota, resetCards, tibo, tokens, daily, quotaHistory, tools, response, cache
 
@@ -10,8 +9,8 @@ enum PanelCardID: String, CaseIterable, Codable {
         case .quota: return "用量进度"
         case .resetCards: return "重置卡"
         case .tibo: return "Tibo 重置动态"
-        case .tokens: return "用量情况"
-        case .daily: return "用量简析"
+        case .tokens: return "用量情况 · 本机"
+        case .daily: return "用量简析 · 账号"
         case .quotaHistory: return "额度周期回顾"
         case .tools: return "工具明细"
         case .response: return "模型响应"
@@ -26,13 +25,17 @@ enum PanelCardMoveDirection {
 
 struct PanelCardLayout: Equatable {
     static let defaultsKey = "panelCardLayoutV1"
+    static let collapsible: Set<PanelCardID> = [.tokens, .daily, .quotaHistory, .tools, .response, .cache]
+    static let defaultCollapsed: Set<PanelCardID> = [.tools, .response, .cache]
     static let `default` = PanelCardLayout(order: PanelCardID.allCases, hidden: [])
 
     private(set) var order: [PanelCardID]
     private(set) var hidden: Set<PanelCardID>
+    private(set) var collapsed: Set<PanelCardID>
 
     /// 规范化：剔除未知/重复项，缺失的卡片按默认次序补到末尾；隐藏集合只保留合法 ID。
-    init(order: [PanelCardID], hidden: Set<PanelCardID> = []) {
+    init(order: [PanelCardID], hidden: Set<PanelCardID> = [],
+         collapsed: Set<PanelCardID> = PanelCardLayout.defaultCollapsed) {
         var seen = Set<PanelCardID>()
         var normalized: [PanelCardID] = []
         for id in order where !seen.contains(id) {
@@ -43,11 +46,18 @@ struct PanelCardLayout: Equatable {
             normalized.append(id)
         }
         self.order = normalized
-        self.hidden = Set(hidden.filter { PanelCardID.allCases.contains($0) })
+        self.hidden = hidden
+        self.collapsed = collapsed.intersection(Self.collapsible)
     }
 
     var visibleOrder: [PanelCardID] { order.filter { !hidden.contains($0) } }
     func isVisible(_ id: PanelCardID) -> Bool { !hidden.contains(id) }
+    func isExpanded(_ id: PanelCardID) -> Bool { !collapsed.contains(id) }
+
+    mutating func setExpanded(_ expanded: Bool, for id: PanelCardID) {
+        guard Self.collapsible.contains(id) else { return }
+        if expanded { collapsed.remove(id) } else { collapsed.insert(id) }
+    }
 
     mutating func setVisible(_ visible: Bool, for id: PanelCardID) {
         if visible { hidden.remove(id) } else { hidden.insert(id) }
@@ -65,7 +75,8 @@ struct PanelCardLayout: Equatable {
     func encoded() -> Data? {
         let payload: [String: Any] = [
             "order": order.map(\.rawValue),
-            "hidden": hidden.map(\.rawValue).sorted()
+            "hidden": hidden.map(\.rawValue).sorted(),
+            "collapsed": collapsed.map(\.rawValue).sorted()
         ]
         return try? JSONSerialization.data(withJSONObject: payload)
     }
@@ -77,7 +88,9 @@ struct PanelCardLayout: Equatable {
         // 未知 ID 直接判无效回退默认；缺卡片由 init 规范化补齐。
         guard order.count == rawOrder.count else { return nil }
         let hidden = Set((payload["hidden"] as? [String] ?? []).compactMap(PanelCardID.init(rawValue:)))
-        return PanelCardLayout(order: order, hidden: hidden)
+        // 旧版没有 collapsed 字段。显式保存的空数组代表用户选择全部展开。
+        let collapsed = (payload["collapsed"] as? [String]).map { Set($0.compactMap(PanelCardID.init(rawValue:))) }
+        return PanelCardLayout(order: order, hidden: hidden, collapsed: collapsed ?? defaultCollapsed)
     }
 
     static func load(store: UserDefaults = .standard) -> PanelCardLayout {

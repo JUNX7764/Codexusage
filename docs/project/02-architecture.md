@@ -5,7 +5,7 @@
 
 ## 1. 应用形态
 
-CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原生 AppKit 菜单栏应用，无 Swift Package 和第三方包管理依赖。主入口和现有功能位于 `CodexUsage.swift`，新统计模块位于 `Sources/`，zstd 解码通过 `vendor/` 下的 C 源码和桥接层编译进主二进制。
+CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原生 AppKit 菜单栏应用，无 Swift Package 和第三方包管理依赖。主入口、面板和网络请求位于 `CodexUsage.swift`，扫描器、离线自检及其他模块位于 `Sources/`，zstd 解码通过 `vendor/` 下的 C 源码和桥接层编译进主二进制。
 
 应用身份保持为：
 
@@ -21,13 +21,15 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `CredentialStore`（`CodexAuthFileStore` / `ManagedAccountHandle`） | 401 续期读写的凭据存储抽象：CLI 凭据文件（CLI 轮换优先）与托管账号（唯一写者）共用同一套续期与隔离检查 |
 | `ManagedAccountStore` / `AccountLogin` / `AccountMenuEntry` | 托管账号凭据存储、App 内 OAuth 登录（PKCE + loopback 回调）与账号菜单行标题 |
 | `Fetcher` | 额度、重置卡、重置卡使用和 OAuth 请求 |
+| `ResetRedemptionStore` | 分账号保存待核对的用卡请求，使用原操作标识恢复 |
+| `AccountQuotaScheduler` / `AccountRequestFreshness` | 后台摘要并发限制、同账号请求合并及乱序响应过滤 |
 | `TokenScanner` | 增量读取 Codex JSONL / zstd 会话并统计模型用量 |
 | `ExternalTokenScanner` | 只读扫描 Proma、Claude Code 和 Hermes，并从去重后的缓存归属工具 |
 | `OfficialUsageReader` | 原生只读获取账号累计和日桶，并核对身份快照 |
 | `DailyUsageChart` / `UsageComparison` | 日图交互和受数据完整性约束的比较计算 |
 | `QuotaCycleReducer` / `QuotaCycleStore` / `QuotaCycleCoordinator` | 额度观测状态机、账户隔离存储与代际校验 |
 | `QuotaCycleHistoryView` / `QuotaCycleChart` | 周期双柱图与原生浏览交互；UI 状态由控制器持有 |
-| `UsageAttribution` | 处理重叠来源路径的唯一归属 |
+| `UsageAttribution` | 处理重叠来源路径的唯一归属和账号图表的本机补值条件 |
 | `PanelCardView` / `PanelComparisonStack` 等卡片组件 | 九个业务板块的原生卡片容器、比较条与徽标 |
 | `TiboDisplay` 与相关模型 | AIHOT 重置动态的解析、排序和展示 |
 | `RefreshSchedule` / `StatusSnapshotWriter` | 5 分钟周期合并调度，以及忽略易变字段并按心跳去重落盘的 `status.json` 写入器 |
@@ -37,7 +39,7 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `AppDelegate` | 系统生命周期（休眠/唤醒暂停与恢复、`NWPathMonitor` 网络恢复、退出前排空写盘）、刷新调度、账户隔离、当前账号解析与切换、LaunchAgent 自启和状态聚合 |
 | `CodexOfflineRegression` | 使用临时目录和假数据的离线自检 |
 
-主入口保留 top-level 形式；构建时在独立临时目录创建合法 `main.swift`，同 `Sources/` 编译。
+主入口保留 top-level 形式；构建时在独立临时目录创建合法 `main.swift`，与 `Sources/*.swift` 一同编译。测试专用的独立入口放在 `tests/fixtures/`。
 
 ## 3. 主要数据流
 
@@ -75,7 +77,7 @@ GitHub Release 列表 → 可安装版本及其说明 → 面板内确认 → ZI
 
 ## 5. 已知架构债务
 
-- Swift 源码、UI 和自检集中在约一万行的主文件中（部分统计与交互模块已拆分至 `Sources/`，拆分工作尚未完成），审查与回归定位成本较高。
+- 扫描器和离线自检已独立成文件。主文件仍同时承担面板、网络请求与生命周期管理，后续可按模块继续拆分。
 - 自动更新尚缺独立发布者签名和完整面板点击到重启的常规发布验收。
 - 凭据写回与 Codex CLI 之间没有跨进程共同锁，已保留已知竞态说明。
 - 发布前测试目前依赖本地手动执行，没有 CI 强制门禁。
