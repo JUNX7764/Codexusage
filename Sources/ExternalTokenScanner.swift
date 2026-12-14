@@ -231,9 +231,8 @@ enum ExternalTokenScanner {
                                                                 now: now, calendar: calendar)
             if nowledgeStatus != .failed || nowledge != nil { st.nowledge = nowledge }
         }
-        var aggregateState = st
-        aggregateState.nowledge = nowledge
-        var r = buckets(aggregateState, now: now)
+        // 按本次允许读取的快照统计，不能直接纳入磁盘上的旧账本缓存。
+        var r = buckets(st, now: now, nowledge: nowledge)
         // File cache already stores contributions by path; derive tool totals without
         // rescanning or splitting pre-existing aggregate totals by guesswork.
         let sourceNames = ["Proma", "Proma", "Claude Code"]
@@ -296,9 +295,7 @@ enum ExternalTokenScanner {
             : (hermesDB != nil && (st.knownHermes ?? .distantPast) >= cutoff ? .failed : .absent))
         if nowledgeSource != nil { r.sourceStatus[NowledgeUsageReader.name] = nowledgeStatus }
         if let nowledge {
-            var part = State()
-            part.nowledge = nowledge
-            let values = buckets(part, now: now)
+            let values = buckets(State(), now: now, nowledge: nowledge)
             r.tools[NowledgeUsageReader.name] = [values.today, values.seven, values.thirty]
             r.nowledgeSampleDay = nowledge.sampleDay
         }
@@ -684,7 +681,7 @@ enum ExternalTokenScanner {
     }
 
     /// 按日聚合 → 今日/近7天/近30天（含今天共 7/30 个日历日，与 TokenScanner 一致）
-    private static func buckets(_ st: State, now: Date) -> Result {
+    private static func buckets(_ st: State, now: Date, nowledge: NowledgeUsageReader.State? = nil) -> Result {
         let df = dayFmt
         let todayKey = df.string(from: now)
         var calendar = Calendar(identifier: .gregorian)
@@ -693,41 +690,31 @@ enum ExternalTokenScanner {
         let d30Key = df.string(from: calendar.date(byAdding: .day, value: -29, to: now) ?? now.addingTimeInterval(-29 * 86400))
         var allDays: [String: [Double]] = [:]
         var allModels: [String: [String: [Double]]] = [:]
-        func mergeModels(_ source: [String: [String: [Double]]]) {
-            for (day, models) in source {
-                var target = allModels[day] ?? [:]
-                for (model, values) in models where values.count >= 2 {
-                    var a = target[model] ?? [0, 0]
-                    a[0] += values[0]; a[1] += values[1]
-                    target[model] = a
-                }
-                allModels[day] = target
+        func add(_ values: [Double], to total: inout [Double]) {
+            total[0] += values[0]
+            total[1] += values[1]
+        }
+        func mergeModels(_ models: [String: [Double]], on day: String) {
+            for (model, values) in models where values.count >= 2 {
+                add(values, to: &allModels[day, default: [:]][model, default: [0, 0]])
             }
         }
-        for (_, f) in st.files {
-            for (day, v) in f.days where v.count >= 2 {
-                var a = allDays[day] ?? [0, 0]
-                a[0] += v[0]; a[1] += v[1]
-                allDays[day] = a
+        func mergeDays(_ days: [String: [Double]], models: [String: [String: [Double]]]) {
+            for (day, v) in days where v.count >= 2 {
+                add(v, to: &allDays[day, default: [0, 0]])
             }
-            mergeModels(f.daysByModel)
+            for (day, values) in models { mergeModels(values, on: day) }
         }
+        for file in st.files.values { mergeDays(file.days, models: file.daysByModel) }
         if let hermes = st.hermes {
-            for (day, v) in hermes.days where v.count >= 2 {
-                var a = allDays[day] ?? [0, 0]
-                a[0] += v[0]; a[1] += v[1]
-                allDays[day] = a
-            }
-            mergeModels(hermes.daysByModel)
+            mergeDays(hermes.days, models: hermes.daysByModel)
         }
-        if let nowledge = st.nowledge {
-            mergeModels(nowledge.days.mapValues(\.models))
+        if let nowledge {
             for (day, values) in nowledge.days {
-                var total = allDays[day] ?? [0, 0]
+                mergeModels(values.models, on: day)
                 for model in values.models.values where model.count == 2 {
-                    total[0] += model[0]; total[1] += model[1]
+                    add(model, to: &allDays[day, default: [0, 0]])
                 }
-                allDays[day] = total
             }
         }
         var r = Result()
@@ -743,7 +730,7 @@ enum ExternalTokenScanner {
                 if day >= todayKey { addModel(&r.today.models, name: model, values: values) }
             }
         }
-        if let nowledge = st.nowledge {
+        if let nowledge {
             let starts = [todayKey, d7Key, d30Key]
             r.nowledgeUnreportedCalls = starts.map { start in
                 nowledge.days.reduce(0) { total, pair in

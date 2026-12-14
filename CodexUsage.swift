@@ -1946,6 +1946,11 @@ struct UsagePanelModel: Equatable {
         var remaining: Int?
         var notices: [Notice]
         var pace: Double? = nil
+
+        var markerFraction: Double? {
+            guard let pace, pace.isFinite, (0...1).contains(pace) else { return nil }
+            return pace
+        }
     }
     struct QuotaAccount: Equatable {
         var source: AccountSource
@@ -2616,15 +2621,15 @@ enum UsageBarMetrics {
 }
 
 final class QuotaProgressView: NSView {
-    var remaining: Int? { didSet { needsLayout = true; needsDisplay = true } }
+    private let remaining: Int?
     private let pace: Double?
     private let track = CALayer()
     private let fill = CALayer()
     private let marker = CALayer()
 
-    init(remaining: Int?, pace: Double?) {
-        self.remaining = remaining
-        self.pace = pace.flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil }
+    init(model: UsagePanelModel.Quota) {
+        remaining = model.remaining
+        pace = model.markerFraction
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -2716,7 +2721,7 @@ final class QuotaWindowView: NSView {
         reset.toolTip = model.resetText
         main.addArrangedSubview(reset)
         PanelUI.addFullWidth(main, to: root)
-        let progress = QuotaProgressView(remaining: model.remaining, pace: model.pace)
+        let progress = QuotaProgressView(model: model)
         PanelUI.addFullWidth(progress, to: root)
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: root)
@@ -2756,6 +2761,7 @@ private final class QuotaAccountButton: NSButton {
 }
 
 final class QuotaCardSectionView: PanelCardView {
+    private static let collapsedLimit = 3
     private let accounts: [UsagePanelModel.QuotaAccount]
     private let onSelect: (AccountSource) -> Void
     private let onToggle: () -> Void
@@ -2767,25 +2773,21 @@ final class QuotaCardSectionView: PanelCardView {
         self.onSelect = onSelect
         self.onToggle = onToggle
         super.init(padding: 8)
-        var visibleIndices = Array(accounts.indices)
-        if !expanded && accounts.count > 3 {
-            visibleIndices = Array(accounts.indices.prefix(3))
-            if let current = accounts.firstIndex(where: { $0.isCurrent }), !visibleIndices.contains(current) {
-                visibleIndices[visibleIndices.count - 1] = current
-                visibleIndices.sort()
-            }
+        let limit = Self.collapsedLimit
+        var visibleIndices = Array(accounts.indices.prefix(expanded ? accounts.count : limit))
+        if !expanded, accounts.count > limit, let current = accounts.firstIndex(where: \.isCurrent), current >= limit {
+            visibleIndices[limit - 1] = current
         }
-        let visibleQuotas = accounts.isEmpty ? quotas : visibleIndices.flatMap { accounts[$0].quotas }
+        let hasMarker = accounts.isEmpty
+            ? quotas.contains { $0.markerFraction != nil }
+            : visibleIndices.contains { index in accounts[index].quotas.contains { $0.markerFraction != nil } }
         contentStack.spacing = 8
         let header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
         header.heightAnchor.constraint(equalToConstant: 24).isActive = true
         header.addArrangedSubview(PanelUI.symbol("stopwatch", size: 14, color: PanelAccent.codex.color))
         header.addArrangedSubview(PanelUI.label("用量进度", size: 12, weight: .semibold, wrapping: false))
         header.addArrangedSubview(PanelUI.spacer())
-        if visibleQuotas.contains(where: { quota in
-            guard let pace = quota.pace else { return false }
-            return pace.isFinite && (0...1).contains(pace)
-        }) {
+        if hasMarker {
             let referenceHeading = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
             referenceHeading.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
             header.addArrangedSubview(referenceHeading)
@@ -2835,10 +2837,10 @@ final class QuotaCardSectionView: PanelCardView {
                 for quota in account.quotas { PanelUI.addFullWidth(QuotaWindowView(model: quota), to: group) }
                 PanelUI.addFullWidth(group, to: contentStack)
             }
-            if accounts.count > 3 {
+            if accounts.count > limit {
                 let toggle = PanelActionButton(frame: .zero)
                 toggle.translatesAutoresizingMaskIntoConstraints = false
-                toggle.title = expanded ? "收起账号" : "展开其余 \(accounts.count - 3) 个账号"
+                toggle.title = expanded ? "收起账号" : "展开其余 \(accounts.count - limit) 个账号"
                 toggle.font = .systemFont(ofSize: 11)
                 toggle.contentTintColor = .secondaryLabelColor
                 toggle.isBordered = false
@@ -7458,7 +7460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             liveCount = recentCount
         }
-        let overview = QuotaOverview.build(rows: accountRowsForMenu(), live: quotas,
+        // 只有 CLI 时无需组装账号菜单、解码身份或查找同名工作区。预览只用夹具。
+        let managedCount = visualPreview ? (previewAccountRows ?? []).filter {
+            if case .managed = $0.source { return true }; return false
+        }.count : managedAccounts.knownAccountCount
+        let overview = QuotaOverview.build(rows: managedCount == 0 ? [] : accountRowsForMenu(), live: quotas,
                                           liveCount: liveCount, now: quotaNow) { source in
             guard !self.visualPreview else { return false }
             let identity: String?
@@ -7610,11 +7616,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 预览只使用账号夹具，避免读取真实账号存储，同时遵循相同的补值规则。
         let fillSource = visualPreview ? (previewAccountRows?.first(where: { $0.isCurrent })?.source ?? .cli)
                                        : managedAccounts.activeSource
-        let managedCount = visualPreview ? (previewAccountRows ?? []).filter {
-            if case .managed = $0.source { return true }; return false
-        }.count : managedAccounts.knownAccountCount
         let officialTodayFill = UsageAttribution.officialTodayFill(
             source: fillSource, managedAccountCount: managedCount, localTotal: today.total)
+        let codexPeriods = [today.local, usage.tokens7d, usage.tokens30d]
+        let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
         let model = UsagePanelModel(
             updateItem: updateItem,
             title: "Codex 用量", plan: (!visualPreview && authUsesAPIKey) ? "API Key" : (usage.planType ?? "Unknown"),
@@ -7631,12 +7636,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quotaHistoryAvailable: (visualPreview && !CommandLine.arguments.contains("--visual-preview-quota-history-unstable")) || QuotaCycleCoordinator.accountKey(accountIdentity) != nil,
             otherWindowOnly: showsOnlyOtherWindow,
             officialTodayFill: officialTodayFill,
-            tools: (0..<3).map { period in
-                let codex = [today.local, usage.tokens7d, usage.tokens30d][period]
+            tools: codexPeriods.enumerated().map { period, codex in
                 var rows: [UsagePanelModel.ToolEntry] = []
                 if let value = codex { rows.append(.init(name: "Codex", total: value.total, input: value.input, output: value.output, status: usage.tokensError == nil ? .available : .failed)) }
                 else if usage.tokensError != nil { rows.append(.init(name: "Codex", total: nil, input: nil, output: nil, status: .failed)) }
-                let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
                 for name in sources {
                     let mem = name == NowledgeUsageReader.name
                     let dayMatches = today.externalDayMatches && (!mem || usage.nowledgeSampleDay == usage.externalSampleDay)
@@ -7647,11 +7650,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                           status: usage.sourceStatus[name] ?? .pending, missingCalls: missing ?? 0))
                     } else if usage.sourceStatus[name] == .failed { rows.append(.init(name: name, total: nil, input: nil, output: nil, status: .failed)) }
                 }
-                let order = ["Codex"] + sources
-                return rows.sorted {
-                    let left = $0.total ?? -1, right = $1.total ?? -1
-                    return left == right ? (order.firstIndex(of: $0.name) ?? 99) < (order.firstIndex(of: $1.name) ?? 99) : left > right
-                }
+                // Swift 稳定排序，同用量时保持上面的工具顺序。
+                return rows.sorted { ($0.total ?? -1) > ($1.total ?? -1) }
             },
             notices: globalNotices,
             version: displayVersion,

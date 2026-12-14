@@ -303,29 +303,26 @@ final class ManagedAccountHandle: CredentialStore {
 
 // MARK: - 账号菜单行模型
 
-/// 非当前账号的额度摘要：慢速档每 5 分钟查一次，只供菜单行展示，不进面板、不写周期历史
+/// 菜单与面板共享展示摘要，不保存 QuotaData 中的凭据轮换证据，不写周期历史。
 struct AccountSummary: Equatable {
     // CLI 行的位置固定，登录账号会变。后台结果必须与发起查询时的账号一致。
     let cliIdentity: String?
     var remaining5h: Int?
     var remaining7d: Int?
     /// 套餐只有非 5h/7d 窗口时的标签与剩余（如 Free 套餐的 30 天窗口：「30d」/100）
-    var otherLabel: String?
-    var otherRemaining: Int?
+    var otherWindow: OtherQuotaWindow?
+    var otherLabel: String? { otherWindow?.rowLabel }
+    var otherRemaining: Int? { Fmt.remaining(otherWindow?.usedPercent) }
     var failed = false
-    // 只保留展示所需字段。不要缓存包含凭据轮换证据的 QuotaData。
     var fetchedAt: Date?
     var reset5h: Date?
     var reset7d: Date?
-    var otherWindow: OtherQuotaWindow?
     var resetCredits: Int?
 
     init(_ result: QuotaData, cliIdentity: String? = nil, now: Date = Date()) {
         self.cliIdentity = cliIdentity
         remaining5h = result.fiveHourNotApplicable ? nil : Fmt.remaining(result.fiveHour?.usedPercent)
         remaining7d = Fmt.remaining(result.sevenDay?.usedPercent)
-        otherLabel = result.otherWindow?.rowLabel
-        otherRemaining = result.otherWindow.flatMap { Fmt.remaining($0.usedPercent) }
         failed = result.error != nil
         fetchedAt = now
         reset5h = result.fiveHour?.reset
@@ -339,8 +336,7 @@ struct AccountSummary: Equatable {
         cliIdentity = nil
         remaining5h = usage.fiveHourNotApplicable ? nil : Fmt.remaining(usage.fiveHour?.usedPercent)
         remaining7d = Fmt.remaining(usage.sevenDay?.usedPercent)
-        otherLabel = usage.otherWindow?.rowLabel
-        otherRemaining = usage.otherWindow.flatMap { Fmt.remaining($0.usedPercent) }
+        otherWindow = usage.otherWindow
         failed = usage.quotaError != nil
     }
 }
@@ -389,36 +385,38 @@ enum AccountSwitcherRows {
         let cliIdentity = CodexAuth.identity(cliSnapshot)
         let cached = summaries[AccountSource.cli.summaryKey]
         let matching = cliIdentity != nil && cached?.cliIdentity == cliIdentity ? cached : nil
-        let cliSummary: AccountSummary? = cliSnapshot == nil ? nil : (active == .cli ? live : matching)
+        let cliUnavailable = cliSnapshot == nil || cliUsesAPIKey
+        let cliSummary = cliUnavailable ? nil : (active == .cli ? live : matching)
         var rows = [AccountRowModel(
             source: .cli,
             title: cliSnapshot?.tokens.email ?? (cliUsesAPIKey ? "API Key 登录" : "未登录 Codex"),
             tag: "CLI",
             isCurrent: active == .cli,
-            remaining5h: cliUsesAPIKey ? nil : cliSummary?.remaining5h,
-            remaining7d: cliUsesAPIKey ? nil : cliSummary?.remaining7d,
-            otherLabel: cliUsesAPIKey ? nil : cliSummary?.otherLabel,
-            otherRemaining: cliUsesAPIKey ? nil : cliSummary?.otherRemaining,
-            status: cliSnapshot == nil || cliUsesAPIKey ? .unavailable : status(cliSummary),
-            background: active == .cli || cliUsesAPIKey ? nil : cliSummary,
-            duplicatesCurrentIdentity: managed.contains {
-                active == .managed($0.key) && $0.identity == cliIdentity && !$0.needsReauth
-            })]
+            remaining5h: cliSummary?.remaining5h,
+            remaining7d: cliSummary?.remaining7d,
+            otherLabel: cliSummary?.otherLabel,
+            otherRemaining: cliSummary?.otherRemaining,
+            status: cliUnavailable ? .unavailable : status(cliSummary),
+            background: active == .cli ? nil : cliSummary)]
         var workspaceIDs = [cliSnapshot?.tokens.accountID]
         for account in managed where isListed(account, cliIdentity: cliIdentity, active: active) {
             workspaceIDs.append(account.tokens.accountID)
-            let summary = active == .managed(account.key) ? live : summaries[account.key]
+            let current = active == .managed(account.key)
+            if current && !account.needsReauth && account.identity == cliIdentity {
+                rows[0].duplicatesCurrentIdentity = true
+            }
+            let summary = current ? live : summaries[account.key]
             rows.append(AccountRowModel(
                 source: .managed(account.key),
                 title: account.tokens.email ?? accountTitle(account.tokens.accountID),
                 tag: nil,
-                isCurrent: active == .managed(account.key),
+                isCurrent: current,
                 remaining5h: summary?.remaining5h,
                 remaining7d: summary?.remaining7d,
                 otherLabel: summary?.otherLabel,
                 otherRemaining: summary?.otherRemaining,
                 status: account.needsReauth ? .needsReauth : status(summary),
-                background: active == .managed(account.key) || account.needsReauth ? nil : summary))
+                background: current || account.needsReauth ? nil : summary))
         }
         // 同一邮箱可登录不同工作区。菜单、用量概览与用卡确认共用区分后的名称。
         let names = Dictionary(grouping: rows.indices, by: { rows[$0].title.lowercased() })
