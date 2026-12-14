@@ -2692,6 +2692,36 @@ enum CodexOfflineRegression {
                 try expect((noticedRow?.fittingSize.height ?? 0) > baseHeight && noticedCard.fittingSize.height > plainCard.fittingSize.height,
                            "noticed QuotaWindowView clipped its content")
 
+                let zero = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "10:00 重置",
+                    remaining: 0, notices: [], pace: 0.45)
+                let missing = UsagePanelModel.Quota(title: "7 天窗口", resetText: "重置时间未知",
+                    remaining: nil, notices: [])
+                let onlyThirtyDay = UsagePanelModel.Quota(title: "30 天窗口", resetText: "12-31 重置",
+                    remaining: 88, notices: [])
+                let states = QuotaCardSectionView(quotas: [zero, missing])
+                let thirtyDay = QuotaCardSectionView(quotas: [onlyThirtyDay])
+                let stateViews = descendants(states)
+                let thirtyDayLabels = descendants(thirtyDay).compactMap { ($0 as? NSTextField)?.stringValue }
+                let labels = stateViews.compactMap { ($0 as? NSTextField)?.stringValue }
+                try expect(labels.contains("剩余额度") && labels.contains("剩余 0%") && labels.contains("剩余未知")
+                           && labels.contains("│ 剩余时间参考"),
+                           "unknown quota and known zero must have distinct visible labels")
+                let accessibleValues = stateViews.filter { $0.isAccessibilityElement() }
+                    .compactMap { $0.accessibilityValue() as? String }
+                try expect(accessibleValues.contains("5 小时窗口，剩余 0%，10:00 重置")
+                           && accessibleValues.contains("7 天窗口，剩余未知，重置时间未知"),
+                           "screen reader value must include each period, remaining amount, and reset time")
+                let bars = stateViews.compactMap { $0 as? QuotaProgressView }
+                try expect(bars.count == 2 && bars[0].toolTip?.contains("剩余时间占窗口 45%") == true
+                           && bars[0].accessibilityLabel()?.contains("剩余时间占窗口 45%") == true
+                           && bars[0].layer?.sublayers?.first?.isHidden == false
+                           && bars[1].layer?.sublayers?.first?.isHidden == true,
+                           "quota bars must explain the time marker and never draw missing data as an empty quota")
+                try expect(thirtyDayLabels.contains("30 天") && thirtyDayLabels.contains("剩余 88%")
+                           && !thirtyDayLabels.contains("│ 剩余时间参考")
+                           && !thirtyDayLabels.contains("5 小时") && !thirtyDayLabels.contains("7 天"),
+                           "a plan-specific window must not show non-applicable periods or time markers")
+
                 // 4) UsagePanelModel Equatable 无反射 diff 检测变化
                 let emptySection = UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: [])
                 let emptyHistory = QuotaCycleSnapshot(state: QuotaCycleState(), isLoading: false, isSaved: true)

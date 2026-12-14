@@ -17,7 +17,7 @@ enum QuotaOverview {
     static let staleAfter: TimeInterval = 600
 
     static func resetText(_ reset: Date?, now: Date) -> String {
-        guard let reset else { return "时间未知" }
+        guard let reset else { return "重置时间未知" }
         return reset > now ? Fmt.quotaReset(reset) + " 重置" : "等待重置确认"
     }
 
