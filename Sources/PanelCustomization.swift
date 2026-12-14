@@ -6,7 +6,7 @@ enum PanelCardID: String, CaseIterable, Codable {
 
     var title: String {
         switch self {
-        case .quota: return "用量进度"
+        case .quota: return "剩余额度"
         case .resetCards: return "重置卡"
         case .tibo: return "Tibo 重置动态"
         case .tokens: return "用量情况 · 本机"

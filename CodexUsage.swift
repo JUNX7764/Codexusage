@@ -1947,8 +1947,10 @@ struct UsagePanelModel: Equatable {
         var notices: [Notice]
         var pace: Double? = nil
 
+        var remainingText: String { remaining.map { "剩余 \($0)%" } ?? "剩余未知" }
+
         var markerFraction: Double? {
-            guard let pace, pace.isFinite, (0...1).contains(pace) else { return nil }
+            guard remaining != nil, let pace, pace.isFinite, (0...1).contains(pace) else { return nil }
             return pace
         }
     }
@@ -2635,6 +2637,7 @@ final class QuotaProgressView: NSView {
         wantsLayer = true
         track.cornerRadius = UsageBarMetrics.cornerRadius
         track.masksToBounds = true
+        track.isHidden = remaining == nil  // 空槽只用于已知的 0%。
         fill.cornerRadius = UsageBarMetrics.cornerRadius
         track.addSublayer(fill)
         layer?.addSublayer(track)
@@ -2642,24 +2645,19 @@ final class QuotaProgressView: NSView {
         marker.borderWidth = 1
         layer?.addSublayer(marker)
         heightAnchor.constraint(equalToConstant: 14).isActive = true
-        let remainingText = remaining.map { "剩余 \($0)%" } ?? "剩余额度未知"
-        let hint: String
-        if let pace = self.pace {
+        if let pace = self.pace, let remaining {
             let reference = Int((pace * 100).rounded())
-            if let remaining = remaining {
-                let difference = remaining - reference
-                hint = remainingText + "，匀速参考 \(reference)%，" + (difference == 0
-                    ? "与参考持平" : "比参考\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点")
-            } else {
-                hint = remainingText + "，匀速参考 \(reference)%"
-            }
+            let difference = remaining - reference
+            let hint = "剩余时间占窗口 \(reference)%（匀速参考），" + (difference == 0
+                ? "与参考持平" : "比参考\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点")
+            toolTip = model.remainingText + "，" + hint
+            setAccessibilityElement(true)
+            setAccessibilityRole(.image)
+            setAccessibilityLabel(model.title + "，" + hint)
         } else {
-            hint = remainingText + "，匀速参考暂不可用"
+            toolTip = model.remainingText
+            setAccessibilityElement(false)
         }
-        toolTip = hint
-        setAccessibilityElement(true)
-        setAccessibilityRole(.image)
-        setAccessibilityLabel(hint)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -2707,7 +2705,7 @@ final class QuotaWindowView: NSView {
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         main.addArrangedSubview(title)
         let remainingColor = RemainingColorTier(remaining: model.remaining).color()
-        let remaining = PanelUI.label(model.remaining.map { "\($0)%" } ?? "--",
+        let remaining = PanelUI.label(model.remainingText,
             size: 14, weight: .semibold, color: remainingColor,
             wrapping: false, monospacedDigits: true)
         remaining.setContentHuggingPriority(.required, for: .horizontal)
@@ -2720,6 +2718,11 @@ final class QuotaWindowView: NSView {
         reset.setContentHuggingPriority(.required, for: .horizontal)
         reset.toolTip = model.resetText
         main.addArrangedSubview(reset)
+        // 读屏把时段、剩余与重置时间当作一行，提示和参考线仍分别可读。
+        [title, remaining, reset].forEach { $0.setAccessibilityElement(false) }
+        main.setAccessibilityElement(true)
+        main.setAccessibilityRole(.staticText)
+        main.setAccessibilityValue("\(model.title)，\(model.remainingText)，\(model.resetText)")
         PanelUI.addFullWidth(main, to: root)
         let progress = QuotaProgressView(model: model)
         PanelUI.addFullWidth(progress, to: root)
@@ -2785,11 +2788,13 @@ final class QuotaCardSectionView: PanelCardView {
         let header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
         header.heightAnchor.constraint(equalToConstant: 24).isActive = true
         header.addArrangedSubview(PanelUI.symbol("stopwatch", size: 14, color: PanelAccent.codex.color))
-        header.addArrangedSubview(PanelUI.label("用量进度", size: 12, weight: .semibold, wrapping: false))
+        header.addArrangedSubview(PanelUI.label(PanelCardID.quota.title, size: 12, weight: .semibold, wrapping: false))
         header.addArrangedSubview(PanelUI.spacer())
         if hasMarker {
-            let referenceHeading = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
-            referenceHeading.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
+            let referenceHeading = PanelUI.label("│ 剩余时间参考", size: 10, color: .secondaryLabelColor, wrapping: false)
+            let explanation = "竖线表示到重置的时间占整个窗口的比例，也是匀速使用时应剩的额度比例。"
+            referenceHeading.toolTip = explanation
+            referenceHeading.setAccessibilityHelp(explanation)
             header.addArrangedSubview(referenceHeading)
         }
         PanelUI.addFullWidth(header, to: contentStack)
@@ -3699,11 +3704,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard let card = renderedCards[.quota], model?.quotaAccounts.count == 5,
               model?.resetCards?.accountTitle == "team@example.com", model?.resetCards?.count == 2,
               button(extra) == nil else { return false }
-        let bars = descendants(card).compactMap { $0 as? QuotaProgressView }
-        guard bars.count == 4, bars.allSatisfy({ $0.bounds.width > 250 && $0.toolTip?.contains("匀速参考") == true }),
+        let cardViews = descendants(card)
+        let bars = cardViews.compactMap { $0 as? QuotaProgressView }
+        let labels = cardViews.compactMap { $0 as? NSTextField }
+        let visibleTexts = ["剩余额度", "│ 剩余时间参考", "剩余 77%", "剩余 86%", "剩余 54%", "剩余 18%"]
+        guard visibleTexts.allSatisfy({ text in
+                  labels.contains { $0.stringValue == text && $0.bounds.width >= $0.intrinsicContentSize.width - 1 }
+              }),
+              bars.count == 4, bars.allSatisfy({ $0.bounds.width > 250 && $0.toolTip?.contains("剩余时间占窗口") == true }),
               bars[1].toolTip?.contains("45%") == true, bars[2].toolTip?.contains("38%") == true,
               click("quota-account-cli"), model?.resetCards?.emptyText == "暂无可用",
-              model?.resetCards?.accountTitle == "preview@example.com", model?.quotas.count == 1,
+              model?.resetCards?.accountTitle == "preview@example.com", model?.quotas.map(\.title) == ["7 天窗口"],
               click("quota-expand"), click("quota-account-managed:preview-old"),
               model?.email == "preview@example.com", click(extra), model?.resetCards?.count == 12,
               click("quota-expand"), button(extra) != nil,
@@ -7353,10 +7364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 页脚和额度卡共用同一条错误提示。
         func quota(_ label: String, _ window: QuotaWindow?, last: Date?, stale: Bool,
                    error: String?, unavailable: Bool = false, kind: QuotaPace? = nil) -> (UsagePanelModel.Quota, String?) {
-            var resetText = "暂无数据"
-            if let window = window {
-                resetText = QuotaOverview.resetText(window.reset, now: quotaNow)
-            }
+            let resetText = QuotaOverview.resetText(window?.reset, now: quotaNow)
             var notices: [UsagePanelModel.Notice] = []
             var errorLine: String?
             if stale {
