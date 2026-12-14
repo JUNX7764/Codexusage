@@ -66,6 +66,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-free
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-free --visual-preview-states
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tools
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts-test --visual-preview-narrow
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-full
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-daily-collapsed
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-hover-fixture

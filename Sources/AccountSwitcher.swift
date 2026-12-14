@@ -313,14 +313,25 @@ struct AccountSummary: Equatable {
     var otherLabel: String?
     var otherRemaining: Int?
     var failed = false
+    // 只保留展示所需字段。不要缓存包含凭据轮换证据的 QuotaData。
+    var fetchedAt: Date?
+    var reset5h: Date?
+    var reset7d: Date?
+    var otherWindow: OtherQuotaWindow?
+    var resetCredits: Int?
 
-    init(_ result: QuotaData, cliIdentity: String? = nil) {
+    init(_ result: QuotaData, cliIdentity: String? = nil, now: Date = Date()) {
         self.cliIdentity = cliIdentity
         remaining5h = result.fiveHourNotApplicable ? nil : Fmt.remaining(result.fiveHour?.usedPercent)
         remaining7d = Fmt.remaining(result.sevenDay?.usedPercent)
         otherLabel = result.otherWindow?.rowLabel
         otherRemaining = result.otherWindow.flatMap { Fmt.remaining($0.usedPercent) }
         failed = result.error != nil
+        fetchedAt = now
+        reset5h = result.fiveHour?.reset
+        reset7d = result.sevenDay?.reset
+        otherWindow = result.otherWindow
+        resetCredits = result.resetCredits
     }
 
     /// 当前账号直接取面板已合并的数值
@@ -346,6 +357,8 @@ struct AccountRowModel: Equatable {
     var otherLabel: String? = nil
     var otherRemaining: Int? = nil
     var status: Status
+    var background: AccountSummary?
+    var duplicatesCurrentIdentity = false
 
     /// 完整的辅助功能描述（邮箱、来源、是否当前、额度），挂在菜单项的辅助功能帮助上
     var accessibilityTitle: String {
@@ -386,8 +399,14 @@ enum AccountSwitcherRows {
             remaining7d: cliUsesAPIKey ? nil : cliSummary?.remaining7d,
             otherLabel: cliUsesAPIKey ? nil : cliSummary?.otherLabel,
             otherRemaining: cliUsesAPIKey ? nil : cliSummary?.otherRemaining,
-            status: cliSnapshot == nil || cliUsesAPIKey ? .unavailable : status(cliSummary))]
+            status: cliSnapshot == nil || cliUsesAPIKey ? .unavailable : status(cliSummary),
+            background: active == .cli || cliUsesAPIKey ? nil : cliSummary,
+            duplicatesCurrentIdentity: managed.contains {
+                active == .managed($0.key) && $0.identity == cliIdentity && !$0.needsReauth
+            })]
+        var workspaceIDs = [cliSnapshot?.tokens.accountID]
         for account in managed where isListed(account, cliIdentity: cliIdentity, active: active) {
+            workspaceIDs.append(account.tokens.accountID)
             let summary = active == .managed(account.key) ? live : summaries[account.key]
             rows.append(AccountRowModel(
                 source: .managed(account.key),
@@ -398,7 +417,17 @@ enum AccountSwitcherRows {
                 remaining7d: summary?.remaining7d,
                 otherLabel: summary?.otherLabel,
                 otherRemaining: summary?.otherRemaining,
-                status: account.needsReauth ? .needsReauth : status(summary)))
+                status: account.needsReauth ? .needsReauth : status(summary),
+                background: active == .managed(account.key) || account.needsReauth ? nil : summary))
+        }
+        // 同一邮箱可登录不同工作区。菜单、用量概览与用卡确认共用区分后的名称。
+        let names = Dictionary(grouping: rows.indices, by: { rows[$0].title.lowercased() })
+        for indices in names.values where indices.count > 1 {
+            for index in indices {
+                if let workspace = workspaceIDs[index], workspace.count >= 4 {
+                    rows[index].title += " · " + workspace.suffix(4)
+                }
+            }
         }
         return rows
     }

@@ -4,8 +4,7 @@ import Darwin
 
 // MARK: - 外部用量（OpenAI 模型 · 非 Codex CLI，本地扫描）
 //
-// 统计 Codex CLI 之外消费 OpenAI 系模型的 token，两个来源（与 KimiUsage 的
-// 「API 客户端」同构，参考其 TokenAggregator）：
+// 统计 Codex CLI 之外消费 OpenAI 系模型的 token：
 //   1) Claude SDK 风格 JSONL：Proma agent-sessions（2026-10 实测与 Token Monitor
 //      的 proma 来源一致，今日 sol 逐分位对账吻合；sdk-config/sessions 为并行双写
 //      的运行时细粒度日志——重会话多记 ~30% 子请求/续写调用，取口径一致性、不扫；
@@ -16,6 +15,7 @@ import Darwin
 //   2) hermes：~/.hermes/state.db 的 session_model_usage 是 (session,model,…) 级
 //      累计行，只读查询后与持久化快照做差，delta 按行 last_seen 归日；首次运行把
 //      存量累计值归入各自 last_seen 当天（自动回填近 30 天窗口）。
+//   3) Nowledge Mem：只读独立模型计量账本，按调用发生时的模型及来源识别，避免重复扫 Codex 会话。
 // 增量策略与 TokenScanner 同思路：offset 记已消费字节、未变化文件只 stat、追加只读
 // 新增字节、只消费到最后一个完整换行；31 天外日聚合清理；~/.proma、~/.claude、
 // ~/.hermes 全程只读，绝不写入。
@@ -31,12 +31,15 @@ enum ExternalTokenScanner {
         var today = Stats()
         var seven = Stats()
         var thirty = Stats()
-        /// 已安装来源全部不可读（目录存在但枚举失败 / state.db 存在但查询失败）时置错；
-        /// 未安装任何来源（目录/库均不存在）不算失败——没装对应工具时该来源自然为 0
+        /// 已安装来源不可读时置错；未安装任何来源不算失败。
         var error: String?
         var isPartial = false
         var tools: [String: [Stats]] = [:]
         var sourceStatus: [String: UsageSourceStatus] = [:]
+        /// 今日、近 7 天、近 30 天内，账本中没有 Token 数或缺少模型的调用数。
+        /// 无法将这些调用归属到具体模型，因此只显示缺数提示。
+        var nowledgeUnreportedCalls: [Int64]?
+        var nowledgeSampleDay: String?
     }
 
     /// 按文件增量扫描状态：offset 为已消费字节数，days 为按日聚合 [input, output]
@@ -62,6 +65,7 @@ enum ExternalTokenScanner {
         // 超窗视为已移除（absent），卸载来源不再永久失败
         var knownRoots: [String: Date]?
         var knownHermes: Date?
+        var nowledge: NowledgeUsageReader.State?
     }
 
     static let fileRoots = [
@@ -137,13 +141,14 @@ enum ExternalTokenScanner {
     }
 
     /// 全量刷新入口（GUI 每 5 分钟与 token 统计同周期调用；--once 单次）。
-    /// roots/hermesDB/statePath/now 均可注入，--self-test 用临时目录做封闭回归。
+    /// Nowledge Mem 来源由生产入口显式提供，--self-test 用临时目录做封闭回归。
     static func scan(roots: [String] = fileRoots,
                      hermesDB: String? = hermesDBPath,
                      statePath: String = defaultStatePath,
                      now: Date = Date(),
                      hermesFailAfterRows: Int? = nil,
-                     legacyStatePath: String? = nil) -> Result {
+                     legacyStatePath: String? = nil,
+                     nowledgeSource: NowledgeUsageReader.Source? = nil) -> Result {
         lock.lock(); defer { lock.unlock() }
         var pathCache: [String: String] = [:]
         let legacyPath = legacyStatePath ?? (statePath == defaultStatePath ? statePath.replacingOccurrences(of: "-v6.json", with: "-v5.json") : nil)
@@ -219,7 +224,16 @@ enum ExternalTokenScanner {
             hermesOK = scanHermes(path: db, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
                                   into: &st, failAfterRows: hermesFailAfterRows)
         }
-        var r = buckets(st, now: now)
+        var nowledgeStatus: UsageSourceStatus = .absent
+        var nowledge: NowledgeUsageReader.State?
+        if let nowledgeSource {
+            (nowledge, nowledgeStatus) = NowledgeUsageReader.scan(nowledgeSource, previous: st.nowledge,
+                                                                now: now, calendar: calendar)
+            if nowledgeStatus != .failed || nowledge != nil { st.nowledge = nowledge }
+        }
+        var aggregateState = st
+        aggregateState.nowledge = nowledge
+        var r = buckets(aggregateState, now: now)
         // File cache already stores contributions by path; derive tool totals without
         // rescanning or splitting pre-existing aggregate totals by guesswork.
         let sourceNames = ["Proma", "Proma", "Claude Code"]
@@ -280,13 +294,21 @@ enum ExternalTokenScanner {
         // st.hermes != nil 不参与判定：首次扫入空结构后永真，起不到「曾见过」的限定作用
         r.sourceStatus["Hermes"] = hermesOK == true ? .available : (hermesOK == false ? .failed
             : (hermesDB != nil && (st.knownHermes ?? .distantPast) >= cutoff ? .failed : .absent))
+        if nowledgeSource != nil { r.sourceStatus[NowledgeUsageReader.name] = nowledgeStatus }
+        if let nowledge {
+            var part = State()
+            part.nowledge = nowledge
+            let values = buckets(part, now: now)
+            r.tools[NowledgeUsageReader.name] = [values.today, values.seven, values.thirty]
+            r.nowledgeSampleDay = nowledge.sampleDay
+        }
         let failed = r.sourceStatus.values.contains(.failed)
         if failed {
             // 同一来源可挂多个 root（Proma 两条目录）：名字级状态任一失败即 degraded；
             // 但只要有可读 root（数据已在 r.buckets）或 Hermes 可读就不算「均不可读」，
             // 名字级 contains(.available) 会被同名后写 root 覆盖，不能作为部分可读依据
-            r.isPartial = anyRootReadable || hermesOK == true
-            r.error = r.isPartial ? "部分外部来源不可读" : "外部会话目录 / hermes state.db 均不可读"
+            r.isPartial = anyRootReadable || hermesOK == true || nowledgeStatus == .available
+            r.error = r.isPartial ? "部分外部来源不可读" : "外部用量来源均不可读"
         }
         if st != original || !stateExists || usedLegacy || primaryCorrupt {
             // 绝不用空重置状态覆写已存在的 v5 回滚快照
@@ -698,6 +720,16 @@ enum ExternalTokenScanner {
             }
             mergeModels(hermes.daysByModel)
         }
+        if let nowledge = st.nowledge {
+            mergeModels(nowledge.days.mapValues(\.models))
+            for (day, values) in nowledge.days {
+                var total = allDays[day] ?? [0, 0]
+                for model in values.models.values where model.count == 2 {
+                    total[0] += model[0]; total[1] += model[1]
+                }
+                allDays[day] = total
+            }
+        }
         var r = Result()
         for (day, v) in allDays where v.count >= 2 && day >= d30Key && day <= todayKey {
             r.thirty.input += v[0]; r.thirty.output += v[1]
@@ -709,6 +741,16 @@ enum ExternalTokenScanner {
                 addModel(&r.thirty.models, name: model, values: values)
                 if day >= d7Key { addModel(&r.seven.models, name: model, values: values) }
                 if day >= todayKey { addModel(&r.today.models, name: model, values: values) }
+            }
+        }
+        if let nowledge = st.nowledge {
+            let starts = [todayKey, d7Key, d30Key]
+            r.nowledgeUnreportedCalls = starts.map { start in
+                nowledge.days.reduce(0) { total, pair in
+                    guard pair.key >= start, pair.key <= todayKey else { return total }
+                    let (sum, overflow) = total.addingReportingOverflow(pair.value.unreportedCalls)
+                    return overflow ? Int64.max : sum
+                }
             }
         }
         return r

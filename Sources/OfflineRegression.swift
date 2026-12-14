@@ -104,6 +104,7 @@ enum CodexOfflineRegression {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
+            try NowledgeUsageRegression.run(in: root)
             // Official reader uses mock responses and a temporary auth directory only.
             let fakeHome = root.appendingPathComponent("fake-home")
             try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
@@ -573,6 +574,10 @@ enum CodexOfflineRegression {
             try expect(overnightUsage.today(on: "2026-11-21").total == 50, "absent local source blocked valid external usage")
             overnightUsage.sourceStatus["Proma"] = .failed
             try expect(overnightUsage.today(on: "2026-11-21").total == 50, "failed source cleared a same-day trusted external value")
+            overnightUsage.sourceStatus[NowledgeUsageReader.name] = .failed
+            try expect(overnightUsage.today(on: "2026-11-21").total == nil, "failed Mem read without cache appeared complete")
+            overnightUsage.nowledgeSampleDay = "2026-11-21"
+            try expect(overnightUsage.today(on: "2026-11-21").total == 50, "same-day cached Mem read should be retained")
             overnightUsage.externalSampleDay = "2026-11-20"
             try expect(overnightUsage.today(on: "2026-11-21").total == nil, "stale external value leaked into today after failure")
 
@@ -2202,14 +2207,15 @@ enum CodexOfflineRegression {
                     throw Failure(description: "third managed account was not stored")
                 }
                 var summaryQuota = QuotaData()
-                summaryQuota.fiveHour = QuotaWindow(usedPercent: 88, reset: nil)
-                summaryQuota.sevenDay = QuotaWindow(usedPercent: 55, reset: nil)
+                summaryQuota.fiveHour = QuotaWindow(usedPercent: 88, reset: now + 8_100)
+                summaryQuota.sevenDay = QuotaWindow(usedPercent: 55, reset: now + 453_600)
+                summaryQuota.resetCredits = 0
                 summaryQuota.planType = "plus"
                 var live = UsageData()
                 live.fiveHour = QuotaWindow(usedPercent: 10, reset: nil)
                 live.sevenDay = QuotaWindow(usedPercent: 90, reset: nil)
                 let rows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: store.all,
-                                                     summaries: [accountC.key: AccountSummary(summaryQuota)],
+                                                     summaries: [accountC.key: AccountSummary(summaryQuota, now: now)],
                                                      active: .cli, live: AccountSummary(current: live))
                 try expect(rows.map(\.title) == ["a@example.invalid", "c@example.invalid"]
                            && rows[0].tag == "CLI" && rows[0].isCurrent && rows[0].remaining5h == 90 && rows[0].remaining7d == 10
@@ -2217,6 +2223,34 @@ enum CodexOfflineRegression {
                 try expect(rows[1].source == .managed(accountC.key) && rows[1].tag == nil && !rows[1].isCurrent
                            && rows[1].remaining5h == 12 && rows[1].remaining7d == 45 && rows[1].status == .ok,
                        "managed row must show its background summary")
+                let overview = QuotaOverview.build(rows: rows, live: [], liveCount: 2, now: now)
+                try expect(overview.count == 2 && overview[0].cardsText == "重置卡 2 张"
+                           && overview[1].cardsText == "重置卡 0 张"
+                           && overview[1].quotas.compactMap(\.pace) == [0.45, 0.75],
+                           "account card count or 5h/7d pace used the wrong account/window")
+                let stale = QuotaOverview.build(rows: rows, live: [], liveCount: nil, now: now + 601)
+                let pendingRows = QuotaOverview.build(rows: rows, live: [], liveCount: 1, now: now) { _ in true }
+                try expect(pendingRows[1].cardsText == "重置卡 未知" && pendingRows[0].cardsText == "重置卡 1 张",
+                           "pending redemption must not expose a stale card count")
+                var otherWorkspace = accountC
+                otherWorkspace.tokens.email = cliSnapshot.tokens.email
+                let sameEmail = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false,
+                    managed: [otherWorkspace], summaries: [:], active: .cli, live: AccountSummary(current: live))
+                try expect(sameEmail.count == 2 && sameEmail[0].title.hasSuffix("ct-a") && sameEmail[1].title.hasSuffix("ct-c"),
+                           "same email in two workspaces needs distinct labels")
+                try expect(QuotaOverview.resetText(now - 1, now: now) == "等待重置确认",
+                           "an expired reset deadline should be marked pending")
+                try expect(stale[0].cardsText == "重置卡 未知" && stale[1].cardsText == "重置卡 未知"
+                           && stale[1].quotas.compactMap(\.pace).isEmpty && stale[1].statusText != nil,
+                           "old quotas must not drive pace or imply zero credits")
+                for kind in [QuotaPace.fiveHour, .sevenDay] {
+                    for reset in [nil, now, now - 1, now + 604_801] as [Date?] {
+                        try expect(kind.fraction(reset: reset, now: now, fresh: true) == nil,
+                                   "invalid reset produced a marker")
+                    }
+                    try expect(kind.fraction(reset: now + 600, now: now, fresh: false) == nil,
+                               "a stale window produced a marker")
+                }
                 let managedActive = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountC],
                     summaries: ["cli": AccountSummary(summaryQuota, cliIdentity: identityA)], active: .managed(accountC.key), live: AccountSummary(current: live))
                 try expect(managedActive.map(\.title) == ["a@example.invalid", "c@example.invalid"]
@@ -2226,7 +2260,7 @@ enum CodexOfflineRegression {
                 let changedCLI = AccountSwitcherRows.build(cliSnapshot: accountB.snapshot, cliUsesAPIKey: false, managed: [accountC],
                     summaries: ["cli": AccountSummary(summaryQuota, cliIdentity: identityA)],
                     active: .managed(accountC.key), live: AccountSummary(current: UsageData()))
-                try expect(changedCLI[0].status == .loading && changedCLI[0].remaining7d == nil
+                try expect(changedCLI[0].status == .loading && changedCLI[0].remaining7d == nil && changedCLI[0].background == nil
                            && changedCLI[1].status == .loading, "new account displayed stale or empty quota as loaded")
                 // 与 CLI 同身份的托管账号是当前账号时仍单列（带勾选），否则菜单里没有当前行
                 let sameIdentity = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountA, accountC],
@@ -2234,6 +2268,11 @@ enum CodexOfflineRegression {
                 try expect(sameIdentity.map(\.source) == [.cli, .managed(accountA.key), .managed(accountC.key)]
                            && sameIdentity[1].isCurrent && !sameIdentity[0].isCurrent && sameIdentity[0].status == .loading,
                        "selected managed account must stay listed even when Codex CLI logs into the same account")
+                let deduplicated = QuotaOverview.build(rows: sameIdentity, live: [], liveCount: 1, now: now)
+                try expect(deduplicated.map(\.source) == [.managed(accountA.key), .managed(accountC.key)],
+                           "the overview must show only one row for the same account")
+                try expect(QuotaOverview.build(rows: [rows[0]], live: [], liveCount: 0, now: now).isEmpty,
+                           "one account should not repeat the header")
                 let signedOut = AccountSwitcherRows.build(cliSnapshot: nil, cliUsesAPIKey: false, managed: [], summaries: [:], active: .cli,
                                                           live: AccountSummary(current: UsageData()))
                 let apiKey = AccountSwitcherRows.build(cliSnapshot: nil, cliUsesAPIKey: true, managed: [], summaries: [:], active: .cli,
@@ -2647,10 +2686,11 @@ enum CodexOfflineRegression {
                 noticedCard.layoutSubtreeIfNeeded()
                 let plainRow = descendants(plainCard).compactMap { $0 as? QuotaWindowView }.first
                 let noticedRow = descendants(noticedCard).compactMap { $0 as? QuotaWindowView }.first
-                try expect((plainRow?.fittingSize.height ?? 0) == 24,
-                           "plain QuotaWindowView height should stay 24pt (got \(plainRow?.fittingSize.height ?? -1))")
-                try expect((noticedRow?.fittingSize.height ?? 0) > 24 && noticedCard.fittingSize.height > plainCard.fittingSize.height,
-                           "noticed QuotaWindowView clipped at 24pt (row=\(noticedRow?.fittingSize.height ?? -1), card=\(noticedCard.fittingSize.height) vs \(plainCard.fittingSize.height))")
+                let baseHeight = plainRow?.fittingSize.height ?? 0
+                try expect(baseHeight >= 24 + UsageBarMetrics.height,
+                           "a full-width progress bar must fit below the 24pt title row")
+                try expect((noticedRow?.fittingSize.height ?? 0) > baseHeight && noticedCard.fittingSize.height > plainCard.fittingSize.height,
+                           "noticed QuotaWindowView clipped its content")
 
                 // 4) UsagePanelModel Equatable 无反射 diff 检测变化
                 let emptySection = UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: [])

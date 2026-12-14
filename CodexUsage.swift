@@ -478,6 +478,8 @@ struct UsageData {
     var localStatus: UsageSourceStatus = .pending
     var externalSampleDay: String?
     var externalTools: [String: [ExternalTokenScanner.Stats]] = [:]
+    var nowledgeUnreportedCalls: [Int64]?
+    var nowledgeSampleDay: String?
     var sourceStatus: [String: UsageSourceStatus] = [:]
     var official: OfficialUsageSnapshot?
     var officialError: String?
@@ -1943,6 +1945,15 @@ struct UsagePanelModel: Equatable {
         var resetText: String
         var remaining: Int?
         var notices: [Notice]
+        var pace: Double? = nil
+    }
+    struct QuotaAccount: Equatable {
+        var source: AccountSource
+        var title: String
+        var isCurrent: Bool
+        var cardsText: String
+        var statusText: String?
+        var quotas: [Quota]
     }
     struct ResetRow: Equatable {
         var name: String
@@ -1956,6 +1967,7 @@ struct UsagePanelModel: Equatable {
         var notices: [Notice]
         var useTitle: String? = nil
         var useEnabled: Bool = false
+        var accountTitle: String? = nil
     }
     struct TiboRow: Equatable {
         var text: String
@@ -2002,6 +2014,7 @@ struct UsagePanelModel: Equatable {
         var input: Double?
         var output: Double?
         var status: UsageSourceStatus
+        var missingCalls: Int64 = 0
     }
 
     static func sameMenuItem(_ lhs: NSMenuItem?, _ rhs: NSMenuItem?) -> Bool {
@@ -2025,6 +2038,7 @@ struct UsagePanelModel: Equatable {
     var plan: String?
     var email: String?
     var quotas: [Quota]
+    var quotaAccounts: [QuotaAccount] = []
     var resetCards: ResetSection?
     var tibo: TiboSection?
     var codexTokens: TokenSection
@@ -2054,6 +2068,7 @@ struct UsagePanelModel: Equatable {
             && l.plan == r.plan
             && l.email == r.email
             && l.quotas == r.quotas
+            && l.quotaAccounts == r.quotaAccounts
             && l.resetCards == r.resetCards
             && l.tibo == r.tibo
             && l.codexTokens == r.codexTokens
@@ -2602,27 +2617,54 @@ enum UsageBarMetrics {
 
 final class QuotaProgressView: NSView {
     var remaining: Int? { didSet { needsLayout = true; needsDisplay = true } }
+    private let pace: Double?
+    private let track = CALayer()
     private let fill = CALayer()
+    private let marker = CALayer()
 
-    init(remaining: Int?) {
+    init(remaining: Int?, pace: Double?) {
         self.remaining = remaining
+        self.pace = pace.flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = UsageBarMetrics.cornerRadius
-        layer?.masksToBounds = true
+        track.cornerRadius = UsageBarMetrics.cornerRadius
+        track.masksToBounds = true
         fill.cornerRadius = UsageBarMetrics.cornerRadius
-        layer?.addSublayer(fill)
-        setAccessibilityElement(false)
-        heightAnchor.constraint(equalToConstant: UsageBarMetrics.height).isActive = true
+        track.addSublayer(fill)
+        layer?.addSublayer(track)
+        marker.cornerRadius = 1
+        marker.borderWidth = 1
+        layer?.addSublayer(marker)
+        heightAnchor.constraint(equalToConstant: 14).isActive = true
+        let remainingText = remaining.map { "剩余 \($0)%" } ?? "剩余额度未知"
+        let hint: String
+        if let pace = self.pace {
+            let reference = Int((pace * 100).rounded())
+            if let remaining = remaining {
+                let difference = remaining - reference
+                hint = remainingText + "，匀速参考 \(reference)%，" + (difference == 0
+                    ? "与参考持平" : "比参考\(difference > 0 ? "多" : "少") \(abs(difference)) 个百分点")
+            } else {
+                hint = remainingText + "，匀速参考 \(reference)%"
+            }
+        } else {
+            hint = remainingText + "，匀速参考暂不可用"
+        }
+        toolTip = hint
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel(hint)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
             fill.backgroundColor = RemainingColorTier(remaining: remaining).color(for: effectiveAppearance).cgColor
+            marker.backgroundColor = NSColor.labelColor.cgColor
+            marker.borderColor = NSColor.windowBackgroundColor.cgColor
         }
     }
     override func layout() {
@@ -2630,7 +2672,16 @@ final class QuotaProgressView: NSView {
         let value = CGFloat(max(0, min(100, remaining ?? 0))) / 100
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * value, height: bounds.height)
+        track.frame = CGRect(x: 0, y: (bounds.height - UsageBarMetrics.height) / 2,
+                             width: bounds.width, height: UsageBarMetrics.height)
+        fill.frame = CGRect(x: 0, y: 0, width: track.bounds.width * value, height: track.bounds.height)
+        marker.isHidden = pace == nil || bounds.width <= 0
+        if let pace = pace {
+            // Keep the entire marker visible at both 0% and 100%.
+            let width = min(CGFloat(4), bounds.width)
+            let x = min(max(0, bounds.width * CGFloat(pace) - width / 2), max(0, bounds.width - width))
+            marker.frame = CGRect(x: x, y: 0, width: width, height: bounds.height)
+        }
         CATransaction.commit()
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -2649,28 +2700,24 @@ final class QuotaWindowView: NSView {
         let shortTitle = model.title.replacingOccurrences(of: "窗口", with: "")
         let title = PanelUI.label(shortTitle, size: 12, weight: .semibold, wrapping: false)
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
-        title.widthAnchor.constraint(equalToConstant: 43).isActive = true
         main.addArrangedSubview(title)
         let remainingColor = RemainingColorTier(remaining: model.remaining).color()
         let remaining = PanelUI.label(model.remaining.map { "\($0)%" } ?? "--",
             size: 14, weight: .semibold, color: remainingColor,
             wrapping: false, monospacedDigits: true)
-        // 保留两位百分比时的对齐宽度；100% 按实际文字宽度扩展，避免百分号被截断。
-        remaining.widthAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
         remaining.setContentHuggingPriority(.required, for: .horizontal)
         remaining.setContentCompressionResistancePriority(.required, for: .horizontal)
         main.addArrangedSubview(remaining)
-        let progress = QuotaProgressView(remaining: model.remaining)
-        progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
-        progress.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        main.addArrangedSubview(progress)
-        let reset = PanelUI.label(model.resetText, size: 12, weight: .semibold,
+        main.addArrangedSubview(PanelUI.spacer())
+        let reset = PanelUI.label(model.resetText, size: 12, color: .secondaryLabelColor,
             wrapping: false, monospacedDigits: true)
         reset.alignment = .right
         reset.setContentHuggingPriority(.required, for: .horizontal)
-        reset.setContentCompressionResistancePriority(.required, for: .horizontal)
+        reset.toolTip = model.resetText
         main.addArrangedSubview(reset)
         PanelUI.addFullWidth(main, to: root)
+        let progress = QuotaProgressView(remaining: model.remaining, pace: model.pace)
+        PanelUI.addFullWidth(progress, to: root)
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: root)
         }
@@ -2680,23 +2727,138 @@ final class QuotaWindowView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+private final class QuotaAccountButton: NSButton {
+    private var tracking: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
+    override var acceptsFirstResponder: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 || event.keyCode == 36 { performClick(nil) } else { super.keyDown(with: event) }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let parent = superview else { return super.hitTest(point) }
+        return bounds.contains(convert(point, from: parent)) ? self : nil
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking = tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered ? 0.08 : 0).cgColor
+        }
+    }
+}
+
 final class QuotaCardSectionView: PanelCardView {
-    init(quotas: [UsagePanelModel.Quota]) {
+    private let accounts: [UsagePanelModel.QuotaAccount]
+    private let onSelect: (AccountSource) -> Void
+    private let onToggle: () -> Void
+
+    init(quotas: [UsagePanelModel.Quota], accounts: [UsagePanelModel.QuotaAccount] = [],
+         expanded: Bool = false, onSelect: @escaping (AccountSource) -> Void = { _ in },
+         onToggle: @escaping () -> Void = {}) {
+        self.accounts = accounts
+        self.onSelect = onSelect
+        self.onToggle = onToggle
         super.init(padding: 8)
-        contentStack.spacing = 6
+        var visibleIndices = Array(accounts.indices)
+        if !expanded && accounts.count > 3 {
+            visibleIndices = Array(accounts.indices.prefix(3))
+            if let current = accounts.firstIndex(where: { $0.isCurrent }), !visibleIndices.contains(current) {
+                visibleIndices[visibleIndices.count - 1] = current
+                visibleIndices.sort()
+            }
+        }
+        let visibleQuotas = accounts.isEmpty ? quotas : visibleIndices.flatMap { accounts[$0].quotas }
+        contentStack.spacing = 8
         let header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
         header.heightAnchor.constraint(equalToConstant: 24).isActive = true
         header.addArrangedSubview(PanelUI.symbol("stopwatch", size: 14, color: PanelAccent.codex.color))
         header.addArrangedSubview(PanelUI.label("用量进度", size: 12, weight: .semibold, wrapping: false))
         header.addArrangedSubview(PanelUI.spacer())
-        let resetHeading = PanelUI.label("重置时间", size: 10, color: .secondaryLabelColor, wrapping: false)
-        header.addArrangedSubview(resetHeading)
+        if visibleQuotas.contains(where: { quota in
+            guard let pace = quota.pace else { return false }
+            return pace.isFinite && (0...1).contains(pace)
+        }) {
+            let referenceHeading = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
+            referenceHeading.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
+            header.addArrangedSubview(referenceHeading)
+        }
         PanelUI.addFullWidth(header, to: contentStack)
-        for quota in quotas {
-            let row = QuotaWindowView(model: quota)
-            PanelUI.addFullWidth(row, to: contentStack)
+        if accounts.isEmpty {
+            for quota in quotas { PanelUI.addFullWidth(QuotaWindowView(model: quota), to: contentStack) }
+        } else {
+            for index in visibleIndices {
+                let account = accounts[index]
+                let group = PanelUI.stack(spacing: 6)
+                let button = QuotaAccountButton(frame: .zero)
+                button.translatesAutoresizingMaskIntoConstraints = false
+                button.title = ""
+                button.isBordered = false
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 5
+                button.identifier = NSUserInterfaceItemIdentifier("quota-account-\(account.source.encoded)")
+                button.tag = index
+                button.target = self
+                button.action = #selector(selectAccount(_:))
+                button.toolTip = account.title + (account.isCurrent ? "，当前账号" : "，点击切换账号")
+                button.setAccessibilityLabel(account.title + (account.isCurrent ? "，当前账号" : "，切换账号") + "，" + account.cardsText + (account.statusText.map { "，" + $0 } ?? ""))
+                let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+                let name = PanelUI.label(account.title, size: 12, weight: .semibold, wrapping: false)
+                name.cell?.lineBreakMode = .byTruncatingMiddle
+                name.toolTip = account.title
+                row.addArrangedSubview(name)
+                if account.isCurrent {
+                    let current = PanelUI.label("当前", size: 11, weight: .medium, color: RemainingColorTier.green.color(), wrapping: false)
+                    current.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    row.addArrangedSubview(current)
+                }
+                row.addArrangedSubview(PanelUI.spacer())
+                let cards = PanelUI.label(account.cardsText, size: 11, color: .secondaryLabelColor, wrapping: false)
+                cards.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+                cards.toolTip = account.cardsText
+                row.addArrangedSubview(cards)
+                row.setAccessibilityElement(false)
+                button.addSubview(row)
+                PanelUI.pin(row, to: button)
+                button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+                PanelUI.addFullWidth(button, to: group)
+                if let status = account.statusText, !status.isEmpty {
+                    PanelUI.addFullWidth(PanelUI.label(status, size: 11, color: .secondaryLabelColor), to: group)
+                }
+                for quota in account.quotas { PanelUI.addFullWidth(QuotaWindowView(model: quota), to: group) }
+                PanelUI.addFullWidth(group, to: contentStack)
+            }
+            if accounts.count > 3 {
+                let toggle = PanelActionButton(frame: .zero)
+                toggle.translatesAutoresizingMaskIntoConstraints = false
+                toggle.title = expanded ? "收起账号" : "展开其余 \(accounts.count - 3) 个账号"
+                toggle.font = .systemFont(ofSize: 11)
+                toggle.contentTintColor = .secondaryLabelColor
+                toggle.isBordered = false
+                toggle.wantsLayer = true
+                toggle.layer?.cornerRadius = 5
+                toggle.identifier = NSUserInterfaceItemIdentifier("quota-expand")
+                toggle.target = self
+                toggle.action = #selector(toggleAccounts(_:))
+                toggle.setAccessibilityLabel(toggle.title)
+                toggle.heightAnchor.constraint(equalToConstant: 24).isActive = true
+                PanelUI.addFullWidth(toggle, to: contentStack)
+            }
         }
     }
+
+    @objc private func selectAccount(_ sender: NSButton) {
+        guard accounts.indices.contains(sender.tag) else { return }
+        onSelect(accounts[sender.tag].source)
+    }
+    @objc private func toggleAccounts(_ sender: NSButton) { onToggle() }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
@@ -2737,6 +2899,13 @@ final class ResetCardSectionView: PanelCardView {
             header.addArrangedSubview(button)
         }
         contentStack.addArrangedSubview(header)
+        if let title = model.accountTitle {
+            let owner = PanelUI.label(title, size: 11, color: .secondaryLabelColor, wrapping: false)
+            owner.lineBreakMode = .byTruncatingMiddle
+            owner.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            owner.toolTip = title
+            PanelUI.addFullWidth(owner, to: contentStack)
+        }
         for rowModel in model.rows {
             let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
             let color: NSColor = rowModel.warning ? PanelAccent.codex.color : .labelColor
@@ -2886,6 +3055,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     var onConfirmUpdate: ((String, String) -> Void)?
     // 账号切换（页头图标菜单）的接线：动作与数据都回到 AppDelegate，面板只负责菜单本身
     var onSelectAccount: ((AccountSource) -> Void)?
+    private var quotaAccountsExpanded = false
     var onAddAccount: (() -> Void)?
     var onRemoveAccount: ((String) -> Void)?
     /// 账号行数据源：每次打开菜单时取最新值（账号列表与额度摘要不进 UsagePanelModel 的增量刷新）
@@ -3077,6 +3247,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         ])
     }
 
+    private func makeQuotaCard(_ model: UsagePanelModel) -> QuotaCardSectionView {
+        QuotaCardSectionView(quotas: model.quotas, accounts: model.quotaAccounts,
+            expanded: quotaAccountsExpanded, onSelect: { [weak self] in self?.onSelectAccount?($0) },
+            onToggle: { [weak self] in
+                self?.quotaAccountsExpanded.toggle()
+                self?.refreshPanelLayout()
+            })
+    }
+
     func update(model: UsagePanelModel) {
         self.model = model
         quotaHistoryUI.browser.update(model.quotaHistory.state.closed + (model.quotaHistory.state.current.map { [$0] } ?? []))
@@ -3143,13 +3322,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 if focused.window != nil { focused.window?.makeFirstResponder(focused) }
                 // 焦点在被替换卡内随旧视图销毁：按类 + 无障碍标识 + tag 在新卡里找回等价视图
                 else if let standIn = descendants(replacement).first(where: {
-                    type(of: $0) === type(of: focused)
-                        && $0.accessibilityLabel() == focused.accessibilityLabel() && $0.tag == focused.tag
+                    guard type(of: $0) === type(of: focused) else { return false }
+                    if focused is QuotaAccountButton { return $0.identifier == focused.identifier }
+                    return $0.accessibilityLabel() == focused.accessibilityLabel() && $0.tag == focused.tag
                 }) { standIn.window?.makeFirstResponder(standIn) }
             }
             return true
         }
-        guard replace(.quota, changed: old.quotas != next.quotas, make: { QuotaCardSectionView(quotas: next.quotas) }),
+        guard replace(.quota, changed: old.quotas != next.quotas || old.quotaAccounts != next.quotaAccounts,
+                      make: { self.makeQuotaCard(next) }),
               replace(.resetCards, changed: old.resetCards != next.resetCards, make: {
                   next.resetCards.map { ResetCardSectionView(model: $0, target: self, action: #selector(requestUseReset)) }
               }),
@@ -3301,7 +3482,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                     let oldCount = stack.arrangedSubviews.count
                     switch id {
                     case .quota:
-                        addContentRow(QuotaCardSectionView(quotas: model.quotas))
+                        addContentRow(makeQuotaCard(model))
                     case .resetCards:
                         if let reset = model.resetCards {
                             addContentRow(ResetCardSectionView(model: reset, target: self, action: #selector(requestUseReset)))
@@ -3497,6 +3678,36 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     func accountMenuButtonForPreview() -> NSButton? {
         descendants(contentController.view).compactMap { $0 as? NSButton }
             .first { $0.accessibilityLabel() == "切换账号" }
+    }
+
+    /// 通过原生按钮验证概览折叠、选中账号与重置卡详情联动。
+    func verifyQuotaAccountsForPreview() -> Bool {
+        func button(_ id: String) -> NSButton? {
+            guard let card = renderedCards[.quota] else { return nil }
+            return descendants(card).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == id }
+        }
+        func click(_ id: String) -> Bool {
+            guard let control = button(id), let parent = control.superview, control.isEnabled,
+                  control.hitTest(NSPoint(x: control.frame.midX, y: control.frame.midY)) === control,
+                  control.frame.width <= parent.bounds.width + 1 else { return false }
+            control.performClick(nil)
+            return true
+        }
+        let extra = "quota-account-managed:preview-extra"
+        guard let card = renderedCards[.quota], model?.quotaAccounts.count == 5,
+              model?.resetCards?.accountTitle == "team@example.com", model?.resetCards?.count == 2,
+              button(extra) == nil else { return false }
+        let bars = descendants(card).compactMap { $0 as? QuotaProgressView }
+        guard bars.count == 4, bars.allSatisfy({ $0.bounds.width > 250 && $0.toolTip?.contains("匀速参考") == true }),
+              bars[1].toolTip?.contains("45%") == true, bars[2].toolTip?.contains("38%") == true,
+              click("quota-account-cli"), model?.resetCards?.emptyText == "暂无可用",
+              model?.resetCards?.accountTitle == "preview@example.com", model?.quotas.count == 1,
+              click("quota-expand"), click("quota-account-managed:preview-old"),
+              model?.email == "preview@example.com", click(extra), model?.resetCards?.count == 12,
+              click("quota-expand"), button(extra) != nil,
+              button("quota-account-managed:preview-dev") == nil,
+              click("quota-account-managed:preview-team") else { return false }
+        return model?.resetCards?.accountTitle == "team@example.com" && isOpen
     }
 
     /// 页头里的文字（回归断言：切换账号后邮箱跟着变）
@@ -3880,18 +4091,26 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             PanelAccent.external.color,
             NSColor.systemTeal,
             NSColor.systemPurple,
+            NSColor.systemGreen,
         ]
-        for (itemIndex, item) in items.enumerated() where (item.total ?? 0) > 0 || item.status == .failed {
+        for (itemIndex, item) in items.enumerated() where (item.total ?? 0) > 0 || item.status == .failed || item.missingCalls > 0 {
             let barColor = toolColors[itemIndex % toolColors.count]
             let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-            let name = PanelUI.label(item.name, size: 11, wrapping: false); name.widthAnchor.constraint(equalToConstant: 76).isActive = true
+            let name = PanelUI.label(item.name, size: 11, wrapping: false)
+            name.widthAnchor.constraint(equalToConstant: 86).isActive = true
             row.addArrangedSubview(name)
             let bar = UsageShareBar(fraction: total > 0 ? (item.total ?? 0) / total : 0, color: barColor)
             row.addArrangedSubview(bar)
-            let value = PanelUI.label(Fmt.tokensAbbr(item.total), size: 11, wrapping: false, monospacedDigits: true); value.alignment = .right; value.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            let formatted = (item.total == 0 && (item.missingCalls > 0 || item.status == .failed)) ? "--" : Fmt.tokensAbbr(item.total)
+            let value = PanelUI.label(formatted, size: 11, wrapping: false, monospacedDigits: true); value.alignment = .right; value.widthAnchor.constraint(equalToConstant: 52).isActive = true
             row.addArrangedSubview(value)
             let share = total > 0 ? Int(round((item.total ?? 0) / total * 100)) : 0
             row.toolTip = "占比 \(share)% · 输入 \(Fmt.tokensAbbr(item.input)) · 输出 \(Fmt.tokensAbbr(item.output)) · \(item.status.text)"
+            if item.missingCalls > 0 {
+                row.toolTip = (row.toolTip ?? "") + "\n仅统计可识别的 OpenAI 模型。各模型共 \(item.missingCalls) 次调用缺少用量或模型信息，未计入。"
+            }
+            name.toolTip = row.toolTip
+            name.setAccessibilityHelp(row.toolTip)
             PanelUI.addFullWidth(row, to: root)
         }
         return root
@@ -4400,8 +4619,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let ok: Bool
             switch id {
             case .quota:
-                ok = card is QuotaCardSectionView
-                    && inner.compactMap({ $0 as? QuotaWindowView }).count == model.quotas.count
+                let visibleAccounts = inner.compactMap { $0 as? QuotaAccountButton }
+                let visibleCount = model.quotaAccounts.isEmpty ? model.quotas.count :
+                    visibleAccounts.reduce(0) { $0 + model.quotaAccounts[$1.tag].quotas.count }
+                ok = card is QuotaCardSectionView && inner.filter { $0 is QuotaWindowView }.count == visibleCount
             case .resetCards: ok = card is ResetCardSectionView
             case .tibo: ok = inner.contains(where: { ($0 as? NSTextField)?.stringValue == "Tibo 重置动态" })
             case .tokens: ok = inner.contains(where: { $0 is TokenSectionView })
@@ -4536,12 +4757,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             descendants(stack).compactMap { $0 as? ToolPeriodButton }
                 .filter { $0.accessibilityLabel()?.hasPrefix("工具明细") == true }.sorted { $0.tag < $1.tag }
         }
-        guard externalExpanded, periods().count == 3 else { return false }
+        func memMatchesPeriod(_ index: Int) -> Bool {
+            guard let card = renderedCards[.tools],
+                  let mem = model.tools[index].first(where: { $0.name == NowledgeUsageReader.name }) else { return false }
+            return descendants(card).compactMap { $0 as? NSTextField }.contains {
+                $0.stringValue == mem.name && $0.toolTip?.contains("共 \(index + 1) 次") == true
+            }
+        }
+        guard externalExpanded, periods().count == 3, memMatchesPeriod(0) else { return false }
         periods()[2].performClick(nil)
-        guard toolPeriod == 2, externalExpanded, expandedCodexBuckets == [0, 2], periods()[2].accessibilityValue() as? Int == 1 else { return false }
+        guard toolPeriod == 2, externalExpanded, expandedCodexBuckets == [0, 2], periods()[2].accessibilityValue() as? Int == 1, memMatchesPeriod(2) else { return false }
         guard window.makeFirstResponder(periods()[1]) else { return false }
         window.sendEvent(space)
-        guard toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2] else { return false }
+        guard toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2], memMatchesPeriod(1) else { return false }
         toggleExternal()
         guard !externalExpanded, periods().isEmpty, toolPeriod == 1 else { return false }
         toggleExternal()
@@ -4626,7 +4854,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               move(1), chart.selectedTextForPreview.contains("0 Token"),
               move(2), chart.selectedTextForPreview.contains("无活动记录"),
               move(29) else { return false }
-        let multiAccount = CommandLine.arguments.contains { $0.hasPrefix("--visual-preview-account-switcher") }
+        let multiAccount = CommandLine.arguments.contains {
+            $0.hasPrefix("--visual-preview-account-switcher") || $0.hasPrefix("--visual-preview-quota-accounts")
+        }
         // 气泡动画中后缀尚未显示，无障碍文本始终是目标值。
         guard let todayLabel = chart.accessibilityValue() as? String,
               todayLabel.contains(multiAccount ? "暂无数据" : "本机补值") else { return false }
@@ -5366,13 +5596,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let visualPreview = CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠
     // （与 GlmUsage 的静默保留旧数据不同，这是刻意改进：过期数据必须可见）
-    private let quotaStaleAfter: TimeInterval = 600
+    private let quotaStaleAfter = QuotaOverview.staleAfter
     private let tokensStaleAfter: TimeInterval = UsageFreshness.staleSeconds
     private let tiboStaleAfter: TimeInterval = UsageFreshness.staleSeconds
     private var fiveHourLastOK: Date?
     private var sevenDayLastOK: Date?
     private var tokensLastOK: Date?
     private var resetCardsLastOK: Date?
+    private var resetCreditsLastOK: Date?
     private var otherWindowLastOK: Date?
     private var tiboLastOK: Date?
     private var extLastOK: Date?
@@ -5381,7 +5612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var accountSource: AccountSource = .cli
     private var accountGeneration = 0
     // 账号切换（Sources/AccountSwitcher.swift）：托管账号凭据存 App 私有存储，绝不读写 ~/.codex/auth.json；
-    // 非当前账号的额度摘要只供菜单行展示，不进面板、不写周期历史；登录流程同一时刻只跑一个
+    // 非当前账号的摘要供菜单和用量进度展示，不写周期历史；登录流程同一时刻只跑一个
     private let managedAccounts = ManagedAccountStore()
     private var accountSummaries: [String: AccountSummary] = [:]
     private var accountLoginInFlight = false
@@ -5685,8 +5916,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.previewWidth = 320
         }
         let now = Date()
-        usage.fiveHour = QuotaWindow(usedPercent: normal ? 40 : 10, reset: now + 18_000)
-        usage.sevenDay = QuotaWindow(usedPercent: normal ? 80 : 90, reset: now + 604_800)
+        usage.fiveHour = QuotaWindow(usedPercent: normal ? 40 : 10, reset: now + 8_100)
+        usage.sevenDay = QuotaWindow(usedPercent: normal ? 80 : 90, reset: now + 226_800)
         if arguments.contains("--visual-preview-full") {
             usage.fiveHour = QuotaWindow(usedPercent: 0, reset: now + 18_000)
             usage.sevenDay = QuotaWindow(usedPercent: 0, reset: now + 604_800)
@@ -5776,8 +6007,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         usage.official = OfficialUsageSnapshot(lifetime: 3_180_000_000, days: demoDays, fetchedAt: Date(),
             sparsePolicy: arguments.contains("--visual-preview-events") || arguments.contains("--visual-preview-hover-fixture") ? .officialActivity : .unknown)
-        usage.externalTools["Proma"] = [usage.extToday!, usage.ext7d!, usage.ext30d!]
-        usage.sourceStatus = ["Codex": .available, "Proma": .available, "Claude Code": .absent, "Hermes": .absent]
+        let external = [usage.extToday!, usage.ext7d!, usage.ext30d!]
+        // 将现有模拟量按模型分给两个工具，保持各周期工具明细与合计完全一致。
+        for (tool, model) in [("Proma", "gpt-5.6-sol"), (NowledgeUsageReader.name, "gpt-5.5")] {
+            usage.externalTools[tool] = external.map {
+                let value = $0.models[model]!
+                return ExternalTokenScanner.Stats(input: value.input, output: value.output, models: [model: value])
+            }
+        }
+        usage.nowledgeSampleDay = usage.externalSampleDay
+        usage.nowledgeUnreportedCalls = [1, 2, 3]
+        usage.sourceStatus = ["Codex": .available, "Proma": .available, NowledgeUsageReader.name: .available,
+                              "Claude Code": .absent, "Hermes": .absent]
         if arguments.contains("--visual-preview-pro") { usage.planType = "pro"; usage.fiveHour = nil; usage.fiveHourNotApplicable = true }
         fiveHourLastOK = now
         // 稍早于 now：预览 footer 显示「HH:mm 更新」的典型成功路径
@@ -5836,15 +6077,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.expandAllTokenBucketsForPreview()
         }
         // 账号切换夹具：Codex CLI 当前账号 + 两个托管账号（一个续期失效）；不读生产存储
-        if arguments.contains(where: { $0.hasPrefix("--visual-preview-account-switcher") }) {
-            previewAccountRows = [
-                AccountRowModel(source: .cli, title: "preview@example.com", tag: "CLI", isCurrent: true,
-                                remaining5h: 90, remaining7d: 10, status: .ok),
-                AccountRowModel(source: .managed("preview-team"), title: "team@example.com", tag: nil, isCurrent: false,
-                                remaining5h: 12, remaining7d: 45, status: .ok),
-                AccountRowModel(source: .managed("preview-old"), title: "old-account@example.com", tag: nil, isCurrent: false,
-                                remaining5h: nil, remaining7d: nil, status: .needsReauth)
-            ]
+        let overviewPreview = arguments.contains { $0.hasPrefix("--visual-preview-quota-accounts") }
+        if overviewPreview || arguments.contains(where: { $0.hasPrefix("--visual-preview-account-switcher") }) {
+            func fixture(_ source: AccountSource, _ email: String, _ five: Int?, _ seven: Int?, _ count: Int?) -> AccountRowModel {
+                let quota = QuotaData(fiveHourNotApplicable: five == nil,
+                    fiveHour: five.map { QuotaWindow(usedPercent: Double(100 - $0), reset: now + 8_100) },
+                    sevenDay: seven.map { QuotaWindow(usedPercent: Double(100 - $0), reset: now + (source == .cli ? 489_600 : 226_800)) },
+                    resetCredits: count)
+                return AccountRowModel(source: source, title: email, tag: source == .cli ? "CLI" : nil, isCurrent: false,
+                    remaining5h: five, remaining7d: seven, status: seven == nil ? .needsReauth : .ok,
+                    background: AccountSummary(quota, now: now))
+            }
+            let team = AccountSource.managed("preview-team")
+            let expired = fixture(.managed("preview-old"), "old-account@example.com", nil, nil, nil)
+            if overviewPreview {
+                previewAccountRows = [fixture(.cli, "preview@example.com", nil, 77, 0),
+                    fixture(team, "team@example.com", 86, 54, 2),
+                    fixture(.managed("preview-dev"), "dev@example.com", nil, 18, 1)]
+                if arguments.contains("--visual-preview-quota-accounts-test") {
+                    previewAccountRows?.append(expired)
+                    previewAccountRows?.append(fixture(.managed("preview-extra"), "very.long.account.name.for.layout.testing@example.com", 100, 100, 12))
+                }
+            } else {
+                previewAccountRows = [fixture(.cli, "preview@example.com", 90, 10, 3),
+                    fixture(team, "team@example.com", 12, 45, 0), expired]
+            }
+            selectAccount(overviewPreview ? team : .cli)
         }
         if arguments.contains("--visual-preview-tools") { panelController.expandToolsForPreview() }
         if arguments.contains("--visual-preview-daily-collapsed") { panelController.collapseDailyForPreview() }
@@ -5875,6 +6133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     fputs("CodexUsage card settings test: FAIL\n", stderr); exit(1)
                 }
                 print("CodexUsage card settings test: PASS"); exit(0)
+            }
+            if arguments.contains("--visual-preview-quota-accounts-test") {
+                guard self.ensurePreviewPanelOpen(), self.panelController.verifyQuotaAccountsForPreview() else {
+                    fputs("CodexUsage quota accounts: FAIL\n", stderr); exit(1)
+                }
+                print("CodexUsage quota accounts: PASS"); exit(0)
             }
             if arguments.contains("--visual-preview-account-switcher-test") {
                 guard self.runAccountSwitcherPreviewTest() else {
@@ -6254,12 +6518,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if scope == .full {
             group.enter()
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                // Codex CLI 本机会话与外部用量（Proma/Claude Code/hermes）都是纯本地扫描，
+                // Codex CLI 本机会话与外部用量（Proma、Claude Code、Hermes、Nowledge Mem）都是纯本地扫描，
                 // 串在同一 utility 块里，互不争抢也只进出一个 group 名额
                 let sampleTime = Date()
                 let day = LocalScanDay.key(sampleTime)
                 let r = TokenScanner.scan(now: sampleTime)
-                let e = ExternalTokenScanner.scan(now: sampleTime)
+                let e = ExternalTokenScanner.scan(now: sampleTime, nowledgeSource: .local)
                 DispatchQueue.main.async {
                     if let self, self.refreshEpoch == epoch {
                         self.applyTokens(r, day: day)
@@ -6422,9 +6686,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accountSummaries[key] = nil
     }
 
-    private func scheduleBackgroundSummaries() {
+    private func scheduleBackgroundSummaries(only key: String? = nil) {
         guard !visualPreview, !screenAsleep, !systemAsleep else { return }
-        for other in backgroundAccounts() {
+        for other in backgroundAccounts(only: key) {
             let key = other.key
             let version = summaryVersions[key, default: 0]
             let epoch = summaryEpoch
@@ -6489,7 +6753,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   rows[index].status != .needsReauth, rows[index].status != .unavailable else { return }
             for i in rows.indices { rows[i].isCurrent = rows[i].source == source }
             previewAccountRows = rows
-            usage.email = rows[index].title   // 预览演示：页头邮箱跟着切
+            let row = rows[index]
+            usage.email = row.title
+            usage.planType = row.remaining5h == nil ? "pro" : "plus"
+            usage.fiveHourNotApplicable = row.remaining5h == nil
+            usage.fiveHour = row.remaining5h.map { QuotaWindow(usedPercent: Double(100 - $0), reset: row.background?.reset5h) }
+            usage.sevenDay = row.remaining7d.map { QuotaWindow(usedPercent: Double(100 - $0), reset: row.background?.reset7d) }
+            usage.resetCards = (0..<(row.background?.resetCredits ?? 0)).map { i in
+                ResetCard(expires: Date() + Double(i+1) * 86_400, name: "全额重置卡", id: "fixture-\(i)", usable: true)
+            }
             rebuildMenu(force: true)
             return
         }
@@ -6610,7 +6882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AccountIsolation.clear(&usage)
         // 邮箱来自凭据本身，切换后立即显示，不必等额度接口返回
         usage.email = resolved.snapshot?.tokens.email
-        fiveHourLastOK = nil; sevenDayLastOK = nil; resetCardsLastOK = nil; otherWindowLastOK = nil
+        fiveHourLastOK = nil; sevenDayLastOK = nil; resetCardsLastOK = nil; resetCreditsLastOK = nil; otherWindowLastOK = nil
         return resolved.snapshot
     }
 
@@ -6784,7 +7056,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.fiveHourUnavailable = r.fiveHourUnavailable
         usage.sevenDayUnavailable = r.sevenDayUnavailable
         usage.planType = r.error == nil ? r.planType : (r.planType ?? usage.planType)
-        usage.resetCredits = r.resetCredits ?? usage.resetCredits
+        if let count = r.resetCredits {
+            usage.resetCredits = count
+            resetCreditsLastOK = now
+        }
+        if !visualPreview, let identity = accountIdentity {
+            // 离开当前账号后可立刻展示上次摘要，新的后台请求随后覆盖它。
+            accountSummaries[accountSource.summaryKey] = AccountSummary(r,
+                cliIdentity: accountSource == .cli ? identity : nil, now: now)
+        }
         usage.fiveHourError = usage.fiveHourNotApplicable ? nil : (r.fiveHour == nil ? (r.fiveHourError ?? r.error) : nil)
         usage.sevenDayError = r.sevenDay == nil ? (r.sevenDayError ?? r.error) : nil
         usage.quotaError = r.error
@@ -6814,6 +7094,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard result.error == nil || result.isPartial || (usage.ext7d == nil && result.thirty.total > 0) else { return }
         usage.externalSampleDay = day
         usage.externalTools = result.tools
+        usage.nowledgeUnreportedCalls = result.nowledgeUnreportedCalls
+        usage.nowledgeSampleDay = result.nowledgeSampleDay
         usage.extToday = result.today
         usage.ext7d = result.seven
         usage.ext30d = result.thirty
@@ -7065,12 +7347,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateItem = item
         }
 
+        let quotaNow = Date()
         // 页脚和额度卡共用同一条错误提示。
         func quota(_ label: String, _ window: QuotaWindow?, last: Date?, stale: Bool,
-                   error: String?, unavailable: Bool = false) -> (UsagePanelModel.Quota, String?) {
+                   error: String?, unavailable: Bool = false, kind: QuotaPace? = nil) -> (UsagePanelModel.Quota, String?) {
             var resetText = "暂无数据"
             if let window = window {
-                resetText = window.reset.map { Fmt.quotaReset($0) } ?? "时间未知"
+                resetText = QuotaOverview.resetText(window.reset, now: quotaNow)
             }
             var notices: [UsagePanelModel.Notice] = []
             var errorLine: String?
@@ -7087,7 +7370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 errorLine = notices.map(\.text).joined(separator: "\n")
             }
             return (UsagePanelModel.Quota(title: label, resetText: resetText,
-                remaining: Fmt.remaining(window?.usedPercent), notices: notices), errorLine)
+                remaining: Fmt.remaining(window?.usedPercent), notices: notices,
+                pace: kind?.fraction(reset: window?.reset, now: quotaNow, fresh: !stale && error == nil)), errorLine)
         }
         var quotas: [UsagePanelModel.Quota] = []
         let primary: (UsagePanelModel.Quota, String?)
@@ -7097,16 +7381,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             if !usage.fiveHourNotApplicable {
                 quotas.append(quota("5 小时窗口", usage.fiveHour, last: fiveHourLastOK, stale: fiveHourStale,
-                                    error: usage.fiveHourError, unavailable: usage.fiveHourUnavailable).0)
+                                    error: usage.fiveHourError, unavailable: usage.fiveHourUnavailable, kind: .fiveHour).0)
             }
             primary = quota("7 天窗口", usage.sevenDay, last: sevenDayLastOK, stale: sevenDayStale,
-                            error: usage.sevenDayError, unavailable: usage.sevenDayUnavailable)
+                            error: usage.sevenDayError, unavailable: usage.sevenDayUnavailable, kind: .sevenDay)
         }
         quotas.append(primary.0)
 
+        let recentCount = CodexFreshness.isStale(lastSuccess: resetCreditsLastOK, hasData: true,
+            now: quotaNow, after: quotaStaleAfter) ? nil : usage.resetCredits
         var resetSection: UsagePanelModel.ResetSection?
         if let storedCards = usage.resetCards {
-            let cards = CodexFreshness.availableCards(storedCards, now: Date())
+            let cards = CodexFreshness.availableCards(storedCards, now: quotaNow)
             let rows = cards.map { card in
                 UsagePanelModel.ResetRow(name: card.name,
                     expires: "\(Fmt.expires(card.expires)) 过期",
@@ -7117,7 +7403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 emptyText: cards.isEmpty ? "暂无可用" : nil,
                 rows: rows, notices: [])
         } else if let error = usage.resetCardsError {
-            if let count = usage.resetCredits, count > 0 {
+            if let count = recentCount, count > 0 {
                 resetSection = UsagePanelModel.ResetSection(count: count, emptyText: nil,
                     rows: [], notices: [notice("明细获取失败：\(error)", .error)])
             } else {
@@ -7163,6 +7449,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 resetSection?.notices.append(notice("重置卡刷新失败：\(error)\(suffix)", .error))
             }
         }
+
+        let liveCount: Int?
+        if resetInFlight || resetState != .none {
+            liveCount = nil
+        } else if usage.resetCards != nil, !resetCardsStale, usage.resetCardsError == nil {
+            liveCount = resetSection?.rows.count
+        } else {
+            liveCount = recentCount
+        }
+        let overview = QuotaOverview.build(rows: accountRowsForMenu(), live: quotas,
+                                          liveCount: liveCount, now: quotaNow) { source in
+            guard !self.visualPreview else { return false }
+            let identity: String?
+            switch source {
+            case .cli: identity = CodexAuth.identity(self.cliCredentials?.snapshot)
+            case .managed(let key): identity = self.managedAccounts.account(key: key)?.identity
+            }
+            guard let identity else { return true }
+            return self.resetRedemptions.isInFlight(identity) || self.resetRedemptions.state(for: identity) != .none
+        }
+        resetSection?.accountTitle = overview.first(where: { $0.isCurrent })?.title
 
         var tiboSection: UsagePanelModel.TiboSection?
         if let events = usage.tiboEvents {
@@ -7313,6 +7620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             title: "Codex 用量", plan: (!visualPreview && authUsesAPIKey) ? "API Key" : (usage.planType ?? "Unknown"),
             email: usage.email,
             quotas: quotas,
+            quotaAccounts: overview,
             resetCards: resetSection,
             tibo: tiboSection,
             codexTokens: codexSection,
@@ -7328,16 +7636,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var rows: [UsagePanelModel.ToolEntry] = []
                 if let value = codex { rows.append(.init(name: "Codex", total: value.total, input: value.input, output: value.output, status: usage.tokensError == nil ? .available : .failed)) }
                 else if usage.tokensError != nil { rows.append(.init(name: "Codex", total: nil, input: nil, output: nil, status: .failed)) }
-                for name in ["Proma", "Claude Code", "Hermes"] {
-                    if let values = usage.externalTools[name], values.count == 3, period != 0 || today.externalDayMatches {
+                let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
+                for name in sources {
+                    let mem = name == NowledgeUsageReader.name
+                    let dayMatches = today.externalDayMatches && (!mem || usage.nowledgeSampleDay == usage.externalSampleDay)
+                    if let values = usage.externalTools[name], values.count == 3, period != 0 || dayMatches {
                         let value = values[period]
-                        rows.append(.init(name: name, total: value.total, input: value.input, output: value.output, status: usage.sourceStatus[name] ?? .pending))
+                        let missing = mem && usage.nowledgeUnreportedCalls?.count == 3 ? usage.nowledgeUnreportedCalls?[period] : nil
+                        rows.append(.init(name: name, total: value.total, input: value.input, output: value.output,
+                                          status: usage.sourceStatus[name] ?? .pending, missingCalls: missing ?? 0))
                     } else if usage.sourceStatus[name] == .failed { rows.append(.init(name: name, total: nil, input: nil, output: nil, status: .failed)) }
                 }
-                let order = ["Codex": 0, "Proma": 1, "Claude Code": 2, "Hermes": 3]
+                let order = ["Codex"] + sources
                 return rows.sorted {
                     let left = $0.total ?? -1, right = $1.total ?? -1
-                    return left == right ? (order[$0.name] ?? 99) < (order[$1.name] ?? 99) : left > right
+                    return left == right ? (order.firstIndex(of: $0.name) ?? 99) < (order.firstIndex(of: $1.name) ?? 99) : left > right
                 }
             },
             notices: globalNotices,
@@ -7372,8 +7685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else if request.confirmed != nil {
                     self.panelController.setUpdateMessage("用卡记录已恢复", dismissAfter: 5)
                 }
-                self.rebuildMenu()
             }
+            self.rebuildMenu()
         }
         if let coordinator = quotaHistoryCoordinator, QuotaCycleCoordinator.accountKey(request.identity) != nil {
             coordinator.recordRedemption(evidence, identity: request.identity, generation: generation, completion: finish)
@@ -7419,7 +7732,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.informativeText = detail
+        let owner = accountRowsForMenu().first(where: { $0.isCurrent })?.title
+            ?? initialAuth.tokens.email ?? AccountSwitcherRows.accountTitle(initialAuth.tokens.accountID)
+        alert.informativeText = "账号：\(owner)\n\(detail)"
         alert.alertStyle = .warning
         if pending.confirmed != nil {
             alert.messageText = "恢复用卡记录？"
@@ -7502,18 +7817,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 // 失效同一身份的所有来源。CLI 如果已换到其他账号，保留新账号的请求。
                 self.synchronizeAccount()
-                if CodexAuth.identity(self.cliCredentials?.snapshot) == identity {
+                let matchesCLI = CodexAuth.identity(self.cliCredentials?.snapshot) == identity
+                if matchesCLI {
                     self.invalidateSummary(AccountSource.cli.summaryKey)
                 }
                 let managedKey = ManagedAccountStore.key(forIdentity: identity)
                 if self.managedAccounts.account(key: managedKey)?.identity == identity {
                     self.invalidateSummary(managedKey)
                 }
-                guard self.accountIdentity == identity else { return }
+                guard self.accountIdentity == identity else {
+                    self.rebuildMenu()
+                    self.scheduleBackgroundSummaries(only: matchesCLI ? AccountSource.cli.summaryKey : managedKey)
+                    return
+                }
                 self.accountGeneration += 1 // Discard card/quota reads started before redemption finished.
                 let refreshGeneration = self.accountGeneration
                 self.quotaHistoryCoordinator?.activate(accountIdentity: identity, generation: refreshGeneration)
                 self.usage.resetCards = nil
+                self.usage.resetCredits = nil
+                self.resetCreditsLastOK = nil
                 self.resetCardsLastOK = nil
                 self.panelController.setUpdateMessage(resultSaveFailed ? "用卡结果保存失败，请恢复记录；不会消耗新卡" : message,
                     dismissAfter: result == .unknown || resultSaveFailed ? 15 : 6)
@@ -7782,7 +8104,7 @@ func onceMode() {
     }
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
-        let result = ExternalTokenScanner.scan()
+        let result = ExternalTokenScanner.scan(nowledgeSource: .local)
         onceLock.lock(); extVar = result; onceLock.unlock()
         group.leave()
     }
@@ -7909,10 +8231,11 @@ if CommandLine.arguments.contains("--official-usage-check") {
             let sampled = Date()
             let sampleDay = LocalScanDay.key(sampled)
             let codex = TokenScanner.scan(now: sampled)
-            let external = ExternalTokenScanner.scan(now: sampled)
+            let external = ExternalTokenScanner.scan(now: sampled, nowledgeSource: .local)
             var local = UsageData()
             local.localSampleDay = sampleDay
             local.externalSampleDay = sampleDay
+            local.nowledgeSampleDay = external.nowledgeSampleDay
             local.localStatus = codex.sourceStatus
             local.tokensToday = codex.today
             local.extToday = external.today
