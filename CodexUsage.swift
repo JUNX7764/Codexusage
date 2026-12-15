@@ -1959,6 +1959,7 @@ struct UsagePanelModel: Equatable {
         var pace: Double? = nil
         var resetPresentation: QuotaOverview.ResetPresentation? = nil
         var allowance: String? = nil
+        var kind: QuotaPace? = nil
 
         var allowanceHelp: String {
             let time = resetPresentation?.originalTime ?? resetText
@@ -2643,6 +2644,7 @@ enum UsageBarMetrics {
 }
 
 final class QuotaProgressView: NSView {
+    private static let dotDiameter: CGFloat = 3.2
     private let remaining: Int?
     fileprivate let comparison: QuotaOverview.Comparison?
     private let muted: Bool
@@ -2650,6 +2652,7 @@ final class QuotaProgressView: NSView {
     private let fill = CALayer()
     private let gap = CALayer()
     private let marker = CALayer()
+    private let dots: [CALayer]
     private var hovered = false { didSet { reportInteraction() } }
     private var focused = false { didSet { reportInteraction() } }
     private var interacting = false
@@ -2663,6 +2666,14 @@ final class QuotaProgressView: NSView {
     init(model: UsagePanelModel.Quota, remaining: Int?, muted: Bool) {
         self.remaining = remaining
         self.muted = muted
+        dots = (1..<(model.kind?.divisions ?? 1)).map { _ in
+            let dot = CALayer()
+            dot.cornerRadius = Self.dotDiameter / 2
+            dot.masksToBounds = true
+            // 过期数据的填充和底轨都是灰色，沿用同一层圆点。
+            if !muted { dot.addSublayer(CALayer()) }
+            return dot
+        }
         comparison = muted ? nil : QuotaOverview.comparison(for: model)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -2672,6 +2683,7 @@ final class QuotaProgressView: NSView {
         track.masksToBounds = true
         fill.cornerRadius = UsageBarMetrics.cornerRadius
         track.addSublayer(fill)
+        dots.forEach { track.addSublayer($0) }
         layer?.addSublayer(track)
         gap.cornerRadius = 1
         gap.isHidden = true
@@ -2724,6 +2736,14 @@ final class QuotaProgressView: NSView {
             track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
             let fillColor: NSColor = muted ? .tertiaryLabelColor : RemainingColorTier(remaining: remaining).color()
             fill.backgroundColor = fillColor.cgColor
+            // 在灰色轨道上用深色点，在彩色填充上用浅色点。深色外观反转。
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let trackDot = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35).cgColor
+            let fillDot = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55).cgColor
+            for dot in dots {
+                dot.backgroundColor = trackDot
+                dot.sublayers?.first?.backgroundColor = fillDot
+            }
             gap.backgroundColor = PanelAccent.codex.color.cgColor
             marker.backgroundColor = NSColor.labelColor.cgColor
             marker.borderColor = NSColor.windowBackgroundColor.cgColor
@@ -2753,6 +2773,18 @@ final class QuotaProgressView: NSView {
                     height: 2), options: .alignAllEdgesNearest)
                 gap.isHidden = gap.bounds.width == 0
             }
+        }
+        let diameter = Self.dotDiameter
+        for (index, dot) in dots.enumerated() {
+            let x = track.bounds.width * CGFloat(index + 1) / CGFloat(dots.count + 1)
+            dot.frame = CGRect(x: x - diameter / 2, y: (track.bounds.height - diameter) / 2,
+                               width: diameter, height: diameter)
+            // 圆点跨越填充边缘时，两侧分别与底色保持对比。
+            let filledWidth = max(0, min(diameter, fill.frame.maxX - dot.frame.minX))
+            dot.sublayers?.first?.frame = CGRect(x: 0, y: 0, width: filledWidth, height: diameter)
+            // 标线优先，避免两个符号挤在一起。
+            dot.isHidden = track.bounds.width <= 0 || (!marker.isHidden &&
+                dot.frame.maxX + 1 > marker.frame.minX && dot.frame.minX - 1 < marker.frame.maxX)
         }
         CATransaction.commit()
     }
@@ -8365,7 +8397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pace: kind?.fraction(reset: window?.reset, now: quotaNow, fresh: !stale && error == nil),
                 resetPresentation: QuotaOverview.resetPresentation(window?.reset, now: quotaNow,
                                                                   fresh: !stale && error == nil),
-                allowance: kind?.allowance(usedPercent: window?.usedPercent)), errorLine)
+                allowance: kind?.allowance(usedPercent: window?.usedPercent), kind: kind), errorLine)
         }
         var quotas: [UsagePanelModel.Quota] = []
         let primary: (UsagePanelModel.Quota, String?)

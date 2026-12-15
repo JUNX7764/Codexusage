@@ -2266,6 +2266,70 @@ enum CodexOfflineRegression {
                            && QuotaOverview.resetPresentation(now + 30, now: now, fresh: false)?.phase == .scheduled
                            && QuotaOverview.resetPresentation(nil, now: now) == nil,
                            "reset presentation did not preserve scheduled, approaching, elapsed and missing states")
+                try expect(overview[1].quotas.map(\.kind) == [.fiveHour, .sevenDay],
+                           "account overview lost its quota window kinds")
+                func checkDots(_ kind: QuotaPace?, count: Int, pace: Double? = nil,
+                               firstHidden: Bool = false, muted: Bool = false) throws {
+                    let model = UsagePanelModel.Quota(title: "测试窗口", resetText: "", remaining: 40,
+                                                      notices: [], pace: pace, kind: kind)
+                    let bar = QuotaProgressView(model: model, remaining: 40, muted: muted)
+                    bar.frame = NSRect(x: 0, y: 0, width: 280, height: 16)
+                    bar.layout()
+                    guard let layers = bar.layer?.sublayers, let track = layers.first,
+                          let trackLayers = track.sublayers, let fill = trackLayers.first else {
+                        throw Failure(description: "quota bar layers missing")
+                    }
+                    let dots = Array(trackLayers.dropFirst())
+                    try expect(dots.count == count && abs(track.frame.height - 8) < 0.001 &&
+                               abs(fill.frame.width - 112) < 0.001,
+                               "quota dots or continuous track/fill incorrect")
+                    for (index, dot) in dots.enumerated() {
+                        let expectedX = 280 * CGFloat(index + 1) / CGFloat(count + 1)
+                        try expect(abs(dot.frame.midX - expectedX) < 0.001 && abs(dot.frame.width - 3.2) < 0.001
+                                   && abs(dot.frame.midY - 4) < 0.001
+                                   && dot.isHidden == (index == 0 && firstHidden),
+                                   "quota dot position or marker avoidance incorrect")
+                    }
+                    if muted {
+                        try expect(dots.allSatisfy { $0.sublayers?.first == nil },
+                                   "muted gray fill must keep the same dots as the gray track")
+                    } else if kind == .fiveHour {
+                        guard let overlay = dots[1].sublayers?.first else {
+                            throw Failure(description: "quota dot fill overlay missing")
+                        }
+                        try expect(abs(overlay.frame.width - 1.6) < 0.001,
+                                   "a dot crossing the fill boundary must retain contrast on both sides")
+                    }
+                    for name in [NSAppearance.Name.aqua, .darkAqua] {
+                        bar.appearance = NSAppearance(named: name)
+                        bar.updateLayer()
+                        guard let dot = dots.first else { continue }
+                        let dark = name == .darkAqua
+                        func hasContrast(_ color: CGColor?, white: Bool) -> Bool {
+                            guard let color, let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return false }
+                            return rgb.alphaComponent > 0 && rgb.alphaComponent < 1 && (rgb.redComponent > 0.5) == white
+                        }
+                        try expect(hasContrast(dot.backgroundColor, white: dark),
+                                   "quota dots must contrast with the gray track in both appearances")
+                        try expect(muted || hasContrast(dot.sublayers?.first?.backgroundColor, white: !dark),
+                                   "quota dots must contrast with the active fill in both appearances")
+                    }
+                    try expect(bar.accessibilityLabel()?.contains("剩余 40%") == true,
+                               "quota bar lost its accessibility label")
+                    if pace != nil && !muted {
+                        bar.showsComparison = true
+                        bar.layout()
+                        try expect(bar.acceptsFirstResponder && layers.count >= 3 && !layers[1].isHidden,
+                                   "quota comparison interaction disappeared")
+                    }
+                }
+                try checkDots(.fiveHour, count: 4)
+                try checkDots(.sevenDay, count: 6)
+                try checkDots(.fiveHour, count: 4, pace: 0.2, firstHidden: true)
+                try checkDots(.fiveHour, count: 4, pace: 0.21, firstHidden: true)
+                try checkDots(.fiveHour, count: 4, pace: 0.25)
+                try checkDots(.fiveHour, count: 4, muted: true)
+                try checkDots(nil, count: 0)
                 let five = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: 19, notices: [], pace: 0.45)
                 var waiting = five
                 waiting.resetPresentation = expired
