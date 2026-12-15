@@ -1,6 +1,5 @@
 import Foundation
 
-// Empty until a separately authorized endpoint is configured.
 let anonStatsEndpoint = "https://junx7764.pythonanywhere.com/event"
 
 enum AnonymousStats {

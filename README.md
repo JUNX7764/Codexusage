@@ -1,6 +1,6 @@
 # CodexUsage
 
-匿名统计：仅上报随机 ID+版本号，不含账号/硬件信息，可关闭（`defaults write com.local.codex-usage anonStatsEnabled -bool false`）。
+匿名统计：仅上报随机 ID、应用名、事件和版本号，不含账号/路径/硬件信息，可关闭（`defaults write com.local.codex-usage anonStatsEnabled -bool false`）。
 
 在 Mac 菜单栏查看 Codex 的 **5 小时和 7 天剩余额度**。点开面板，可以对比多个账号的重置时间，查看当前账号的用量趋势，以及本机各工具消耗的 Token。
 
