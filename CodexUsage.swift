@@ -2652,16 +2652,11 @@ final class QuotaProgressView: NSView {
     private let fill = CALayer()
     private let gap = CALayer()
     private let marker = CALayer()
-    private let dots: [CALayer]
+    private let dots: [(base: CALayer, overlay: CALayer?)]
     private var hovered = false { didSet { reportInteraction() } }
     private var focused = false { didSet { reportInteraction() } }
-    private var interacting = false
+    private(set) var showsComparison = false
     var onInteraction: ((Bool) -> Void)?
-    var showsComparison = false {
-        didSet {
-            if oldValue != showsComparison { needsLayout = true }
-        }
-    }
 
     init(model: UsagePanelModel.Quota, remaining: Int?, muted: Bool) {
         self.remaining = remaining
@@ -2671,8 +2666,9 @@ final class QuotaProgressView: NSView {
             dot.cornerRadius = Self.dotDiameter / 2
             dot.masksToBounds = true
             // 过期数据的填充和底轨都是灰色，沿用同一层圆点。
-            if !muted { dot.addSublayer(CALayer()) }
-            return dot
+            let overlay = muted ? nil : CALayer()
+            if let overlay { dot.addSublayer(overlay) }
+            return (dot, overlay)
         }
         comparison = muted ? nil : QuotaOverview.comparison(for: model)
         super.init(frame: .zero)
@@ -2683,7 +2679,7 @@ final class QuotaProgressView: NSView {
         track.masksToBounds = true
         fill.cornerRadius = UsageBarMetrics.cornerRadius
         track.addSublayer(fill)
-        dots.forEach { track.addSublayer($0) }
+        dots.forEach { track.addSublayer($0.base) }
         layer?.addSublayer(track)
         gap.cornerRadius = 1
         gap.isHidden = true
@@ -2724,9 +2720,9 @@ final class QuotaProgressView: NSView {
 
     private func reportInteraction() {
         let next = comparison != nil && (hovered || focused)
-        guard next != interacting else { return }
-        interacting = next
+        guard next != showsComparison else { return }
         showsComparison = next
+        needsLayout = true
         onInteraction?(next)
     }
 
@@ -2736,17 +2732,19 @@ final class QuotaProgressView: NSView {
             track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
             let fillColor: NSColor = muted ? .tertiaryLabelColor : RemainingColorTier(remaining: remaining).color()
             fill.backgroundColor = fillColor.cgColor
+            gap.backgroundColor = PanelAccent.codex.color.cgColor
+            marker.backgroundColor = NSColor.labelColor.cgColor
+            marker.borderColor = NSColor.windowBackgroundColor.cgColor
+
+            guard !dots.isEmpty else { return }
             // 在灰色轨道上用深色点，在彩色填充上用浅色点。深色外观反转。
             let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let trackDot = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35).cgColor
             let fillDot = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55).cgColor
             for dot in dots {
-                dot.backgroundColor = trackDot
-                dot.sublayers?.first?.backgroundColor = fillDot
+                dot.base.backgroundColor = trackDot
+                dot.overlay?.backgroundColor = fillDot
             }
-            gap.backgroundColor = PanelAccent.codex.color.cgColor
-            marker.backgroundColor = NSColor.labelColor.cgColor
-            marker.borderColor = NSColor.windowBackgroundColor.cgColor
         }
     }
     override func layout() {
@@ -2774,20 +2772,28 @@ final class QuotaProgressView: NSView {
                 gap.isHidden = gap.bounds.width == 0
             }
         }
-        let diameter = Self.dotDiameter
-        for (index, dot) in dots.enumerated() {
-            let x = track.bounds.width * CGFloat(index + 1) / CGFloat(dots.count + 1)
-            dot.frame = CGRect(x: x - diameter / 2, y: (track.bounds.height - diameter) / 2,
-                               width: diameter, height: diameter)
-            // 圆点跨越填充边缘时，两侧分别与底色保持对比。
-            let filledWidth = max(0, min(diameter, fill.frame.maxX - dot.frame.minX))
-            dot.sublayers?.first?.frame = CGRect(x: 0, y: 0, width: filledWidth, height: diameter)
-            // 标线优先，避免两个符号挤在一起。
-            dot.isHidden = track.bounds.width <= 0 || (!marker.isHidden &&
-                dot.frame.maxX + 1 > marker.frame.minX && dot.frame.minX - 1 < marker.frame.maxX)
-        }
+        if !dots.isEmpty { layoutDots() }
         CATransaction.commit()
     }
+
+    private func layoutDots() {
+        let diameter = Self.dotDiameter
+        let width = track.bounds.width
+        let y = (track.bounds.height - diameter) / 2
+        let fillEnd = fill.frame.maxX
+        let markerSpan = marker.isHidden ? nil : marker.frame.minX..<marker.frame.maxX
+        for (index, dot) in dots.enumerated() {
+            let x = width * CGFloat(index + 1) / CGFloat(dots.count + 1)
+            let frame = CGRect(x: x - diameter / 2, y: y, width: diameter, height: diameter)
+            dot.base.frame = frame
+            // 圆点跨越填充边缘时，两侧分别与底色保持对比。
+            let filledWidth = max(0, min(diameter, fillEnd - frame.minX))
+            dot.overlay?.frame = CGRect(x: 0, y: 0, width: filledWidth, height: diameter)
+            let paddedSpan = (frame.minX - 1)..<(frame.maxX + 1)
+            dot.base.isHidden = width <= 0 || markerSpan?.overlaps(paddedSpan) == true
+        }
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         needsLayout = true
