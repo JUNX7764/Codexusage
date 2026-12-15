@@ -256,12 +256,12 @@ enum CodexOfflineRegression {
 
             for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
                 let card = PanelCardView()
-                let strip = PanelComparisonStack(pairs: [("日环比", "+18%", PanelAccent.codex.color, "对比口径")])
+                let strip = PanelComparisonStack(pairs: [("日环比", "+18%", "对比口径")])
                 card.appearance = NSAppearance(named: appearanceName); strip.appearance = NSAppearance(named: appearanceName)
                 card.updateLayer(); strip.updateLayer()
                 try expect(card.layer?.backgroundColor != nil && strip.layer?.backgroundColor != nil
                            && card.layer?.backgroundColor != strip.layer?.backgroundColor,
-                           "comparison strip lacks subtle contrast inside card")
+                           "comparison strip must keep a transparent background inside the card")
             }
 
             let tiers: [(Int?, RemainingColorTier)] = [
@@ -273,6 +273,28 @@ enum CodexOfflineRegression {
                            "wrong menu bar color tier for \(remaining.map(String.init) ?? "nil")")
             }
             let previewLine = StackImage.Line(label: "5H", value: "90%", remaining: 90)
+            let oneDigit = StackImage.Line(label: "5H", value: "9%", remaining: 9)
+            let threeDigits = StackImage.Line(label: "7D", value: "100%", remaining: 100)
+            let warned = StackImage.Line(label: "⚠ 7D", value: "100%", remaining: 100)
+            let barWidth = StackImage.make(line1: previewLine, line2: previewLine).size.width
+            let wide = StackImage.make(line1: previewLine, line2: threeDigits).size.width
+            let warningWidth = StackImage.make(line1: previewLine, line2: warned).size.width
+            try expect(barWidth <= 42 && wide > barWidth && warningWidth > wide &&
+                       StackImage.make(line1: oneDigit, line2: nil).size.width < barWidth &&
+                       StackImage.make(line1: oneDigit, line2: previewLine).size.width == barWidth,
+                       "menu bar must fit its longest actual line without reserving absent digits or warning glyphs")
+            print("StackImage widths (pt): regular=\(barWidth) full=\(wide) warning=\(warningWidth)")
+            let barNow = Date(timeIntervalSince1970: 100_000)
+            let barElapsed = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: false,
+                                                   reset: barNow, now: barNow)
+            let barFuture = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: false,
+                                                  reset: barNow + 1, now: barNow)
+            let barStale = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: true,
+                                                 reset: nil, now: barNow)
+            try expect(barElapsed.label == "⚠ 7D" && barElapsed.value == "--" && barElapsed.remaining == nil
+                       && barFuture.label == "7D" && barFuture.value == "10%"
+                       && barStale.label == "⚠ 7D" && barStale.value == "10%",
+                       "menu bar should withhold a past cycle without clearing stale or future data")
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
                 // 菜单栏图片已全面动态取色；此处分外观验证解析结果与渲染仍然成立
@@ -677,7 +699,7 @@ enum CodexOfflineRegression {
                                   "from": "2026-09-30T03:00:00.000+08:00",
                                   "through": "2026-10-01T03:00:00.000+08:00"],
                      "posts": [], "url": "https://aihot.news/codex-reset"],
-                    // confirmedAt 最新的真确认压过重置卡，占住确认行
+                    // 额度重置确认更新，展开历史时应排在发放重置卡之前。
                     ["id": "t8", "type": "direct_reset", "status": "confirmed",
                      "title": "Codex 额度重置已完成",
                      "createdAt": "2026-09-29T09:00:00.000+08:00",
@@ -721,7 +743,7 @@ enum CodexOfflineRegression {
                 throw Failure(description: "tibo display fixture dates failed to parse")
             }
             let rowsDuring = TiboDisplay.rows(tiboEvents, now: duringWindow)
-            try expect(rowsDuring.count == 2
+            try expect(rowsDuring.count == 3
                        && rowsDuring[0].text == "预估 北京时间 9月29日 03:00–9月30日 03:00",
                        "latest-window announced tibo row did not render estimate-only text")
             try expect(!rowsDuring[0].text.contains("Tibo 预告将重置额度"),
@@ -729,8 +751,9 @@ enum CodexOfflineRegression {
             try expect(!rowsDuring[0].text.contains("待确认"),
                        "pending marker shown while estimate window still open")
             try expect(rowsDuring[1].confirmed && rowsDuring[1].text.contains("额度重置已完成")
-                       && !rowsDuring[1].text.contains("重置卡已发放"),
-                       "confirmed tibo row must show the latest real confirm, not reset_credit")
+                       && rowsDuring[2].confirmed && rowsDuring[2].text.contains("重置卡已发放")
+                       && rowsDuring.map(\.link) == [tiboEvents[0].link, tiboEvents[6].link, tiboEvents[1].link],
+                       "confirmed tibo history must keep both events and links, latest first")
             try expect(!rowsDuring.contains { $0.text.contains("已过窗口的旧预告")
                                                || $0.text.contains("10月1日") },
                        "likely_completed announcement rendered as a pending row")
@@ -1663,23 +1686,15 @@ enum CodexOfflineRegression {
                 throw Failure(description: "layout encode failed")
             }
 
-            // 每日数值 320ms 过渡：首显直接到位、交互过渡、中途重定向不归零、缺数取消
-            var transition = TokenValueTransition()
-            transition.set(100, at: 0, animated: true)
-            try expect(transition.display == 100 && !transition.isAnimating, "first display snaps")
-            transition.set(200, at: 10, animated: true)
-            try expect(transition.isAnimating && transition.advance(at: 10) == 100, "interaction animates from current")
-            let midpoint = transition.advance(at: 10.160)!
-            try expect(abs(midpoint - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-            transition.set(50, at: 10.160, animated: true)
-            try expect(abs(transition.display! - midpoint) < 0.001, "retarget continues from displayed value")
-            try expect(transition.advance(at: 10.481) == 50 && !transition.isAnimating, "latest target wins")
-            transition.set(nil, at: 11, animated: true)
-            try expect(transition.display == nil && transition.target == nil && !transition.isAnimating, "missing cancels")
-            transition.set(30, at: 12, animated: true)
-            try expect(transition.display == 30 && !transition.isAnimating, "recovery snaps after missing")
-            transition.set(.nan, at: 13, animated: true)
-            try expect(transition.target == nil && !transition.isAnimating, "nonfinite does not animate")
+            // 每日读数即时随日期更新，零值可比较，缺失与今日不可比较。
+            let base = DailyUsageComparison.reading(date: "2026-12-01", entry: .inferredZero, today: "2026-12-03")
+            let current = DailyUsageComparison.reading(date: "2026-12-02", entry: .reported(120), today: "2026-12-03")
+            let missingDaily = DailyUsageComparison.reading(date: "2026-11-30", entry: .missing, today: "2026-12-03")
+            let today = DailyUsageComparison.reading(date: "2026-12-03", entry: .scanned(50), today: "2026-12-03")
+            try expect(base.date == "2026-12-01" && current.date == "2026-12-02" && current.entry == .reported(120), "daily reading updates immediately")
+            try expect(DailyUsageComparison.difference(from: base, to: current) == 120, "daily comparison supports zero baseline")
+            try expect(DailyUsageComparison.difference(from: current, to: base) == -120, "daily comparison direction")
+            try expect(DailyUsageComparison.difference(from: base, to: missingDaily) == nil && DailyUsageComparison.difference(from: base, to: today) == nil, "missing and today cannot be compared")
 
             // 视觉原语：柱顶圆角几何与单根额度槽归一化（纯坐标计算，不依赖视图）
             let dailyRect = NSRect(x: 0, y: 0, width: 6, height: 20)
@@ -2240,6 +2255,54 @@ enum CodexOfflineRegression {
                            "same email in two workspaces needs distinct labels")
                 try expect(QuotaOverview.resetText(now - 1, now: now) == "等待重置确认",
                            "an expired reset deadline should be marked pending")
+                let nextMinute = QuotaOverview.resetPresentation(now + 1, now: now)
+                let oneHour = QuotaOverview.resetPresentation(now + 3_600, now: now)
+                let far = QuotaOverview.resetPresentation(now + 3_601, now: now)
+                let expired = QuotaOverview.resetPresentation(now, now: now)
+                try expect(nextMinute?.text.hasPrefix("1 分钟后重置 · ") == true
+                           && oneHour?.text.hasPrefix("1 小时后重置 · ") == true && oneHour?.phase == .approaching
+                           && oneHour?.text.hasSuffix(Fmt.time(now + 3_600)) == true
+                           && far?.phase == .scheduled && expired?.phase == .elapsed
+                           && QuotaOverview.resetPresentation(now + 30, now: now, fresh: false)?.phase == .scheduled
+                           && QuotaOverview.resetPresentation(nil, now: now) == nil,
+                           "reset presentation did not preserve scheduled, approaching, elapsed and missing states")
+                let five = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: 19, notices: [], pace: 0.45)
+                var waiting = five
+                waiting.resetPresentation = expired
+                var noData = five
+                noData.remaining = nil
+                var failed = five
+                failed.notices = [.init(text: "数据已过期", level: .warning)]
+                try expect(QuotaOverview.comparison(for: waiting) == nil
+                           && QuotaOverview.comparison(for: failed) == nil
+                           && QuotaOverview.comparison(for: noData) == nil,
+                           "quota pace comparison used an unavailable value")
+                let day: TimeInterval = 86_400
+                func detail(_ kind: QuotaPace, _ used: Double, _ untilReset: Double,
+                            fresh: Bool = true) -> String? {
+                    guard let allowance = kind.allowance(usedPercent: used) else { return nil }
+                    let quota = UsagePanelModel.Quota(title: "", resetText: "", remaining: Fmt.remaining(used),
+                        notices: [], pace: kind.fraction(reset: now + untilReset, now: now, fresh: fresh),
+                        allowance: allowance)
+                    return QuotaOverview.comparison(for: quota)?.detail
+                }
+                try expect(detail(.sevenDay, 4, 7 * day - 6_167) == "还可用 6 天 17 小时 · 超前消耗 3%"
+                           && detail(.sevenDay, 4, 0.96 * 7 * day) == "还可用 6 天 17 小时 · 进度正常"
+                           && detail(.sevenDay, 13, 0.65 * 7 * day) == "还可用 6 天 2 小时 · 节余 22%"
+                           && detail(.fiveHour, 6, 0.55 * 18_000) == "还可用 4 小时 42 分 · 节余 39%"
+                           && detail(.fiveHour, 60, 9_000) == "还可用 2 小时 · 超前消耗 10%"
+                           && detail(.fiveHour, 50, 9_000) == "还可用 2 小时 30 分 · 进度正常"
+                           && detail(.fiveHour, 99.75, 9_000) == "还可用 不足 1 分钟 · 超前消耗 50%"
+                           && detail(.sevenDay, 100, 0.50 * 7 * day) == "本轮额度已用完 · 超前消耗 50%"
+                           && detail(.sevenDay, 0, 7 * day - 60) == "还可用 7 天 · 进度正常",
+                           "quota time must reflect the remaining budget and comparison with the current pace marker")
+                try expect(detail(.fiveHour, 30, 9_000, fresh: false) == nil
+                           && detail(.sevenDay, 20, 0) == nil
+                           && detail(.sevenDay, 20, 7 * day + 1) == nil
+                           && detail(.fiveHour, .nan, 300) == nil
+                           && stale[1].quotas.allSatisfy({ QuotaOverview.comparison(for: $0)?.detail == nil })
+                           && overview[1].quotas.allSatisfy({ QuotaOverview.comparison(for: $0)?.detail != nil }),
+                           "quota comparisons must reject stale and invalid data across accounts")
                 try expect(stale[0].cardsText == "重置卡 未知" && stale[1].cardsText == "重置卡 未知"
                            && stale[1].quotas.compactMap(\.pace).isEmpty && stale[1].statusText != nil,
                            "old quotas must not drive pace or imply zero credits")
@@ -2841,7 +2904,7 @@ enum CodexOfflineRegression {
                            "detached status button show must not leave panel open or presentedByHover stuck true")
             }
 
-            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, token value transition, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
+            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, daily reading and comparison, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
             return 0
         } catch {
             fputs("CodexUsage --self-test: FAIL: \(error)\n", stderr)

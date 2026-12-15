@@ -307,8 +307,11 @@ final class ManagedAccountHandle: CredentialStore {
 struct AccountSummary: Equatable {
     // CLI 行的位置固定，登录账号会变。后台结果必须与发起查询时的账号一致。
     let cliIdentity: String?
-    var remaining5h: Int?
-    var remaining7d: Int?
+    // 估算使用原始百分比，菜单行仍显示取整后的余量。
+    let used5h: Double?
+    let used7d: Double?
+    var remaining5h: Int? { Fmt.remaining(used5h) }
+    var remaining7d: Int? { Fmt.remaining(used7d) }
     /// 套餐只有非 5h/7d 窗口时的标签与剩余（如 Free 套餐的 30 天窗口：「30d」/100）
     var otherWindow: OtherQuotaWindow?
     var otherLabel: String? { otherWindow?.rowLabel }
@@ -321,8 +324,8 @@ struct AccountSummary: Equatable {
 
     init(_ result: QuotaData, cliIdentity: String? = nil, now: Date = Date()) {
         self.cliIdentity = cliIdentity
-        remaining5h = result.fiveHourNotApplicable ? nil : Fmt.remaining(result.fiveHour?.usedPercent)
-        remaining7d = Fmt.remaining(result.sevenDay?.usedPercent)
+        used5h = result.fiveHourNotApplicable ? nil : result.fiveHour?.usedPercent
+        used7d = result.sevenDay?.usedPercent
         failed = result.error != nil
         fetchedAt = now
         reset5h = result.fiveHour?.reset
@@ -334,8 +337,8 @@ struct AccountSummary: Equatable {
     /// 当前账号直接取面板已合并的数值
     init(current usage: UsageData) {
         cliIdentity = nil
-        remaining5h = usage.fiveHourNotApplicable ? nil : Fmt.remaining(usage.fiveHour?.usedPercent)
-        remaining7d = Fmt.remaining(usage.sevenDay?.usedPercent)
+        used5h = usage.fiveHourNotApplicable ? nil : usage.fiveHour?.usedPercent
+        used7d = usage.sevenDay?.usedPercent
         otherWindow = usage.otherWindow
         failed = usage.quotaError != nil
     }

@@ -45,29 +45,20 @@ case "deltaChip":
     check(!PanelDeltaChip.requiresTwoRows(halfWidth: 144, captionWidth: 40, chipWidth: 77), "normal width stays one row")
     check(PanelDeltaChip.requiresTwoRows(halfWidth: 120, captionWidth: 40, chipWidth: 77), "narrow long values must not truncate numbers")
     print("PASS: deltaChip")
-case "tokenTransition":
-    var s = TokenValueTransition()
-    s.set(100, at: 0, animated: true)
-    check(s.display == 100 && !s.isAnimating, "first display snaps")
-    s.set(200, at: 10, animated: true)
-    check(s.isAnimating, "interaction animates")
-    check(s.advance(at: 10) == 100, "starts at current value")
-    let middle = s.advance(at: 10.160)!
-    check(abs(middle - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-    s.set(50, at: 10.160, animated: true)
-    check(abs(s.display! - middle) < 0.001, "retarget without zero or jump")
-    check(s.advance(at: 10.481) == 50 && !s.isAnimating, "latest target wins")
-    s.set(nil, at: 11, animated: true)
-    check(s.display == nil && s.target == nil && !s.isAnimating, "missing cancels")
-    s.set(0, at: 12, animated: true)
-    check(s.display == 0 && !s.isAnimating, "recovery and zero are real values")
-    s.set(1_000_000, at: 13, animated: false)
-    check(s.display == 1_000_000 && !s.isAnimating, "reduce motion snaps")
-    s.set(.nan, at: 14, animated: true)
-    check(s.target == nil && !s.isAnimating, "nonfinite values do not animate")
-    s.set(-1, at: 15, animated: true)
-    check(s.target == nil && !s.isAnimating, "negative values do not animate")
-    print("PASS: tokenTransition")
+case "dailyComparison":
+    let zero = DailyUsageComparison.reading(date: "2026-12-01", entry: .inferredZero, today: "2026-12-03")
+    let current = DailyUsageComparison.reading(date: "2026-12-02", entry: .reported(120), today: "2026-12-03")
+    let missing = DailyUsageComparison.reading(date: "2026-11-30", entry: .missing, today: "2026-12-03")
+    let today = DailyUsageComparison.reading(date: "2026-12-03", entry: .reported(50), today: "2026-12-03")
+    let scanned = DailyUsageComparison.reading(date: "2026-12-02", entry: .scanned(50), today: "2026-12-03")
+    check(zero.date == "2026-12-01" && current.date == "2026-12-02" && current.entry == .reported(120), "reading date and value update immediately")
+    check(DailyUsageComparison.difference(from: zero, to: current) == 120, "zero baseline gives positive difference")
+    check(DailyUsageComparison.difference(from: current, to: zero) == -120, "difference preserves direction")
+    check(DailyUsageComparison.difference(from: zero, to: zero) == 0, "zero is a real value")
+    check(DailyUsageComparison.difference(from: zero, to: missing) == nil, "missing is not zero")
+    check(DailyUsageComparison.difference(from: zero, to: today) == nil, "today is incomplete")
+    check(DailyUsageComparison.difference(from: zero, to: scanned) == nil, "local fill is not comparable")
+    print("PASS: dailyComparison")
 case "cardDisclosure":
     let suiteName = "card-disclosure-\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suiteName)!
@@ -112,6 +103,22 @@ case "layoutModel":
     // 默认末位现为「缓存命中」（新增模型响应/缓存命中两卡排在末两位）
     bottom.move(.cache, direction: .down)
     check(bottom.order == PanelCardID.allCases, "move at bottom is a no-op")
+    var dragged = PanelCardLayout.default
+    dragged.setVisible(false, for: .tools)
+    dragged.setExpanded(true, for: .cache)
+    check(dragged.move(.quota, toInsertionIndex: 5)
+        && dragged.order == [.resetCards, .tibo, .tokens, .daily, .quota, .quotaHistory, .tools, .response, .cache],
+        "moving downward inserts after the crossed rows in their original order")
+    check(!dragged.move(.quota, toInsertionIndex: 4) && !dragged.move(.quota, toInsertionIndex: 5),
+        "slots immediately before and after the source keep its place")
+    check(!dragged.move(.quota, toInsertionIndex: -1) && !dragged.move(.quota, toInsertionIndex: 10),
+        "outside insertion slots are rejected")
+    check(dragged.move(.quota, toInsertionIndex: dragged.order.count) && dragged.order.last == .quota,
+        "moving beyond the last row appends the source")
+    check(dragged.move(.quota, toInsertionIndex: 0) && dragged.order == PanelCardID.allCases,
+        "moving to the first position restores the original order")
+    check(dragged.hidden == [.tools] && dragged.isExpanded(.cache),
+        "dragging leaves both visibility and disclosure preferences unchanged")
     let suiteName = "ui-refinements-\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suiteName)!
     defer { store.removePersistentDomain(forName: suiteName) }

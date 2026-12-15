@@ -6,7 +6,7 @@ enum PanelCardID: String, CaseIterable, Codable {
 
     var title: String {
         switch self {
-        case .quota: return "用量进度"
+        case .quota: return "剩余额度"
         case .resetCards: return "重置卡"
         case .tibo: return "Tibo 重置动态"
         case .tokens: return "用量情况 · 本机"
@@ -70,6 +70,17 @@ struct PanelCardLayout: Equatable {
         order.swapAt(index, target)
     }
 
+    /// 插入位置按拖动前的行计算，最后一行之后的位置等于行数。
+    @discardableResult
+    mutating func move(_ id: PanelCardID, toInsertionIndex insertion: Int) -> Bool {
+        guard (0...order.count).contains(insertion), let index = order.firstIndex(of: id) else { return false }
+        let destination = insertion > index ? insertion - 1 : insertion
+        guard destination != index else { return false }
+        order.remove(at: index)
+        order.insert(id, at: destination)
+        return true
+    }
+
     // MARK: 持久化
 
     func encoded() -> Data? {
@@ -104,21 +115,147 @@ struct PanelCardLayout: Equatable {
     }
 }
 
-// 原位卡片设置页：显隐复选框 + 上/下排序按钮 + 恢复默认/完成。
-// 修改即时更新内存并保存，不提供「取消」；关闭 Popover 退出设置页但保留已修改布局。
+private final class PanelCardSettingsButton: NSButton {
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        if event.keyCode == 49 {
+            if isEnabled && !event.isARepeat { performClick(nil) }
+            return
+        }
+        if event.keyCode == 48 {
+            let target = event.modifierFlags.contains(.shift) ? previousKeyView : nextKeyView
+            if let target, window?.makeFirstResponder(target) == true {
+                target.scrollToVisible(target.bounds)
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+}
+
+private final class PanelCardSettingsRow: NSStackView {
+    enum DropEdge { case top, bottom }
+
+    let id: PanelCardID
+    let checkbox: NSButton
+    let up: NSButton
+    let down: NSButton
+    let titleLabel: NSTextField
+    let handle: NSImageView
+    private weak var editor: PanelCardSettingsView?
+    var isDragging = false { didSet { if oldValue != isDragging { needsDisplay = true } } }
+    var dropEdge: DropEdge? { didSet { if oldValue != dropEdge { needsDisplay = true } } }
+
+    init(id: PanelCardID, checkbox: NSButton, up: NSButton, down: NSButton, editor: PanelCardSettingsView) {
+        self.id = id
+        self.checkbox = checkbox
+        self.up = up
+        self.down = down
+        self.editor = editor
+        titleLabel = NSTextField(labelWithString: id.title)
+        handle = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: nil) ?? NSImage())
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 4
+        translatesAutoresizingMaskIntoConstraints = false
+
+        handle.contentTintColor = .secondaryLabelColor
+        handle.symbolConfiguration = .init(pointSize: 11, weight: .medium)
+        handle.toolTip = "拖动排序"
+        handle.setAccessibilityElement(false)
+        handle.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 11)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setAccessibilityElement(false)
+        for view in [handle, checkbox, titleLabel, NSView(), up, down] { addArrangedSubview(view) }
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            handle.widthAnchor.constraint(equalToConstant: 16),
+            handle.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let parent = superview else { return nil }
+        let local = convert(point, from: parent)
+        guard bounds.contains(local) else { return nil }
+        return button(at: local) ?? self
+    }
+
+    private func button(at point: NSPoint) -> NSButton? { [checkbox, up, down].first { $0.frame.contains(point) } }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(NSRect(x: bounds.minX, y: bounds.minY, width: max(0, checkbox.frame.minX - bounds.minX),
+            height: bounds.height), cursor: .openHand)
+        addCursorRect(NSRect(x: checkbox.frame.maxX, y: bounds.minY, width: max(0, up.frame.minX - checkbox.frame.maxX),
+            height: bounds.height), cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard button(at: point) == nil else { return }
+        editor?.beginDrag(id, at: event.locationInWindow, startedOnTitle: titleLabel.frame.contains(point))
+    }
+    override func mouseDragged(with event: NSEvent) { editor?.updateDrag(at: event.locationInWindow) }
+    override func mouseUp(with event: NSEvent) { editor?.finishDrag(at: event.locationInWindow) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if isDragging {
+            NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        if let dropEdge {
+            let y = ((dropEdge == .top) == isFlipped) ? bounds.minY : bounds.maxY - 2
+            NSColor.controlAccentColor.setFill()
+            NSRect(x: bounds.minX + 2, y: y, width: max(0, bounds.width - 4), height: 2).fill()
+        }
+    }
+}
+
+// 卡片设置即时保存，撤销恢复的状态只在本次设置页内有效。
 final class PanelCardSettingsView: NSView {
+    private static let dragThreshold: CGFloat = 4
+
+    private struct Drag {
+        let id: PanelCardID
+        let start: NSPoint
+        let startedOnTitle: Bool
+        var active = false
+    }
+
     private(set) var layout: PanelCardLayout
     var onChange: ((PanelCardLayout) -> Void)?
     var onFinish: (() -> Void)?
     private let rowsStack: NSStackView
-    private var rows: [PanelCardID: (checkbox: NSButton, up: NSButton, down: NSButton)] = [:]
-    private var finishButton: NSButton?
-    private var backButton: NSButton?
-    private var resetButton: NSButton?
-    private var footerBackButton: NSButton?
+    private var rows: [PanelCardID: PanelCardSettingsRow] = [:]
+    private var drag: Drag?
+    private let finishButton = PanelCardSettingsButton(frame: .zero)
+    private let resetButton = PanelCardSettingsButton(frame: .zero)
+    private var layoutBeforeReset: PanelCardLayout?
     private var tagToID: [Int: PanelCardID] = [:]
 
-    var initialKeyView: NSView { layout.order.first.flatMap { rows[$0]?.checkbox } ?? finishButton ?? NSView() }
+    var initialKeyView: NSView { layout.order.first.flatMap { rows[$0]?.checkbox } ?? finishButton }
+
+    func focusInitialControlIfNeeded() {
+        guard let window else { return }
+        if let responder = window.firstResponder as? NSView, responder.isDescendant(of: self) { return }
+        let control = initialKeyView
+        if window.makeFirstResponder(control) { control.scrollToVisible(control.bounds) }
+    }
 
     init(layout: PanelCardLayout) {
         self.layout = layout
@@ -139,24 +276,11 @@ final class PanelCardSettingsView: NSView {
             root.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 6
-        header.translatesAutoresizingMaskIntoConstraints = false
-        let back = NSButton(image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "返回面板") ?? NSImage(),
-                            target: self, action: #selector(finishPressed))
-        back.isBordered = false
-        back.contentTintColor = .secondaryLabelColor
-        back.setAccessibilityLabel("返回面板")
-        backButton = back
         let title = NSTextField(labelWithString: "卡片显示与排序")
         title.font = .systemFont(ofSize: 12, weight: .semibold)
-        header.addArrangedSubview(back)
-        header.addArrangedSubview(title)
-        PanelCardSettingsView.pinFullWidth(header, to: root)
+        Self.pinFullWidth(title, to: root)
 
-        let hint = NSTextField(wrappingLabelWithString: "隐藏后仍照常获取数据；改动自动保存。")
+        let hint = NSTextField(wrappingLabelWithString: "拖动调整顺序。改动自动保存，隐藏后仍会更新。")
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         PanelCardSettingsView.pinFullWidth(hint, to: root)
@@ -172,28 +296,21 @@ final class PanelCardSettingsView: NSView {
         footer.alignment = .centerY
         footer.spacing = 6
         footer.translatesAutoresizingMaskIntoConstraints = false
-        let reset = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(resetPressed))
-        reset.setAccessibilityLabel("恢复默认卡片布局")
-        resetButton = reset
-        // 参考 GLM 卡片设置页：三个动作都用系统圆角按钮（bezelStyle .rounded），
-        // 「完成」设为回车默认键——系统渲染成蓝色主按钮，一眼可辨主次（用户反馈：按钮要明显）。
-        reset.bezelStyle = .rounded
-        reset.controlSize = .regular
-        let footerBack = NSButton(title: "返回", target: self, action: #selector(finishPressed))
-        footerBack.bezelStyle = .rounded
-        footerBack.controlSize = .regular
-        footerBack.setAccessibilityLabel("返回")
-        footerBackButton = footerBack
-        let finish = NSButton(title: "完成", target: self, action: #selector(finishPressed))
-        finish.keyEquivalent = "\r"
-        finish.bezelStyle = .rounded
-        finish.controlSize = .regular
-        finish.setAccessibilityLabel("完成卡片设置")
-        finishButton = finish
-        footer.addArrangedSubview(reset)
+        resetButton.target = self
+        resetButton.action = #selector(resetPressed)
+        resetButton.bezelStyle = .rounded
+        finishButton.title = "完成"
+        finishButton.target = self
+        finishButton.action = #selector(finishPressed)
+        finishButton.keyEquivalent = "\r"
+        finishButton.keyEquivalentModifierMask = []
+        finishButton.bezelStyle = .rounded
+        finishButton.toolTip = "完成（Esc）"
+        finishButton.setAccessibilityLabel("完成卡片设置")
+        finishButton.setAccessibilityHelp("也可按 Escape 键完成")
+        footer.addArrangedSubview(resetButton)
         footer.addArrangedSubview(NSView())
-        footer.addArrangedSubview(footerBack)
-        footer.addArrangedSubview(finish)
+        footer.addArrangedSubview(finishButton)
         PanelCardSettingsView.pinFullWidth(footer, to: root)
 
         rebuildRows()
@@ -207,6 +324,9 @@ final class PanelCardSettingsView: NSView {
     }
 
     private func rebuildRows() {
+        cancelDragIfNeeded()
+        finishButton.nextKeyView = nil
+        resetButton.nextKeyView = nil
         for (_, row) in rows {
             row.checkbox.nextKeyView = nil
             row.up.nextKeyView = nil
@@ -217,96 +337,249 @@ final class PanelCardSettingsView: NSView {
             view.removeFromSuperview()
         }
         rows = [:]
-        var keyChain: [NSView] = []
-        if let backButton = backButton { keyChain.append(backButton) }
         for (index, id) in layout.order.enumerated() {
-            // 标题合并进复选框：点标题即切换显隐；隐藏项标题用次级色。
-            let checkbox = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleVisible(_:)))
+            let checkbox = PanelCardSettingsButton(checkboxWithTitle: "", target: self, action: #selector(toggleVisible(_:)))
             checkbox.font = .systemFont(ofSize: 11)
-            checkbox.attributedTitle = NSAttributedString(string: id.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: layout.isVisible(id) ? NSColor.labelColor : NSColor.secondaryLabelColor
-            ])
-            checkbox.state = layout.isVisible(id) ? .on : .off
             checkbox.tag = index
             checkbox.setAccessibilityLabel("显示\(id.title)")
-            let up = NSButton(title: "上移", target: self, action: #selector(moveRowUp(_:)))
-            let down = NSButton(title: "下移", target: self, action: #selector(moveRowDown(_:)))
-            for button in [up, down] {
-                button.isBordered = false
-                button.font = .systemFont(ofSize: 10)
-                button.contentTintColor = .secondaryLabelColor
-            }
-            up.tag = index; down.tag = index
-            up.setAccessibilityLabel("上移\(id.title)")
-            down.setAccessibilityLabel("下移\(id.title)")
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.alignment = .centerY
-            row.spacing = 4
-            row.translatesAutoresizingMaskIntoConstraints = false
-            row.addArrangedSubview(checkbox)
-            row.addArrangedSubview(NSView())
-            row.addArrangedSubview(up)
-            row.addArrangedSubview(down)
+            let up = makeArrow("arrow.up", label: "上移\(id.title)", tag: index, action: #selector(moveRowUp(_:)))
+            let down = makeArrow("arrow.down", label: "下移\(id.title)", tag: index, action: #selector(moveRowDown(_:)))
+            let row = PanelCardSettingsRow(id: id, checkbox: checkbox, up: up, down: down, editor: self)
             Self.pinFullWidth(row, to: rowsStack)
-            row.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            rows[id] = (checkbox, up, down)
-            keyChain.append(contentsOf: [checkbox, up, down])
+            rows[id] = row
         }
         tagToID = layout.order.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
         refreshRowStates()
-        // 键盘链：页头返回 → 逐行 复选框 → 上移 → 下移 → 恢复默认 → footer 返回 → 完成 → 回到页头返回。
-        if let resetButton = resetButton { keyChain.append(resetButton) }
-        if let footerBackButton = footerBackButton { keyChain.append(footerBackButton) }
-        for (index, view) in keyChain.enumerated() {
-            view.nextKeyView = index + 1 < keyChain.count ? keyChain[index + 1] : finishButton
-        }
-        if let finishButton = finishButton { finishButton.nextKeyView = keyChain.first }
+    }
+
+    private func makeArrow(_ symbol: String, label: String, tag: Int, action: Selector) -> NSButton {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium)) ?? NSImage()
+        let button = PanelCardSettingsButton(image: image, target: self, action: action)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isBordered = false
+        button.contentTintColor = .labelColor
+        button.tag = tag
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 26),
+            button.heightAnchor.constraint(equalToConstant: 24)
+        ])
+        return button
     }
 
     private func refreshRowStates() {
         let order = layout.order
+        var keyChain: [NSButton] = []
         for (index, id) in order.enumerated() {
             guard let row = rows[id] else { continue }
             let visible = layout.isVisible(id)
             row.checkbox.state = visible ? .on : .off
-            row.checkbox.attributedTitle = NSAttributedString(string: id.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: visible ? NSColor.labelColor : NSColor.secondaryLabelColor
-            ])
+            row.titleLabel.textColor = visible ? .labelColor : .secondaryLabelColor
             row.up.isEnabled = index > 0
             row.down.isEnabled = index < order.count - 1
+            keyChain.append(contentsOf: [row.checkbox, row.up, row.down].filter(\.isEnabled))
+            if !row.up.isEnabled { row.up.nextKeyView = nil }
+            if !row.down.isEnabled { row.down.nextKeyView = nil }
         }
+        resetButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
+        resetButton.setAccessibilityLabel(resetButton.title)
+        resetButton.isEnabled = layoutBeforeReset != nil || layout != .default
+        if resetButton.isEnabled {
+            keyChain.append(resetButton)
+        } else {
+            resetButton.nextKeyView = nil
+        }
+        keyChain.append(finishButton)
+        for (index, view) in keyChain.enumerated() {
+            view.nextKeyView = keyChain[(index + 1) % keyChain.count]
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { cancelDragIfNeeded() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    fileprivate func beginDrag(_ id: PanelCardID, at point: NSPoint, startedOnTitle: Bool) {
+        cancelDragIfNeeded()
+        drag = Drag(id: id, start: point, startedOnTitle: startedOnTitle)
+    }
+
+    fileprivate func updateDrag(at point: NSPoint) {
+        guard let drag else { return }
+        if !drag.active {
+            guard hypot(point.x - drag.start.x, point.y - drag.start.y) >= Self.dragThreshold else { return }
+            self.drag?.active = true
+            rows[drag.id]?.isDragging = true
+        }
+
+        let insertion = insertionIndex(at: point)
+        let source = layout.order.firstIndex(of: drag.id)
+        let target: PanelCardSettingsRow?
+        let edge: PanelCardSettingsRow.DropEdge
+        if let insertion, let source, insertion != source, insertion != source + 1 {
+            let last = insertion == layout.order.count
+            target = last ? layout.order.last.flatMap { rows[$0] } : rows[layout.order[insertion]]
+            edge = last ? .bottom : .top
+        } else {
+            target = nil
+            edge = .top
+        }
+        for row in rows.values { row.dropEdge = row === target ? edge : nil }
+        let cursor: NSCursor = insertion == nil ? .operationNotAllowed : .closedHand
+        cursor.set()
+    }
+
+    fileprivate func finishDrag(at point: NSPoint) {
+        guard let drag else { return }
+        let insertion = drag.active ? insertionIndex(at: point) : nil
+        cancelDragIfNeeded()
+        if !drag.active {
+            if drag.startedOnTitle, hypot(point.x - drag.start.x, point.y - drag.start.y) < Self.dragThreshold,
+               let row = rows[drag.id], row.titleLabel.visibleRect.contains(row.titleLabel.convert(point, from: nil)) {
+                row.checkbox.window?.makeFirstResponder(row.checkbox)
+                row.checkbox.performClick(nil)
+            }
+            return
+        }
+        guard let insertion, layout.move(drag.id, toInsertionIndex: insertion) else { return }
+        layoutBeforeReset = nil
+        rebuildRows()
+        if let checkbox = rows[drag.id]?.checkbox, checkbox.window?.makeFirstResponder(checkbox) == true {
+            checkbox.scrollToVisible(checkbox.bounds)
+        }
+        onChange?(layout)
+    }
+
+    @discardableResult
+    func cancelDragIfNeeded() -> Bool {
+        guard let drag else { return false }
+        self.drag = nil
+        rows[drag.id]?.isDragging = false
+        for row in rows.values where row.dropEdge != nil { row.dropEdge = nil }
+        if drag.active { NSCursor.arrow.set() }
+        return true
+    }
+
+    private func insertionIndex(at point: NSPoint) -> Int? {
+        guard window?.isVisible == true else { return nil }
+        let location = rowsStack.convert(point, from: nil)
+        guard rowsStack.visibleRect.contains(location) else { return nil }
+        return rowsStack.arrangedSubviews.firstIndex { row in
+            rowsStack.isFlipped ? location.y < row.frame.midY : location.y > row.frame.midY
+        } ?? layout.order.count
+    }
+
+    func verifyDragForPreview() -> Bool {
+        guard layout == .default, let window, let first = rows[.quota], let middle = rows[.daily] else { return false }
+        let originalOnChange = onChange
+        var commits = 0
+        onChange = { value in
+            commits += 1
+            originalOnChange?(value)
+        }
+        defer {
+            cancelDragIfNeeded()
+            onChange = originalOnChange
+        }
+
+        func position(_ view: NSView, fromTop fraction: CGFloat = 0.5) -> NSPoint {
+            let y = view.bounds.minY + view.bounds.height * (view.isFlipped ? fraction : 1 - fraction)
+            return view.convert(NSPoint(x: view.bounds.midX, y: y), to: nil)
+        }
+        @discardableResult
+        func send(_ type: NSEvent.EventType, at point: NSPoint) -> Bool {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            else { return false }
+            window.sendEvent(event)
+            return true
+        }
+
+        window.contentView?.layoutSubtreeIfNeeded()
+        let start = position(first.titleLabel)
+        let end = position(middle, fromTop: 0.75)
+        guard send(.leftMouseDown, at: start), send(.leftMouseDragged, at: end),
+              drag?.active == true, layout == .default, middle.isDragging == false,
+              rows[.quota]?.isDragging == true, rows[.quotaHistory]?.dropEdge == .top,
+              send(.leftMouseUp, at: end) else { return false }
+        guard layout.order == [.resetCards, .tibo, .tokens, .daily, .quota, .quotaHistory, .tools, .response, .cache],
+              layout.hidden.isEmpty, layout.collapsed == PanelCardLayout.defaultCollapsed,
+              commits == 1, drag == nil, let moved = rows[.quota], let newFirst = rows[.resetCards] else { return false }
+
+        window.contentView?.layoutSubtreeIfNeeded()
+        let handle = position(moved.handle)
+        let top = position(newFirst, fromTop: 0.25)
+        guard send(.leftMouseDown, at: handle), send(.leftMouseDragged, at: top),
+              newFirst.dropEdge == .top, send(.leftMouseUp, at: top),
+              layout == .default, commits == 2, let restored = rows[.quota], let restoredMiddle = rows[.daily] else { return false }
+
+        window.contentView?.layoutSubtreeIfNeeded()
+        let handleAtTop = position(restored.handle)
+        let rowCenter = position(restoredMiddle, fromTop: 0.75)
+        guard send(.leftMouseDown, at: handleAtTop), send(.leftMouseDragged, at: rowCenter),
+              drag?.active == true,
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                  isARepeat: false, keyCode: 53) else { return false }
+        NSApp.sendEvent(escape)
+        guard drag == nil, self.window === window, send(.leftMouseUp, at: rowCenter),
+              layout == .default, commits == 2, rows.values.allSatisfy({ !$0.isDragging && $0.dropEdge == nil }) else { return false }
+
+        let outside = NSPoint(x: -20, y: rowCenter.y)
+        guard send(.leftMouseDown, at: handleAtTop), send(.leftMouseDragged, at: rowCenter),
+              drag?.active == true, send(.leftMouseDragged, at: outside),
+              rows.values.allSatisfy({ $0.dropEdge == nil }), send(.leftMouseUp, at: outside) else { return false }
+        guard layout == .default, commits == 2, drag == nil else { return false }
+
+        let title = position(restored.titleLabel)
+        guard send(.leftMouseDown, at: handleAtTop), send(.leftMouseUp, at: handleAtTop),
+              layout == .default, commits == 2,
+              send(.leftMouseDown, at: title), send(.leftMouseUp, at: title),
+              layout.hidden == [.quota], commits == 3,
+              send(.leftMouseDown, at: title), send(.leftMouseUp, at: title) else { return false }
+        return layout == .default && commits == 4
     }
 
     @objc private func toggleVisible(_ sender: NSButton) {
         guard let id = tagToID[sender.tag] else { return }
         layout.setVisible(sender.state == .on, for: id)
+        layoutBeforeReset = nil
         refreshRowStates()
         onChange?(layout)
     }
 
     // 命名避开 NSResponder 的 moveUp:/moveDown:，否则 #selector 二义。
-    @objc private func moveRowUp(_ sender: NSButton) { move(idForTag(sender.tag), direction: .up, sender: sender) }
-    @objc private func moveRowDown(_ sender: NSButton) { move(idForTag(sender.tag), direction: .down, sender: sender) }
+    @objc private func moveRowUp(_ sender: NSButton) { move(tagToID[sender.tag], direction: .up) }
+    @objc private func moveRowDown(_ sender: NSButton) { move(tagToID[sender.tag], direction: .down) }
 
-    private func idForTag(_ tag: Int) -> PanelCardID? { tagToID[tag] }
-
-    private func move(_ id: PanelCardID?, direction: PanelCardMoveDirection, sender: NSButton) {
+    private func move(_ id: PanelCardID?, direction: PanelCardMoveDirection) {
         guard let id = id else { return }
         layout.move(id, direction: direction)
-        // 重排行后按 id 找到重建出的同名按钮恢复焦点（旧实例已离窗，不能做身份比较），
-        // 连续按上/下不需要重新点选。
+        layoutBeforeReset = nil
         rebuildRows()
-        if let row = rows[id], let window = row.up.window {
-            window.makeFirstResponder(direction == .up ? row.up : row.down)
+        if let row = rows[id] {
+            let sameDirection = direction == .up ? row.up : row.down
+            let opposite = direction == .up ? row.down : row.up
+            let next = sameDirection.isEnabled ? sameDirection : opposite
+            if next.window?.makeFirstResponder(next) == true { next.scrollToVisible(next.bounds) }
         }
         onChange?(layout)
     }
 
     @objc private func resetPressed() {
-        layout = .default
+        if let previous = layoutBeforeReset {
+            layout = previous
+            layoutBeforeReset = nil
+        } else {
+            guard layout != .default else { return }
+            layoutBeforeReset = layout
+            layout = .default
+        }
         rebuildRows()
         onChange?(layout)
     }

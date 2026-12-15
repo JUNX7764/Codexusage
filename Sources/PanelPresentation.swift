@@ -1,0 +1,134 @@
+import AppKit
+
+// 只转换本次显示的副本。真实账号与卡数始终由原来的数据模型和用卡校验决定。
+extension UsagePanelModel {
+    func hidingAccountNames() -> Self {
+        var display = self
+        let current = quotaAccounts.firstIndex(where: \.isCurrent)
+        let alias = current.map { "账号 \($0 + 1)" } ?? "当前账号"
+        if email != nil { display.email = alias }
+        for index in display.quotaAccounts.indices {
+            display.quotaAccounts[index].title = "账号 \(index + 1)"
+        }
+        if resetCards?.accountTitle != nil { display.resetCards?.accountTitle = alias }
+        display.resetCards?.useEnabled = false
+        return display
+    }
+
+    /// 同时有多个刷新错误时集中列出原因。每张卡仍直接保留旧数据时间和待核对的用卡警告。
+    var refreshFailures: [String] {
+        func errors(_ notices: [Notice]) -> [String] {
+            notices.filter { $0.level == .error }.map(\.text)
+        }
+        var rows = quotas.flatMap { quota in
+            errors(quota.notices).map { "\(quota.title) · \($0)" }
+        }
+        if rows.isEmpty { rows += errors(notices) }
+        rows += errors(resetCards?.notices ?? [])
+        rows += errors(tibo?.notices ?? [])
+        rows += errors(codexTokens.notices)
+        if let officialError { rows.append("账号用量 · \(officialError)") }
+        return rows
+    }
+
+    func summarizingFailures() -> Self {
+        var display = self
+        func compact(_ notices: [Notice]) -> [Notice] {
+            guard notices.contains(where: { $0.level == .error }) else { return notices }
+            var kept = notices.filter { $0.level != .error }
+            if !kept.contains(where: { $0.level == .warning && $0.text.contains("已过期") }) {
+                let suffix = notices.first(where: { $0.level == .error })?.text
+                    .components(separatedBy: " · 最后成功 ").dropFirst().first
+                kept.append(Notice(text: suffix.map { "未更新 · 最后成功 \($0)" } ?? "未更新", level: .warning))
+            }
+            return kept
+        }
+        display.quotas = quotas.map { value in
+            var copy = value
+            copy.notices = compact(value.notices)
+            return copy
+        }
+        for index in quotaAccounts.indices where quotaAccounts[index].isCurrent {
+            display.quotaAccounts[index].quotas = display.quotas
+        }
+        if let reset = resetCards { display.resetCards?.notices = compact(reset.notices) }
+        if let news = tibo { display.tibo?.notices = compact(news.notices) }
+        display.codexTokens.notices = compact(codexTokens.notices)
+        display.notices.removeAll { $0.level == .error }
+        if officialError != nil { display.officialError = "账号用量未更新" }
+        return display
+    }
+}
+
+/// 原生滚动视图的锚点随内容移动。仅存卡片标识和相对位置，不记录账号或视图。
+struct PanelReadingPosition {
+    let card: PanelCardID?
+    let distance: CGFloat
+    let scrollY: CGFloat
+
+    static func top(of view: NSView, in stack: NSStackView) -> CGFloat {
+        stack.isFlipped ? view.frame.minY - stack.bounds.minY : stack.bounds.maxY - view.frame.maxY
+    }
+
+    init(stack: NSStackView, cards: [PanelCardID: NSView], clip: NSClipView) {
+        // 这个面板的文档上沿锚定在 clip 顶部，向下滚动时 bounds.origin.y 为负。
+        let y = clip.bounds.minY
+        let first = cards.filter { Self.top(of: $0.value, in: stack) + $0.value.frame.height > -y }
+            .min { Self.top(of: $0.value, in: stack) < Self.top(of: $1.value, in: stack) }
+        scrollY = y
+        card = y >= -0.5 ? nil : first?.key
+        distance = first.map { Self.top(of: $0.value, in: stack) + y } ?? 0
+    }
+
+    func target(in stack: NSStackView, cards: [PanelCardID: NSView]) -> CGFloat {
+        guard let card, let view = cards[card] else { return scrollY }
+        let relative = -distance >= view.frame.height ? 8 : distance
+        return relative - Self.top(of: view, in: stack)
+    }
+}
+
+/// 手动刷新回执只比较同一账号、同一窗口且有效的两次读数。
+struct PanelRefreshResult: Equatable {
+    let text: String
+    let changedWindow: String?
+
+    static func comparing(_ before: [UsagePanelModel.Quota], _ after: UsagePanelModel) -> Self? {
+        guard after.quotaErrorLine == nil, after.refreshFailures.isEmpty,
+              before.map(\.title) == after.quotas.map(\.title), !before.isEmpty,
+              before.allSatisfy({ $0.resetPresentation?.phase != .elapsed }),
+              after.quotas.allSatisfy({ $0.notices.isEmpty && $0.remaining != nil &&
+                  $0.resetPresentation?.phase != .elapsed }) else { return nil }
+        let changes = zip(before, after.quotas).compactMap { old, new -> Self? in
+            guard let a = old.remaining, let b = new.remaining, a != b, old.notices.isEmpty else { return nil }
+            let title = new.title.replacingOccurrences(of: "窗口", with: "")
+            return Self(text: "\(title) \(a)% → \(b)%", changedWindow: new.title)
+        }
+        if changes.count == 1 { return changes[0] }
+        let same = changes.isEmpty && before.allSatisfy { $0.remaining != nil && $0.notices.isEmpty }
+        return Self(text: same ? "额度无变化" : "额度已更新", changedWindow: nil)
+    }
+}
+
+/// 用户主动操作才有局部过渡。布局先提交最终几何，避免浮窗在菜单栏下反复调整位置。
+enum PanelMotion {
+    static func reveal(_ view: NSView, duration: Double = 0.12) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, view.window != nil else { return }
+        view.wantsLayer = true
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.36
+        fade.toValue = 1.0
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        view.layer?.add(fade, forKey: "panel.reveal")
+    }
+    static func rotate(_ button: NSButton, expanding: Bool) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        button.wantsLayer = true
+        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+        rotation.fromValue = expanding ? Double.pi / 2 : -Double.pi / 2
+        rotation.toValue = 0
+        rotation.duration = 0.16
+        rotation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        button.layer?.add(rotation, forKey: "panel.disclosure")
+    }
+}
