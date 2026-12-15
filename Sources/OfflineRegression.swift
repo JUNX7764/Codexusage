@@ -176,6 +176,15 @@ enum CodexOfflineRegression {
             if case .success(let snapshot) = OfficialUsageReader.read(expected: expectedAuth, authPath: fakeHome.appendingPathComponent("auth.json").path, configuration: mockConfig) {
                 try expect(snapshot.lifetime == 42, "mock profile result wrong")
             } else { throw Failure(description: "mock profile failed") }
+            ProfileFixtureProtocol.body = Data(#"{"stats":{"lifetime_tokens":123,"daily_usage_buckets":[{"start_date":"2026-11-05","tokens":42},null,{"start_date":"2026-11-07","tokens":81}]}}"#.utf8)
+            if case .failure(.invalid) = OfficialUsageReader.read(expected: expectedAuth,
+                authPath: fakeHome.appendingPathComponent("auth.json").path, configuration: mockConfig) {} else {
+                throw Failure(description: "a malformed daily bucket was accepted as an empty or sparse chart")
+            }
+            try expect(OfficialUsageReader.parse(["summary": ["lifetimeTokens": 42], "dailyUsageBuckets": "bad"]) == nil,
+                       "a malformed app-server bucket list was treated as missing")
+            try expect(OfficialUsageReader.parse(["stats": ["lifetime_tokens": 42]])?.lifetime == 42,
+                       "a valid lifetime-only response requires no daily buckets")
             ProfileFixtureProtocol.status = 401
             if case .failure(.unauthorized) = OfficialUsageReader.read(expected: expectedAuth, authPath: fakeHome.appendingPathComponent("auth.json").path, configuration: mockConfig) {} else { throw Failure(description: "401 was not surfaced") }
             ProfileFixtureProtocol.status = 200; ProfileFixtureProtocol.body = Data(repeating: 120, count: 2 * 1024 * 1024 + 1)
@@ -492,6 +501,21 @@ enum CodexOfflineRegression {
             try expect(reverse.fiveHour?.usedPercent == 0, "valid zero-use value was rejected")
             try expect(reverse.sevenDay == nil && reverse.sevenDayError != nil, "invalid 7D was treated as zero")
             try expect(reverse.resetCredits == nil, "boolean reset-card count was accepted")
+            let mixed = Fetcher.parseUsage(["usage": ["limits": [
+                ["window": "5h", "used": 0, "limit": 100], NSNull(), "unknown",
+                ["window": "7d", "used": 35, "limit": 100, "reset_after_seconds": 300]
+            ] as [Any]]], now: now, email: nil)
+            try expect(mixed.error == nil && mixed.fiveHour?.usedPercent == 0 && mixed.sevenDay?.usedPercent == 35
+                       && QuotaHistoryAdapter.observation(mixed, requestStartedAt: now, observedAt: now)?.usedPercent == 35,
+                       "one malformed entry dropped valid quota windows or the 7d observation")
+            let mixedFormats = Fetcher.parseUsage([
+                "rate_limit": ["secondary_window": ["used_percent": 4, "limit_window_seconds": 604800]],
+                "limits": [NSNull(), ["window": "7d", "used": 70, "limit": 100]] as [Any]
+            ], now: now, email: nil)
+            try expect(mixedFormats.sevenDay?.usedPercent == 70 && mixedFormats.fiveHour == nil,
+                       "a malformed sibling prevented the current window from overriding its legacy value")
+            try expect(Fetcher.parseUsage(["limits": [NSNull(), false] as [Any]], now: now, email: nil).error != nil,
+                       "a list without valid quota windows was accepted")
             for badCount: Any in [Double(Int.max), 1e100, 1.5, true] {
                 let parsed = Fetcher.parseUsage(["rate_limit_reset_credits": ["available_count": badCount]],
                                                 now: now, email: nil)
