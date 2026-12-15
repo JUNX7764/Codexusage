@@ -958,8 +958,9 @@ enum Fetcher {
         }
         // 新格式：usage.limits[]，percentUsed = min(100, used/limit×100)（同 code 覆盖旧格式）
         let usageNode = (obj["usage"] as? [String: Any]) ?? obj
-        if let limits = usageNode["limits"] as? [[String: Any]] {
-            for e in limits {
+        // 每个窗口独立解析：列表里夹有 null 等非对象时，仍要采用其余有效窗口。
+        if let limits = usageNode["limits"] as? [Any] {
+            for case let e as [String: Any] in limits {
                 guard let code = e["window"] as? String, code == "5h" || code == "7d" else { continue }
                 if code == "5h" { sawFiveHourField = true } else { sawSevenDayField = true }
                 guard let used = CodexNumber.finite(e["used"]), used >= 0,
