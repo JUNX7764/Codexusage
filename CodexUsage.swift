@@ -4715,6 +4715,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     @objc private func confirmUpdate() {
         guard let confirmation = updateConfirmation else { return }
         updateConfirmation = nil
+        if !isPreviewMode { AnonymousStats.updateConfirmed() }
         onConfirmUpdate?(confirmation.tag, confirmation.notes)
         refreshPanelLayout()
     }
@@ -6724,6 +6725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             configureVisualPreview()
             return
         }
+        AnonymousStats.activeAtLaunch()
         // 开机自启默认开：无显式关闭记录且 LaunchAgent 缺失时自动安装（preview 不走此处）
         ensureLoginItemDefaultEnabled()
         rebuildMenu()
