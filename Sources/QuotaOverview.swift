@@ -5,6 +5,7 @@ enum QuotaPace {
     case fiveHour, sevenDay
 
     private var duration: TimeInterval { self == .fiveHour ? 18_000 : 604_800 }
+    var divisions: Int { self == .fiveHour ? 5 : 7 }
 
     /// 按完整窗口的标准速度折算余量。重置时间只影响进度差，不截断节余。
     func allowance(usedPercent: Double?) -> String? {
@@ -134,7 +135,7 @@ enum QuotaOverview {
                     item.quotas.append(.init(title: title, resetText: resetText(reset, now: now),
                         remaining: remaining, notices: [], pace: kind?.fraction(reset: reset, now: now, fresh: !stale),
                         resetPresentation: resetPresentation(reset, now: now, fresh: !stale),
-                        allowance: kind?.allowance(usedPercent: used)))
+                        allowance: kind?.allowance(usedPercent: used), kind: kind))
                 }
                 append("5 小时窗口", summary.used5h, summary.reset5h, .fiveHour)
                 append("7 天窗口", summary.used7d, summary.reset7d, .sevenDay)
