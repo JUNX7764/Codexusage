@@ -1,7 +1,7 @@
 import Foundation
 
 // Empty until a separately authorized endpoint is configured.
-let anonStatsEndpoint = ""
+let anonStatsEndpoint = "https://usage-telemetry.junx7764.workers.dev/event"
 
 enum AnonymousStats {
     private static let app = "codex"
