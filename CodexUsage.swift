@@ -2178,6 +2178,9 @@ enum PanelAccent: Equatable {
 }
 
 private enum PanelUI {
+    // 仅在同步构建视图时提供当前面板的材质。绘制和回调保存自己的副本，
+    // 避免预览、其他面板或菜单栏跟随一次样式切换改变配色。
+    @TaskLocal static var material = PanelMaterial.solid
     static let separatorHeight: CGFloat = 1
 
     static func stack(orientation: NSUserInterfaceLayoutOrientation = .vertical,
@@ -2216,7 +2219,7 @@ private enum PanelUI {
         label.font = monospacedDigits
             ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
             : NSFont.systemFont(ofSize: size, weight: weight)
-        label.textColor = color
+        label.textColor = material.foreground(color)
         label.maximumNumberOfLines = wrapping ? 0 : 1
         label.cell?.lineBreakMode = wrapping ? .byWordWrapping : .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -2228,7 +2231,7 @@ private enum PanelUI {
                        color: NSColor = .secondaryLabelColor) -> NSImageView {
         let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         let view = NSImageView(image: image ?? NSImage())
-        view.contentTintColor = color
+        view.contentTintColor = material.foreground(color)
         view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
         view.translatesAutoresizingMaskIntoConstraints = false
         view.setContentHuggingPriority(.required, for: .horizontal)
@@ -2293,6 +2296,7 @@ final class PanelSolidBackgroundView: NSView {
 }
 
 final class PanelActionButton: NSButton {
+    let material = PanelUI.material
     enum Style {
         case plain, prominent, subtleAccent
         /// 版本胶囊专用：常驻 6% 灰底、hover 12%（与 .plain 的 0/8% 区分，暗示可点击）。
@@ -2334,7 +2338,11 @@ final class PanelActionButton: NSButton {
                     ? NSColor.labelColor.withAlphaComponent(0.08)
                     : NSColor.clear).cgColor
             case .subtleAccent:
-                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
+                if material.on {
+                    material.action(self, over: activeHover)
+                } else {
+                    layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
+                }
             case .pillNeutral:
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (activeHover ? 0.12 : 0.06) : 0.03).cgColor
             }
@@ -2376,7 +2384,7 @@ final class PanelActionButton: NSButton {
 }
 
 private enum PanelSurface {
-    // 材质属于窗口外壳。数值与警告始终落在可读、稳定的底色上。
+    // 纯色及系统降低透明度时使用的底色。
     static let canvas = NSColor(name: nil) { appearance in
         NSColor(white: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0.115 : 0.952, alpha: 1)
     }
@@ -2459,6 +2467,7 @@ final class PanelComparisonStack: NSStackView {
 
 class PanelCardView: NSView {
     let contentStack = PanelUI.stack(spacing: 4)
+    let material = PanelUI.material
 
     init(padding: CGFloat = 12) {
         super.init(frame: .zero)
@@ -2467,6 +2476,12 @@ class PanelCardView: NSView {
         layer?.cornerRadius = 12
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
+        if material.on {
+            let surface = MaterialFace(material: material)
+            surface.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(surface)
+            PanelUI.pin(surface, to: self)
+        }
         addSubview(contentStack)
         NSLayoutConstraint.activate([
             contentStack.topAnchor.constraint(equalTo: topAnchor, constant: padding),
@@ -2481,7 +2496,7 @@ class PanelCardView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PanelSurface.fill.cgColor
+            layer?.backgroundColor = material.on ? NSColor.clear.cgColor : PanelSurface.fill.cgColor
             let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             layer?.borderColor = NSColor.labelColor.withAlphaComponent(contrast ? 0.34 : 0.085).cgColor
         }
@@ -2827,10 +2842,11 @@ final class QuotaWindowView: NSView {
                 let normalFont = reset.font
                 let color: NSColor = comparison.difference == 0 ? .labelColor
                     : comparison.difference > 0 ? RemainingColorTier.green.color() : PanelAccent.codex.color
+                let detailColor = PanelUI.material.foreground(color)
                 progress.onInteraction = { [weak reset] active in
                     guard let reset else { return }
                     reset.stringValue = active ? detail : normalText
-                    reset.textColor = active ? color : normalColor
+                    reset.textColor = active ? detailColor : normalColor
                     reset.font = active ? .monospacedDigitSystemFont(ofSize: 11, weight: .medium) : normalFont
                 }
             }
@@ -3060,7 +3076,7 @@ final class ResetCardSectionView: PanelCardView {
             button.layer?.cornerRadius = 6
             button.isBordered = false
             button.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-            button.contentTintColor = PanelAccent.codex.color
+            button.contentTintColor = material.accent
             button.heightAnchor.constraint(equalToConstant: 24).isActive = true
             button.widthAnchor.constraint(greaterThanOrEqualToConstant: 86).isActive = true
             button.isEnabled = model.useEnabled
@@ -3291,6 +3307,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 「添加账号…」是否进行中（浏览器登录尚未回调）
     var accountLoginActive: (() -> Bool)?
     private var updateConfirmation: (tag: String, notes: String)?
+    private weak var updateNotesScroll: NSScrollView?
     private var backgroundStyle: PanelBackgroundStyle = .solid
     private var workspaceObserver: NSObjectProtocol?
     var onUseReset: (() -> Void)?
@@ -3350,6 +3367,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private let contentController = NSViewController()
     private let effect = NSVisualEffectView()
     private let solid = PanelSolidBackgroundView()
+    private let materialVeil = MaterialVeil(frame: .zero)
     private let headerContainer = NSView()
     private let footerContainer = NSView()
     private let scrollView = NSScrollView()
@@ -3455,6 +3473,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         solid.layer?.cornerCurve = .continuous
         solid.layer?.masksToBounds = true
         container.addSubview(solid)
+        materialVeil.frame = container.bounds
+        materialVeil.autoresizingMask = [.width, .height]
+        container.addSubview(materialVeil)
 
         for view in [headerContainer, footerContainer] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -3530,7 +3551,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                let label = descendants(self.footerContainer).compactMap({ $0 as? NSTextField })
                 .first(where: { $0.identifier?.rawValue == "CodexRole.footer.updatedAt" && $0.stringValue == result.text }) {
                 label.stringValue = current.quotaLastOKText.isEmpty ? "—" : "额度 \(current.quotaLastOKText) 更新"
-                label.textColor = .secondaryLabelColor
+                label.textColor = self.materialVeil.material.foreground(.secondaryLabelColor)
                 label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             }
         }
@@ -3627,7 +3648,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 metricNotePopover.performClose(nil)
                 metricNoteTarget = nil
             }
-            guard let replacement = make() else { return false }
+            guard let replacement = PanelUI.$material.withValue(materialVeil.material, operation: make) else { return false }
             stack.removeArrangedSubview(oldView)
             oldView.removeFromSuperview()
             stack.insertArrangedSubview(replacement, at: index)
@@ -3707,6 +3728,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func installChrome(model: UsagePanelModel) {
+        PanelUI.$material.withValue(materialVeil.material) { buildChrome(model: model) }
+    }
+
+    private func buildChrome(model: UsagePanelModel) {
         let focused = contentController.view.window?.firstResponder as? NSView
         let id = focused?.identifier
         defer {
@@ -3755,6 +3780,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func rebuildContent() {
+        PanelUI.$material.withValue(materialVeil.material) { buildContent() }
+    }
+
+    private func buildContent() {
         guard let raw = model else { return }
         let model = presentation(raw)
         displayedFailures = raw.refreshFailures
@@ -3785,7 +3814,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 current = view.superview
             }
         }
-        installChrome(model: model)
+        buildChrome(model: model)
         renderedCards.removeAll()
         for row in stack.arrangedSubviews {
             stack.removeArrangedSubview(row)
@@ -4625,6 +4654,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         text.textStorage?.setAttributedString(styledNotes)
         let notesScroll = NSScrollView()
+        updateNotesScroll = notesScroll
         notesScroll.translatesAutoresizingMaskIntoConstraints = false
         notesScroll.drawsBackground = false; notesScroll.hasVerticalScroller = true
         notesScroll.autohidesScrollers = true; notesScroll.documentView = text
@@ -4671,17 +4701,56 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     func verifyBackgroundForPreview() -> Bool {
+        guard isPreviewMode, isOpen, let initial = model else { return false }
         let original = backgroundStyle
-        defer { backgroundStyle = original; applyBackgroundStyle() }
-        // Preview mode never persists the selected value.
-        for style in PanelBackgroundStyle.allCases {
-            if style == .liquidGlass && !Self.supportsLiquidGlass { continue }
-            let item = NSMenuItem(); item.representedObject = style.rawValue
+        defer {
+            update(model: initial)
+            backgroundStyle = original
+            applyBackgroundStyle()
+        }
+        let sizes = renderedCards.mapValues { $0.frame.size }
+        scroll(to: -36)
+        let offset = scrollView.contentView.bounds.minY
+        func matches(_ expected: PanelMaterial) -> Bool {
+            contentController.view.layoutSubtreeIfNeeded()
+            guard PanelUI.material == .solid,
+                  materialVeil.material == expected, materialVeil.isHidden == !expected.on,
+                  solid.isHidden == expected.on, effect.isHidden == (expected.style != .classicMaterial),
+                  renderedCards.mapValues({ $0.frame.size }) == sizes,
+                  abs(scrollView.contentView.bounds.minY - offset) < 1,
+                  let refresh = descendants(footerContainer).compactMap({ $0 as? PanelActionButton })
+                    .first(where: { $0.identifier?.rawValue == "CodexRole.footer.refresh" }),
+                  refresh.material == expected else { return false }
+            for view in renderedCards.values {
+                guard let card = view as? PanelCardView, card.material == expected else { return false }
+                let faces = card.subviews.compactMap { $0 as? MaterialFace }
+                guard faces.count == (expected.on ? 1 : 0) else { return false }
+                if let face = faces.first {
+                    guard face.material == expected, face.frame == card.bounds,
+                          face.hitTest(NSPoint(x: 10, y: 10)) == nil else { return false }
+                    if #available(macOS 26.0, *) {
+                        guard face.subviews.contains(where: { $0 is NSGlassEffectView }) == expected.liquid else { return false }
+                    }
+                }
+            }
+            return true
+        }
+        let workspace = NSWorkspace.shared
+        for style in PanelBackgroundStyle.allCases + [.solid] {
+            guard let item = makeBackgroundStyleMenu().items.first(where: { $0.representedObject as? String == style.rawValue }) else { return false }
+            if !item.isEnabled { continue }
             selectBackgroundStyle(item)
-            let expected = style.effective(liquidSupported: Self.supportsLiquidGlass,
-                reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
-            guard backgroundStyle == style, solid.isHidden == (expected != .solid),
-                  effect.isHidden == (expected != .classicMaterial) else { return false }
+            let effective = style.effective(liquidSupported: Self.supportsLiquidGlass,
+                reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency)
+            let expected = PanelMaterial(style: effective, strong: workspace.accessibilityDisplayShouldIncreaseContrast)
+            guard backgroundStyle == style, matches(expected) else { return false }
+            // 增量刷新会单独替换额度卡和页脚，不能退回默认纯色。
+            var changed = initial
+            changed.quotaLastOKText = "08:15"
+            if !changed.quotas.isEmpty { changed.quotas[0].remaining = 52 }
+            update(model: changed)
+            guard matches(expected) else { return false }
+            update(model: initial)
         }
         return true
     }
@@ -4706,9 +4775,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard let notes = findTextScroll(stack), let document = notes.documentView,
               document.frame.height > notes.contentView.bounds.height else { return false }
         notes.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - notes.contentView.bounds.height))
-        guard notes.contentView.bounds.origin.y > 0 else { return false }
+        let notesY = notes.contentView.bounds.minY
+        guard notesY > 0 else { return false }
         if let model = model { update(model: model) }
-        guard notes.contentView.bounds.origin.y > 0 else { return false }
+        let original = backgroundStyle
+        backgroundStyle = original == .solid ? .classicMaterial : .solid
+        applyBackgroundStyle()
+        guard let activeNotes = findTextScroll(stack), abs(activeNotes.contentView.bounds.minY - notesY) < 1 else { return false }
+        backgroundStyle = original
+        applyBackgroundStyle()
         popoverDidClose(Notification(name: NSPopover.didCloseNotification))
         return updateConfirmation == nil && calls.count == 1
     }
@@ -4843,6 +4918,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
         solid.isHidden = effective != .solid
         effect.isHidden = effective != .classicMaterial
+        let material = PanelMaterial(style: effective, strong: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        let changed = material != materialVeil.material
+        materialVeil.apply(material)
+        guard changed, isOpen else { return }
+        // 切换材质留在当前页，保留卡片设置和长更新说明各自的滚动位置。
+        let pageY = showingCardSettings || updateConfirmation != nil ? scrollView.contentView.bounds.minY : nil
+        let notesOrigin = updateNotesScroll?.contentView.bounds.origin
+        refreshPanelLayout()
+        if let pageY { scroll(to: pageY) }
+        if let notesOrigin, let notes = updateNotesScroll {
+            notes.contentView.scroll(to: notesOrigin)
+            notes.reflectScrolledClipView(notes.contentView)
+        }
     }
     private func makeBackgroundStyleMenu() -> NSMenu {
         let menu = NSMenu(); menu.autoenablesItems = false
@@ -5215,7 +5303,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let subtle = style == .subtleAccent
         let textColor: NSColor = prominent
             ? Self.prominentTextColor
-            : (subtle ? PanelAccent.codex.color : .labelColor)
+            : (subtle ? button.material.accent : .labelColor)
         button.attributedTitle = NSAttributedString(string: title, attributes: [
             .font: NSFont.systemFont(ofSize: 12, weight: prominent ? .semibold : (subtle ? .medium : .regular)),
             .foregroundColor: textColor
@@ -5225,7 +5313,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         (button.cell as? NSButtonCell)?.highlightsBy = []
         button.cell?.wraps = true
         button.cell?.lineBreakMode = .byWordWrapping
-        // subtleAccent 目前仅 footer 刷新 pill 使用，由调用方以相等约束定高（28）
+        // 刷新和错误摘要由调用方定高。
         if style != .subtleAccent {
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: style == .plain ? 26 : 30).isActive = true
         }
@@ -6385,13 +6473,13 @@ private final class PanelFooterView: NSView {
         refresh.cell?.wraps = false
         let refreshText = "刷新"
         refresh.isEnabled = !model.refreshInFlight
-        refresh.attributedTitle = Self.refreshAttributedTitle(refreshText, appearance: refresh.effectiveAppearance)
+        refresh.attributedTitle = Self.refreshAttributedTitle(refreshText, button: refresh)
         // 合成标题以附件符开头，VoiceOver 读不出语义；显式给纯文本标签
         refresh.setAccessibilityLabel(refreshText)
         // 附件图标按当前 appearance 预着色，外观切换时重生成（动态色对附件渲染不稳定）
         refresh.appearanceChangeHandler = { [weak refresh] in
             guard let refresh = refresh else { return }
-            refresh.attributedTitle = Self.refreshAttributedTitle(refreshText, appearance: refresh.effectiveAppearance)
+            refresh.attributedTitle = Self.refreshAttributedTitle(refreshText, button: refresh)
         }
         // 预留刷新中状态的宽度，避免请求开始时挤动时间和版本。
         NSLayoutConstraint.activate([
@@ -6442,9 +6530,13 @@ private final class PanelFooterView: NSView {
     /// arrow.clockwise（pointSize 11、medium）经 NSTextAttachment 合入，附件 bounds 按
     /// capHeight 光学垂直居中；icon 经 palette 预着色 accent，与文字间距用空格 + kern 微调
     /// 约 4pt；合成串不留尾部空格。文字 12pt medium accent 色。
-    private static func refreshAttributedTitle(_ text: String, appearance: NSAppearance) -> NSAttributedString {
+    private static func refreshAttributedTitle(_ text: String, button: PanelActionButton) -> NSAttributedString {
         let font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        let accent = resolveAccent(for: appearance)
+        let color = button.material.accent
+        var accent = color
+        button.effectiveAppearance.performAsCurrentDrawingAppearance {
+            accent = NSColor(cgColor: color.cgColor) ?? color
+        }
         let symbol = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [accent]))
@@ -6461,15 +6553,6 @@ private final class PanelFooterView: NSView {
         return title
     }
 
-    /// 把动态 accent 色按指定 appearance 解析成具体色（NSColor 无 resolvedColor(with:)，
-    /// 借 performAsCurrentDrawingAppearance 内取 cgColor 完成解析）
-    private static func resolveAccent(for appearance: NSAppearance) -> NSColor {
-        var resolved = PanelAccent.codex.color
-        appearance.performAsCurrentDrawingAppearance {
-            resolved = NSColor(cgColor: PanelAccent.codex.color.cgColor) ?? resolved
-        }
-        return resolved
-    }
 }
 
 

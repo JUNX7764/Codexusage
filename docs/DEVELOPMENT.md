@@ -54,6 +54,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-dark --visual-preview-events
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=classicMaterial --visual-preview-confirm-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-polish-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-summary-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-card-settings-test
@@ -194,4 +197,8 @@ scripts/release.sh vX.Y.Z   # 具体版本号发布前确定，只发正式版
 - 2026-11-10：全仓审查后复验——构建、签名验证和离线自检通过；34 项脚本测试全部通过（移除了本应用不存在的 `--peak-test` 死测试后无跳过项）；三个 Shell 脚本语法检查通过。
 - 尚无证据表明所有版本都在 macOS 13、14、15 或干净用户环境完成实机验收。部署目标为 macOS 13 不等同于完成兼容性验证。
 
-面板背景使用 macOS 26+ SDK 构建，运行目标仍为 macOS 13+。旧系统的液态玻璃选择降级为经典毛玻璃；系统降低透明度时暂时显示纯色。更新说明来自选中的可安装 Release，确认后才启动更新。
+面板背景使用 macOS 26+ SDK 构建，运行目标仍为 macOS 13+。`Sources/PanelMaterial.swift` 处理背景渐变、卡片材质与文字配色。液态玻璃在卡片底层使用系统标准玻璃，经典毛玻璃沿用弹窗模糊并减少透色。旧系统上的液态玻璃偏好回退为经典毛玻璃。系统降低透明度时临时使用纯色，不覆盖已选样式。
+
+`--visual-preview-background=` 支持 `solid`、`liquidGlass` 和 `classicMaterial`。`--visual-preview-background-test` 通过菜单切换样式并模拟局部更新，检查卡片尺寸、材质、鼠标穿透、页脚和滚动位置。使用真实窗口预览比较深浅色和不同底色，内容视图缓存不包含完整的系统合成效果。
+
+更新说明来自选中的可安装 Release，确认后才启动更新。`--visual-preview-confirm-test` 也检查切换材质时长说明的滚动位置。

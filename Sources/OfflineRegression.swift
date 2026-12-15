@@ -98,6 +98,54 @@ enum CodexOfflineRegression {
         if !value() { throw Failure(description: message) }
     }
 
+    private static func verifyPanelMaterials() throws {
+        try expect(PanelBackgroundStyle.parse(nil) == .solid && PanelBackgroundStyle.parse("bad") == .solid,
+                   "background default")
+        let fallback: [(PanelBackgroundStyle, PanelBackgroundStyle)] = [
+            (.solid, .solid), (.classicMaterial, .classicMaterial), (.liquidGlass, .classicMaterial)
+        ]
+        for (style, legacy) in fallback {
+            try expect(PanelBackgroundStyle.parse(style.rawValue) == style, "background preference round-trip")
+            for supported in [false, true] {
+                let normal = style.effective(liquidSupported: supported, reduceTransparency: false)
+                let reduced = style.effective(liquidSupported: supported, reduceTransparency: true)
+                try expect(normal == (supported ? style : legacy) && reduced == .solid,
+                           "incorrect fallback for \(style), liquid support \(supported)")
+            }
+        }
+
+        // 复用同一块背景，覆盖只改变对比度、退回纯色和重新开启材质。
+        let veil = MaterialVeil(frame: NSRect(x: 0, y: 0, width: 330, height: 480))
+        let solid = PanelMaterial.solid
+        try expect(!solid.on && solid.foreground(.secondaryLabelColor) == .secondaryLabelColor
+                   && solid.accent == PanelAccent.codex.color, "solid panel must preserve its original palette")
+        for style in [PanelBackgroundStyle.classicMaterial, .liquidGlass] {
+            let standard = PanelMaterial(style: style, strong: false)
+            let strong = PanelMaterial(style: style, strong: true)
+            try expect(strong.foreground(.secondaryLabelColor) == .labelColor,
+                       "high contrast left secondary text muted for \(style)")
+            // 同一对动态色须随绘制外观切换，浅色下主文字更暗，深色下主文字更亮。
+            let primary = standard.foreground(.labelColor)
+            let secondary = standard.foreground(.secondaryLabelColor)
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                var ordered = false
+                NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                    guard let p = primary.usingColorSpace(.sRGB)?.brightnessComponent,
+                          let s = secondary.usingColorSpace(.sRGB)?.brightnessComponent else { return }
+                    ordered = name == .aqua ? p < s : p > s
+                }
+                try expect(ordered, "incorrect label hierarchy for \(style), \(name.rawValue)")
+            }
+            for material in [standard, strong, solid, standard, solid] {
+                veil.apply(material)
+                try expect(veil.material == material && veil.isHidden == (material.style == .solid),
+                           "stale background after switching to \(material)")
+                try expect(veil.hitTest(NSPoint(x: 30, y: 30)) == nil, "background intercepted a click")
+                try expect(material.foreground(.systemRed) == .systemRed, "material changed an error color")
+            }
+        }
+    }
+
     static func run() -> Int32 {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("CodexUsage-self-test-\(UUID().uuidString)", isDirectory: true)
@@ -1634,9 +1682,7 @@ enum CodexOfflineRegression {
             var notedRelease = completeRelease; notedRelease["body"] = "测试说明"
             let selected = UpdateCheck.latestDownloadableRelease(in: [emptyRelease, notedRelease])
             try expect(selected?.tag == "v1.0.8" && selected?.notes == "测试说明", "notes must match downloadable release")
-            try expect(PanelBackgroundStyle.parse(nil) == .solid && PanelBackgroundStyle.parse("bad") == .solid, "background default")
-            try expect(PanelBackgroundStyle.liquidGlass.effective(liquidSupported: false, reduceTransparency: false) == .classicMaterial, "legacy glass fallback")
-            try expect(PanelBackgroundStyle.liquidGlass.effective(liquidSupported: true, reduceTransparency: true) == .solid, "reduced transparency fallback")
+            try verifyPanelMaterials()
 
             // 第三方链接白名单：仅 http/https 允许打开
             try expect(Fmt.webURL("https://x.com/a") != nil && Fmt.webURL("http://aihot.news") != nil,
