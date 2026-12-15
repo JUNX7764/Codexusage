@@ -60,6 +60,7 @@ enum ExternalTokenScanner {
     }
     struct State: Codable, Equatable {
         var files: [String: FileState] = [:]
+        var fileTimeZone: String?
         var hermes: HermesState?
         // root/Hermes 最近一次成功观测时间：来源消失后在 31 天保留窗内报 failed（沿用缓存值），
         // 超窗视为已移除（absent），卸载来源不再永久失败
@@ -101,18 +102,7 @@ enum ExternalTokenScanner {
     // 只关心近 30 天窗口，日聚合保留 31 天余量
     private static let retainSeconds: TimeInterval = 31 * 86400
 
-    static var dayFmt: DateFormatter {
-        let key = "CodexUsage.ExternalTokenScanner.dayFmt"
-        let dict = Thread.current.threadDictionary
-        if let cached = dict[key] as? DateFormatter { return cached }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.timeZone = .autoupdatingCurrent
-        f.dateFormat = "yyyy-MM-dd"   // 本地时区，与 TokenScanner 口径一致
-        dict[key] = f
-        return f
-    }
+    static var dayFmt: DateFormatter { LocalScanDay.formatter(in: .current) }
 
     private static func fingerprint(at path: String) -> FileFingerprint? {
         var st = stat()
@@ -148,7 +138,8 @@ enum ExternalTokenScanner {
                      now: Date = Date(),
                      hermesFailAfterRows: Int? = nil,
                      legacyStatePath: String? = nil,
-                     nowledgeSource: NowledgeUsageReader.Source? = nil) -> Result {
+                     nowledgeSource: NowledgeUsageReader.Source? = nil,
+                     timeZone: TimeZone = .current) -> Result {
         lock.lock(); defer { lock.unlock() }
         var pathCache: [String: String] = [:]
         let legacyPath = legacyStatePath ?? (statePath == defaultStatePath ? statePath.replacingOccurrences(of: "-v6.json", with: "-v5.json") : nil)
@@ -187,12 +178,15 @@ enum ExternalTokenScanner {
             }
         }
         let original = st
-        if usedLegacy {
-            // 文件来源可重扫；Hermes 累计基线及按日差分不可重建，完整保留。
+        // 仅重建可重放的 JSONL。Hermes 累计基线和历史差分不可重建；Nowledge 自行校验时区。
+        if let zone = st.fileTimeZone, zone != timeZone.identifier {
+            st.files.removeAll()
+        } else if usedLegacy || st.fileTimeZone == nil {
             for key in st.files.keys {
                 st.files[key]?.device = nil; st.files[key]?.inode = nil; st.files[key]?.boundary = nil
             }
         }
+        st.fileTimeZone = timeZone.identifier
         // Collapse old aliases before aggregation; keep the most advanced snapshot.
         var canonicalFiles: [String: FileState] = [:]
         for (path, entry) in st.files {
@@ -200,9 +194,9 @@ enum ExternalTokenScanner {
             if canonicalFiles[key] == nil || entry.offset > canonicalFiles[key]!.offset { canonicalFiles[key] = entry }
         }
         st.files = canonicalFiles
-        let df = dayFmt
+        let df = LocalScanDay.formatter(in: timeZone)
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
+        calendar.timeZone = timeZone
         let cutoff = calendar.date(byAdding: .day, value: -31, to: now) ?? now.addingTimeInterval(-retainSeconds)
         let cutoffKey = df.string(from: cutoff)
         let maxKeepKey = df.string(from: calendar.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400))
@@ -218,11 +212,11 @@ enum ExternalTokenScanner {
             st.hermes = hermes
         }
         let files = scanFiles(roots: roots, now: now, cutoff: cutoff, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
-                              pathCache: &pathCache, into: &st)
+                              formatter: df, pathCache: &pathCache, into: &st)
         var hermesOK: Bool?   // nil = 未安装（state.db 不存在），不算失败
         if let db = hermesDB, FileManager.default.fileExists(atPath: db) {
             hermesOK = scanHermes(path: db, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
-                                  into: &st, failAfterRows: hermesFailAfterRows)
+                                  formatter: df, into: &st, failAfterRows: hermesFailAfterRows)
         }
         var nowledgeStatus: UsageSourceStatus = .absent
         var nowledge: NowledgeUsageReader.State?
@@ -232,7 +226,7 @@ enum ExternalTokenScanner {
             if nowledgeStatus != .failed || nowledge != nil { st.nowledge = nowledge }
         }
         // 按本次允许读取的快照统计，不能直接纳入磁盘上的旧账本缓存。
-        var r = buckets(st, now: now, nowledge: nowledge)
+        var r = buckets(st, now: now, formatter: df, nowledge: nowledge)
         // File cache already stores contributions by path; derive tool totals without
         // rescanning or splitting pre-existing aggregate totals by guesswork.
         let sourceNames = ["Proma", "Proma", "Claude Code"]
@@ -244,7 +238,7 @@ enum ExternalTokenScanner {
             parts[name, default: State()].files[path] = state
         }
         for (name, part) in parts {
-            let values = buckets(part, now: now)
+            let values = buckets(part, now: now, formatter: df)
             r.tools[name] = [values.today, values.seven, values.thirty]
         }
         var anyRootReadable = false
@@ -281,7 +275,7 @@ enum ExternalTokenScanner {
         }
         if let hermes = st.hermes {
             var part = State(); part.hermes = hermes
-            let values = buckets(part, now: now)
+            let values = buckets(part, now: now, formatter: df)
             r.tools["Hermes"] = [values.today, values.seven, values.thirty]
         }
         if hermesOK == true {
@@ -295,7 +289,7 @@ enum ExternalTokenScanner {
             : (hermesDB != nil && (st.knownHermes ?? .distantPast) >= cutoff ? .failed : .absent))
         if nowledgeSource != nil { r.sourceStatus[NowledgeUsageReader.name] = nowledgeStatus }
         if let nowledge {
-            let values = buckets(State(), now: now, nowledge: nowledge)
+            let values = buckets(State(), now: now, formatter: df, nowledge: nowledge)
             r.tools[NowledgeUsageReader.name] = [values.today, values.seven, values.thirty]
             r.nowledgeSampleDay = nowledge.sampleDay
         }
@@ -366,7 +360,7 @@ enum ExternalTokenScanner {
     /// 已被删除的文件从状态中剔除（枚举失败的 root 不动，避免目录临时不可用时误清）。
     /// 返回 (已安装 root 数, 成功枚举 root 数)：目录不存在 = 未安装，不计入失败面。
     private static func scanFiles(roots: [String], now: Date, cutoff: Date, cutoffKey: String, maxKeepKey: String,
-                                  pathCache: inout [String: String],
+                                  formatter: DateFormatter, pathCache: inout [String: String],
                                   into st: inout State) -> (installed: Int, enumerated: Int, status: [String: UsageSourceStatus]) {
         var seen = Set<String>()
         var enumedRoots: [String] = []
@@ -480,7 +474,7 @@ enum ExternalTokenScanner {
                         var start = chunk.startIndex
                         while let nl = chunk[start...].firstIndex(of: 10) {
                             pending.append(contentsOf: chunk[start..<nl])
-                            parseLine(pending, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey, into: &fs)
+                            parseLine(pending, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey, formatter: formatter, into: &fs)
                             consumed += UInt64(pending.count) + 1
                             if pending.count > 512 * 1024 {
                                 pending = Data()
@@ -540,7 +534,8 @@ enum ExternalTokenScanner {
     }
 
     /// 解析单行字节：直接按 UTF-8 字节检索 `"usage"` 并喂给 JSONSerialization，免去 Data↔String 双重往返
-    static func parseLine(_ data: Data, cutoffKey: String, maxKeepKey: String? = nil, into st: inout FileState) {
+    static func parseLine(_ data: Data, cutoffKey: String, maxKeepKey: String? = nil,
+                          formatter: DateFormatter = dayFmt, into st: inout FileState) {
         guard data.range(of: usageNeedle) != nil,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }
@@ -573,7 +568,7 @@ enum ExternalTokenScanner {
         var output: Double = 0
         if let v = CodexNumber.finite(usage["output_tokens"]) { output = max(0, v) }
         else if let v = CodexNumber.finite(usage["output"]) { output = max(0, v) }
-        let dayKey = dayFmt.string(from: t)
+        let dayKey = formatter.string(from: t)
         if dayKey >= cutoffKey && (maxKeepKey == nil || dayKey <= maxKeepKey!) {
             var day = st.days[dayKey].flatMap { $0.count == 2 ? $0 : nil } ?? [0, 0]
             day[0] += input
@@ -600,7 +595,7 @@ enum ExternalTokenScanner {
     /// delta 按 last_seen 归日；计数变小说明上游重置，rebase 不倒扣。
     /// 返回是否成功读取（库文件不存在由调用方先行排除，不算失败）。
     private static func scanHermes(path: String, cutoffKey: String, maxKeepKey: String,
-                                   into st: inout State, failAfterRows: Int?) -> Bool {
+                                   formatter df: DateFormatter, into st: inout State, failAfterRows: Int?) -> Bool {
         let sql = """
             SELECT session_id, model, billing_provider, billing_base_url, billing_mode, task,
                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, last_seen
@@ -630,7 +625,6 @@ enum ExternalTokenScanner {
         var hs = st.hermes ?? HermesState()
         var alive = Set<String>()
         var rowsRead = 0
-        let df = dayFmt
         var stepResult = sqlite3_step(stmt)
         while stepResult == SQLITE_ROW {
             defer {
@@ -681,11 +675,11 @@ enum ExternalTokenScanner {
     }
 
     /// 按日聚合 → 今日/近7天/近30天（含今天共 7/30 个日历日，与 TokenScanner 一致）
-    private static func buckets(_ st: State, now: Date, nowledge: NowledgeUsageReader.State? = nil) -> Result {
-        let df = dayFmt
+    private static func buckets(_ st: State, now: Date, formatter df: DateFormatter,
+                                nowledge: NowledgeUsageReader.State? = nil) -> Result {
         let todayKey = df.string(from: now)
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
+        calendar.timeZone = df.timeZone
         let d7Key = df.string(from: calendar.date(byAdding: .day, value: -6, to: now) ?? now.addingTimeInterval(-6 * 86400))
         let d30Key = df.string(from: calendar.date(byAdding: .day, value: -29, to: now) ?? now.addingTimeInterval(-29 * 86400))
         var allDays: [String: [Double]] = [:]
