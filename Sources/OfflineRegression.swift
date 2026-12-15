@@ -2278,13 +2278,33 @@ enum CodexOfflineRegression {
                 live.sevenDay = QuotaWindow(usedPercent: 90, reset: nil)
                 let rows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: store.all,
                                                      summaries: [accountC.key: AccountSummary(summaryQuota, now: now)],
-                                                     active: .cli, live: AccountSummary(current: live))
+                                                     active: .cli, live: AccountSummary(current: live), now: now)
                 try expect(rows.map(\.title) == ["a@example.invalid", "c@example.invalid"]
                            && rows[0].tag == "CLI" && rows[0].isCurrent && rows[0].remaining5h == 90 && rows[0].remaining7d == 10
                            && rows[0].status == .ok, "Codex CLI row must come first with the panel's live values")
                 try expect(rows[1].source == .managed(accountC.key) && rows[1].tag == nil && !rows[1].isCurrent
                            && rows[1].remaining5h == 12 && rows[1].remaining7d == 45 && rows[1].status == .ok,
                        "managed row must show its background summary")
+                // 菜单打开时，对每个窗口分别判断是否已到重置时间，不能把上一轮报成当前余量。
+                var resetting = live
+                resetting.fiveHour?.reset = now
+                resetting.sevenDay = QuotaWindow(usedPercent: 100, reset: now + 60)
+                var background = summaryQuota
+                background.sevenDay?.reset = now - 1
+                let resetRows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountC],
+                    summaries: [accountC.key: AccountSummary(background, now: now - 10)],
+                    active: .cli, live: AccountSummary(current: resetting), now: now)
+                for (row, expected) in zip(resetRows, ["5h 待确认 · 7d 0%", "5h 12% · 7d 待确认"]) {
+                    try expect(AccountMenuLayout.plainSummary(row) == expected
+                               && AccountMenuLayout.summary(row, highlighted: false).string == expected
+                               && AccountMenuLayout.summary(row, highlighted: true).string == expected,
+                               "account switcher displayed an expired percentage or hid a valid window")
+                }
+                try expect(resetRows[0].accessibilityTitle.contains("5 小时已到重置时间，等待确认")
+                           && resetRows[0].accessibilityTitle.contains("7 天剩余 0%")
+                           && !resetRows[1].accessibilityTitle.contains("45%")
+                           && resetRows[1].background?.reset7d == now - 1,
+                           "account switcher accessibility or background reset state was lost")
                 let overview = QuotaOverview.build(rows: rows, live: [], liveCount: 2, now: now)
                 try expect(overview.count == 2 && overview[0].cardsText == "重置卡 2 张"
                            && overview[1].cardsText == "重置卡 0 张"
@@ -2371,7 +2391,7 @@ enum CodexOfflineRegression {
                                "a stale window produced a marker")
                 }
                 let managedActive = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountC],
-                    summaries: ["cli": AccountSummary(summaryQuota, cliIdentity: identityA)], active: .managed(accountC.key), live: AccountSummary(current: live))
+                    summaries: ["cli": AccountSummary(summaryQuota, cliIdentity: identityA)], active: .managed(accountC.key), live: AccountSummary(current: live), now: now)
                 try expect(managedActive.map(\.title) == ["a@example.invalid", "c@example.invalid"]
                            && managedActive[0].isCurrent == false && managedActive[0].remaining7d == 45
                            && managedActive[1].isCurrent && managedActive[1].remaining5h == 90,
@@ -2467,6 +2487,12 @@ enum CodexOfflineRegression {
                            && freeRows[0].otherRemaining == 88 && AccountMenuLayout.plainSummary(freeRows[0]) == "30d 88%"
                            && freeRows[0].accessibilityTitle.contains("30d 剩余 88%"),
                            "account row must show the plan's own window")
+                freeSummaryQuota.otherWindow?.reset = now
+                let expiredFree = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [], summaries: [:],
+                    active: .cli, live: AccountSummary(freeSummaryQuota), now: now)[0]
+                try expect(AccountMenuLayout.plainSummary(expiredFree) == "30d 待确认"
+                           && expiredFree.accessibilityTitle.contains("30d 已到重置时间，等待确认"),
+                           "account switcher reported the previous 30d balance")
 
                 // 5) 托管账号 401 续期：轮换只写进托管存储，~/.codex/auth.json 夹具逐字节不变
                 let cliAuthPath = root.appendingPathComponent("switch-auth.json").path

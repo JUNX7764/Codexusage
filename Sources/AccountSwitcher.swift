@@ -339,6 +339,8 @@ struct AccountSummary: Equatable {
         cliIdentity = nil
         used5h = usage.fiveHourNotApplicable ? nil : usage.fiveHour?.usedPercent
         used7d = usage.sevenDay?.usedPercent
+        reset5h = usage.fiveHour?.reset
+        reset7d = usage.sevenDay?.reset
         otherWindow = usage.otherWindow
         failed = usage.quotaError != nil
     }
@@ -358,6 +360,31 @@ struct AccountRowModel: Equatable {
     var status: Status
     var background: AccountSummary?
     var duplicatesCurrentIdentity = false
+    var elapsed5h = false
+    var elapsed7d = false
+    var elapsedOther = false
+
+    /// 未提供的窗口不列出；已到重置时间的窗口保留位置，但不再报出上一轮的余量。
+    struct MenuWindow {
+        let label: String
+        let spokenPrefix: String
+        let remaining: Int?
+        var valueText: String { remaining.map { "\($0)%" } ?? "待确认" }
+    }
+
+    var menuWindows: [MenuWindow] {
+        var result: [MenuWindow] = []
+        if let remaining5h {
+            result.append(.init(label: "5h", spokenPrefix: "5 小时", remaining: elapsed5h ? nil : remaining5h))
+        }
+        if let remaining7d {
+            result.append(.init(label: "7d", spokenPrefix: "7 天", remaining: elapsed7d ? nil : remaining7d))
+        }
+        if let otherLabel, let otherRemaining {
+            result.append(.init(label: otherLabel, spokenPrefix: otherLabel + " ", remaining: elapsedOther ? nil : otherRemaining))
+        }
+        return result
+    }
 
     /// 完整的辅助功能描述（邮箱、来源、是否当前、额度），挂在菜单项的辅助功能帮助上
     var accessibilityTitle: String {
@@ -366,9 +393,10 @@ struct AccountRowModel: Equatable {
         if isCurrent { parts.append("当前显示") }
         switch status {
         case .ok:
-            if let remaining5h { parts.append("5 小时剩余 \(remaining5h)%") }
-            if let remaining7d { parts.append("7 天剩余 \(remaining7d)%") }
-            if let otherLabel, let otherRemaining { parts.append("\(otherLabel) 剩余 \(otherRemaining)%") }
+            for window in menuWindows {
+                let status = window.remaining == nil ? "已到重置时间，等待确认" : "剩余 " + window.valueText
+                parts.append(window.spokenPrefix + status)
+            }
         case .loading: parts.append("额度加载中")
         case .needsReauth: parts.append("需要重新登录")
         case .unavailable: parts.append("无额度数据")
@@ -384,7 +412,8 @@ enum AccountSwitcherRows {
     /// 但它正是当前显示的账号时必须保留——否则菜单里没有带勾选的行。
     /// `live` 是当前账号的面板实时值；非当前账号取 5 分钟摘要。
     static func build(cliSnapshot: CodexAuth.Snapshot?, cliUsesAPIKey: Bool, managed: [ManagedAccount],
-                      summaries: [String: AccountSummary], active: AccountSource, live: AccountSummary) -> [AccountRowModel] {
+                      summaries: [String: AccountSummary], active: AccountSource, live: AccountSummary,
+                      now: Date = Date()) -> [AccountRowModel] {
         let cliIdentity = CodexAuth.identity(cliSnapshot)
         let cached = summaries[AccountSource.cli.summaryKey]
         let matching = cliIdentity != nil && cached?.cliIdentity == cliIdentity ? cached : nil
@@ -420,6 +449,13 @@ enum AccountSwitcherRows {
                 otherRemaining: summary?.otherRemaining,
                 status: account.needsReauth ? .needsReauth : status(summary),
                 background: current || account.needsReauth ? nil : summary))
+        }
+        // 一次打开菜单用同一时刻判断各窗口，保留后台原始读数给额度面板显示重置状态。
+        for index in rows.indices where rows[index].status == .ok {
+            let summary = rows[index].isCurrent ? live : rows[index].background
+            rows[index].elapsed5h = summary?.reset5h.map { $0 <= now } == true
+            rows[index].elapsed7d = summary?.reset7d.map { $0 <= now } == true
+            rows[index].elapsedOther = summary?.otherWindow?.reset.map { $0 <= now } == true
         }
         // 同一邮箱可登录不同工作区。菜单、用量概览与用卡确认共用区分后的名称。
         let names = Dictionary(grouping: rows.indices, by: { rows[$0].title.lowercased() })
@@ -539,11 +575,12 @@ enum AccountMenuLayout {
             return NSAttributedString(string: plainSummary(row), attributes: attributes)
         }
         let result = NSMutableAttributedString()
-        for (index, window) in windows(row).enumerated() {
+        for (index, window) in row.menuWindows.enumerated() {
             if index > 0 { result.append(NSAttributedString(string: " · ", attributes: [.font: summaryFont, .foregroundColor: NSColor.tertiaryLabelColor])) }
-            result.append(NSAttributedString(string: window.0 + " ", attributes: attributes))
-            result.append(NSAttributedString(string: "\(window.1)%", attributes: [
-                .font: summaryFont, .foregroundColor: RemainingColorTier(remaining: window.1).color()]))
+            result.append(NSAttributedString(string: window.label + " ", attributes: attributes))
+            let color = window.remaining.map { RemainingColorTier(remaining: $0).color() } ?? .secondaryLabelColor
+            result.append(NSAttributedString(string: window.valueText, attributes: [
+                .font: summaryFont, .foregroundColor: color]))
         }
         if result.length == 0 { result.append(NSAttributedString(string: "—", attributes: attributes)) }
         return result
@@ -553,24 +590,13 @@ enum AccountMenuLayout {
     static func plainSummary(_ row: AccountRowModel) -> String {
         switch row.status {
         case .ok:
-            let parts = windows(row).map { "\($0.0) \($0.1)%" }
+            let parts = row.menuWindows.map { "\($0.label) \($0.valueText)" }
             return parts.isEmpty ? "—" : parts.joined(separator: " · ")
         case .loading: return "加载中…"
         case .needsReauth: return "需重新登录"
         case .unavailable: return "—"
         case .failed: return "查询失败"
         }
-    }
-
-    /// 该行适用的额度窗口（标签 + 剩余）：5 小时、7 天、套餐自有的其它时长
-    private static func windows(_ row: AccountRowModel) -> [(String, Int)] {
-        [row.remaining5h.map { ("5h", $0) }, row.remaining7d.map { ("7d", $0) }, otherWindow(row)].compactMap { $0 }
-    }
-
-    /// 套餐自有的窗口（标签 + 剩余），两个字段都齐才算
-    private static func otherWindow(_ row: AccountRowModel) -> (String, Int)? {
-        guard let label = row.otherLabel, let remaining = row.otherRemaining else { return nil }
-        return (label, remaining)
     }
 
     private static func tagWidth(_ row: AccountRowModel) -> CGFloat {
