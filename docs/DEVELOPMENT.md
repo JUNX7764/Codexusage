@@ -166,6 +166,12 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 `--visual-preview-polish-test` 验证页头热区、标题点击、快速刷新、失败详情、用卡警告、悬停脱敏及阅读位置。`--visual-preview-summary-test` 覆盖摘要与异常分支。`--visual-preview-events` 还检查日图固定基准、差值、缺失和刷新保留。
 
+在竖屏上，普通示例可能整页显示，导致阅读位置测试报 `PANEL_POLISH scroll fixture`。可用多账号和周期历史增加内容高度，再验证滚动和重新打开后的阅读位置。
+
+```bash
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-long --visual-preview-tools --visual-preview-quota-history=25 --visual-preview-quota-accounts --visual-preview-polish-test
+```
+
 账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号摘要由独立队列处理，最多同时查询两个，主刷新不等待它们。仅用于菜单的结果不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
 
 更新脚本接收已确认的 Release 标签和正在运行的应用路径，校验包身份、构建版本和实际安装版本后仅处理目标进程。离线脚本测试使用临时应用、伪造进程和网络命令，**不能替代真实安装环境中的更新、回滚和面板点击验收**。

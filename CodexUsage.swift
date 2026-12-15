@@ -1245,19 +1245,12 @@ enum RemainingColorTier: Equatable {
         }
     }
 
-    private static func rgb(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
-                green: CGFloat((hex >> 8) & 0xff) / 255,
-                blue: CGFloat(hex & 0xff) / 255,
-                alpha: 1)
-    }
-
-    private static let greenLight = rgb(0x3E8660)
-    private static let greenDark = rgb(0x96CDA7)
-    private static let orangeLight = rgb(0xB46539)
-    private static let orangeDark = rgb(0xE5A37D)
-    private static let redLight = rgb(0xC8404A)
-    private static let redDark = rgb(0xF08B94)
+    private static let greenLight = PanelVisuals.rgb(0x3E8660)
+    private static let greenDark = PanelVisuals.rgb(0x96CDA7)
+    private static let orangeLight = PanelVisuals.rgb(0xB46539)
+    private static let orangeDark = PanelVisuals.rgb(0xE5A37D)
+    private static let redLight = PanelVisuals.rgb(0xC8404A)
+    private static let redDark = PanelVisuals.rgb(0xF08B94)
 
     private static let greenDynamic = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? greenDark : greenLight
@@ -2132,21 +2125,14 @@ enum TokenModelList {
 enum PanelAccent: Equatable {
     case codex, external, response, cache
 
-    private static func rgb(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
-                green: CGFloat((hex >> 8) & 0xff) / 255,
-                blue: CGFloat(hex & 0xff) / 255,
-                alpha: 1)
-    }
-
-    private static let externalLight = rgb(0x2B6F9E)
-    private static let externalDark = rgb(0x86BDE8)
+    private static let externalLight = PanelVisuals.rgb(0x2B6F9E)
+    private static let externalDark = PanelVisuals.rgb(0x86BDE8)
     // 模型响应（柔青）/ 缓存命中（柔金）：取自既有柔彩色板家族，深浅色双态
     // dynamic provider 与 .external 同款实现模式；纯色不渐变
-    private static let responseLight = rgb(0x2F7D6D)
-    private static let responseDark = rgb(0x8FD0C4)
-    private static let cacheLight = rgb(0x997B2F)
-    private static let cacheDark = rgb(0xE0C284)
+    private static let responseLight = PanelVisuals.rgb(0x2F7D6D)
+    private static let responseDark = PanelVisuals.rgb(0x8FD0C4)
+    private static let cacheLight = PanelVisuals.rgb(0x997B2F)
+    private static let cacheDark = PanelVisuals.rgb(0xE0C284)
 
     private static let externalColor = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? externalDark : externalLight
@@ -2296,6 +2282,7 @@ final class PanelSolidBackgroundView: NSView {
 }
 
 final class PanelActionButton: NSButton {
+    static let refreshID = NSUserInterfaceItemIdentifier("CodexRole.footer.refresh")
     let material = PanelUI.material
     enum Style {
         case plain, prominent, subtleAccent
@@ -2337,12 +2324,10 @@ final class PanelActionButton: NSButton {
                 layer?.backgroundColor = (activeHover
                     ? NSColor.labelColor.withAlphaComponent(0.08)
                     : NSColor.clear).cgColor
+            case .subtleAccent where material.usesGlass:
+                material.styleAccentButton(self, highlighted: activeHover)
             case .subtleAccent:
-                if material.on {
-                    material.action(self, over: activeHover)
-                } else {
-                    layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
-                }
+                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
             case .pillNeutral:
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (activeHover ? 0.12 : 0.06) : 0.03).cgColor
             }
@@ -2473,10 +2458,10 @@ class PanelCardView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = PanelVisuals.cardCornerRadius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
-        if material.on {
+        if material.usesGlass {
             let surface = MaterialFace(material: material)
             surface.translatesAutoresizingMaskIntoConstraints = false
             addSubview(surface)
@@ -2496,7 +2481,7 @@ class PanelCardView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = material.on ? NSColor.clear.cgColor : PanelSurface.fill.cgColor
+            layer?.backgroundColor = material.usesGlass ? NSColor.clear.cgColor : PanelSurface.fill.cgColor
             let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
             layer?.borderColor = NSColor.labelColor.withAlphaComponent(contrast ? 0.34 : 0.085).cgColor
         }
@@ -2535,11 +2520,7 @@ struct SubscriptionBadge {
         }
     }
 
-    var color: NSColor {
-        NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-                green: CGFloat((rgb >> 8) & 255) / 255,
-                blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
+    var color: NSColor { PanelVisuals.rgb(rgb) }
 }
 
 /// 套餐徽标：layer 背景随当前绘制外观解析（与 PanelCardView 同款），深浅色切换即时响应
@@ -4714,22 +4695,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         func matches(_ expected: PanelMaterial) -> Bool {
             contentController.view.layoutSubtreeIfNeeded()
             guard PanelUI.material == .solid,
-                  materialVeil.material == expected, materialVeil.isHidden == !expected.on,
-                  solid.isHidden == expected.on, effect.isHidden == (expected.style != .classicMaterial),
+                  materialVeil.material == expected, materialVeil.isHidden == !expected.usesGlass,
+                  solid.isHidden == expected.usesGlass, effect.isHidden == (expected.style != .classicMaterial),
                   renderedCards.mapValues({ $0.frame.size }) == sizes,
                   abs(scrollView.contentView.bounds.minY - offset) < 1,
-                  let refresh = descendants(footerContainer).compactMap({ $0 as? PanelActionButton })
-                    .first(where: { $0.identifier?.rawValue == "CodexRole.footer.refresh" }),
-                  refresh.material == expected else { return false }
+                  footerRefreshButtonForPreview?.material == expected else { return false }
             for view in renderedCards.values {
                 guard let card = view as? PanelCardView, card.material == expected else { return false }
                 let faces = card.subviews.compactMap { $0 as? MaterialFace }
-                guard faces.count == (expected.on ? 1 : 0) else { return false }
+                guard faces.count == (expected.usesGlass ? 1 : 0) else { return false }
                 if let face = faces.first {
                     guard face.material == expected, face.frame == card.bounds,
                           face.hitTest(NSPoint(x: 10, y: 10)) == nil else { return false }
                     if #available(macOS 26.0, *) {
-                        guard face.subviews.contains(where: { $0 is NSGlassEffectView }) == expected.liquid else { return false }
+                        guard face.subviews.contains(where: { $0 is NSGlassEffectView }) == expected.isLiquid else { return false }
                     }
                 }
             }
@@ -4738,11 +4717,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let workspace = NSWorkspace.shared
         for style in PanelBackgroundStyle.allCases + [.solid] {
             guard let item = makeBackgroundStyleMenu().items.first(where: { $0.representedObject as? String == style.rawValue }) else { return false }
+            guard item.isEnabled == (style != .liquidGlass || Self.supportsLiquidGlass) else { return false }
             if !item.isEnabled { continue }
             selectBackgroundStyle(item)
             let effective = style.effective(liquidSupported: Self.supportsLiquidGlass,
                 reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency)
-            let expected = PanelMaterial(style: effective, strong: workspace.accessibilityDisplayShouldIncreaseContrast)
+            let expected = PanelMaterial(style: effective, increasedContrast: workspace.accessibilityDisplayShouldIncreaseContrast)
             guard backgroundStyle == style, matches(expected) else { return false }
             // 增量刷新会单独替换额度卡和页脚，不能退回默认纯色。
             var changed = initial
@@ -4766,13 +4746,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         confirmUpdate()
         guard calls == ["v99.0.0"], updateConfirmation == nil else { return false }
         showUpdateConfirmation(tag: "v99.0.0", notes: Array(repeating: "测试说明", count: 50).joined(separator: "\n"))
-        func findTextScroll(_ view: NSView) -> NSScrollView? {
-            if let scroll = view as? NSScrollView, scroll.documentView is NSTextView { return scroll }
-            for subview in view.subviews { if let found = findTextScroll(subview) { return found } }
-            return nil
-        }
         contentController.view.layoutSubtreeIfNeeded()
-        guard let notes = findTextScroll(stack), let document = notes.documentView,
+        guard let notes = updateNotesScroll, notes.isDescendant(of: stack), let document = notes.documentView as? NSTextView,
               document.frame.height > notes.contentView.bounds.height else { return false }
         notes.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - notes.contentView.bounds.height))
         let notesY = notes.contentView.bounds.minY
@@ -4781,7 +4756,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let original = backgroundStyle
         backgroundStyle = original == .solid ? .classicMaterial : .solid
         applyBackgroundStyle()
-        guard let activeNotes = findTextScroll(stack), abs(activeNotes.contentView.bounds.minY - notesY) < 1 else { return false }
+        guard let activeNotes = updateNotesScroll, activeNotes.isDescendant(of: stack),
+              activeNotes.documentView is NSTextView, abs(activeNotes.contentView.bounds.minY - notesY) < 1 else { return false }
         backgroundStyle = original
         applyBackgroundStyle()
         popoverDidClose(Notification(name: NSPopover.didCloseNotification))
@@ -4918,10 +4894,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
         solid.isHidden = effective != .solid
         effect.isHidden = effective != .classicMaterial
-        let material = PanelMaterial(style: effective, strong: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-        let changed = material != materialVeil.material
-        materialVeil.apply(material)
-        guard changed, isOpen else { return }
+        let material = PanelMaterial(style: effective, increasedContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        guard materialVeil.apply(material), isOpen else { return }
         // 切换材质留在当前页，保留卡片设置和长更新说明各自的滚动位置。
         let pageY = showingCardSettings || updateConfirmation != nil ? scrollView.contentView.bounds.minY : nil
         let notesOrigin = updateNotesScroll?.contentView.bounds.origin
@@ -5383,7 +5357,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard let start = before.last?.remaining, !before.isEmpty else { return false }
         next.refreshInFlight = true
         update(model: next)
-        let busy = descendants(footerContainer).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "CodexRole.footer.refresh" }
+        let busy = footerRefreshButtonForPreview
         guard busy?.isEnabled == false, busy?.title.contains("刷新中") == false else { print("PANEL_POLISH immediate busy"); return false }
         next.refreshInFlight = false
         next.quotas[before.count - 1].remaining = start - 1
@@ -5430,12 +5404,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let buttons = descendants(footerContainer).compactMap { $0 as? PanelActionButton }
         let versionID = NSUserInterfaceItemIdentifier("CodexRole.footer.version")
         let updatedAtID = NSUserInterfaceItemIdentifier("CodexRole.footer.updatedAt")
-        let refreshID = NSUserInterfaceItemIdentifier("CodexRole.footer.refresh")
         guard let version = buttons.first(where: { $0.identifier == versionID }) else { return false }
         guard version.target === self, version.action == #selector(requestUpdateCheck),
               version.toolTip?.contains("点击检查更新") == true else { return false }
         guard descendants(footerContainer).contains(where: { $0.identifier == updatedAtID }) else { return false }
-        guard let refresh = buttons.first(where: { $0.identifier == refreshID }) else { return false }
+        guard let refresh = buttons.first(where: { $0.identifier == PanelActionButton.refreshID }) else { return false }
         // onRefresh 是 AppDelegate 私有方法，编译期拿不到 #selector，用运行时字符串比对
         guard refresh.target === self, refresh.menuItem?.action == NSSelectorFromString("onRefresh"),
               refresh.isEnabled, refresh.keyEquivalent == "r",
@@ -5446,11 +5419,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }) else { return false }
         return true
     }
+    private var footerRefreshButtonForPreview: PanelActionButton? {
+        descendants(footerContainer).first { $0.identifier == PanelActionButton.refreshID } as? PanelActionButton
+    }
+
     /// events 测试用：读取刷新 pill 当前合成标题（含附件符前缀，用 contains 判定状态）。
     func footerRefreshTitleForPreview() -> String? {
         contentController.view.layoutSubtreeIfNeeded()
-        return descendants(footerContainer).compactMap { $0 as? PanelActionButton }
-            .first(where: { $0.identifier?.rawValue == "CodexRole.footer.refresh" })?.attributedTitle.string
+        return footerRefreshButtonForPreview?.attributedTitle.string
     }
     /// 截图辅助：展示原位卡片设置页（不参与事件断言）。
     func showCardSettingsForPreview() { showCardSettings() }
@@ -6468,7 +6444,7 @@ private final class PanelFooterView: NSView {
 
         // 刷新 pill：工厂产出 .subtleAccent 底后再加工；⌘R 已由 makeActionButton 透传
         let refresh = buttonFactory(model.refreshItem, .subtleAccent, nil)
-        refresh.identifier = NSUserInterfaceItemIdentifier("CodexRole.footer.refresh")
+        refresh.identifier = PanelActionButton.refreshID
         refresh.alignment = .center
         refresh.cell?.wraps = false
         let refreshText = "刷新"
