@@ -125,6 +125,7 @@ enum QuotaOverview {
             } else if row.status == .ok, let summary = row.background {
                 let stale = CodexFreshness.isStale(lastSuccess: summary.fetchedAt,
                     hasData: true, now: now, after: staleAfter)
+                item.plan = summary.planType
                 if stale {
                     item.statusText = "额度已过期"
                 } else if let count = summary.resetCredits, !pending(row.source) {

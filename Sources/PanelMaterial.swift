@@ -49,6 +49,15 @@ struct PanelMaterial: Equatable {
 /// 在面板两端增加中性色浓度，让没有卡片承托的页头和页脚不受桌面颜色干扰。
 final class MaterialVeil: NSView {
     private(set) var material = PanelMaterial.solid
+    var ember = false {
+        didSet {
+            if ember != oldValue {
+                updateEmberGlass()
+                updateColors()
+            }
+        }
+    }
+    private var continuousGlass: NSView?
     private let tint = CAGradientLayer()
 
     override init(frame: NSRect) {
@@ -68,9 +77,28 @@ final class MaterialVeil: NSView {
         guard self.material != material else { return false }
         self.material = material
         isHidden = !material.usesGlass
+        updateEmberGlass()
         updateColors()
         updateGeometry()
         return true
+    }
+
+    // 暖光明细没有单张卡片的 MaterialFace，液态玻璃在整个面板下只安装一次。
+    private func updateEmberGlass() {
+        guard #available(macOS 26.0, *), ember, material.isLiquid, let parent = superview else {
+            continuousGlass?.removeFromSuperview()
+            continuousGlass = nil
+            return
+        }
+        guard continuousGlass == nil else { return }
+        let glass = NSGlassEffectView(frame: frame)
+        glass.cornerRadius = 16
+        glass.style = .regular
+        glass.contentView = NSView(frame: bounds)
+        glass.autoresizingMask = [.width, .height]
+        glass.setAccessibilityElement(false)
+        parent.addSubview(glass, positioned: .below, relativeTo: self)
+        continuousGlass = glass
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -96,7 +124,14 @@ final class MaterialVeil: NSView {
         let outer = PanelVisuals.rgb(dark ? 0x151920 : 0xF3F6FA, alpha: material.increasedContrast ? 0.96 : palette.edge).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        tint.colors = [outer, outer, inner, inner, outer, outer]
+        if ember {
+            // 连续分区没有独立卡片衬底。共享同一层雾面，透明背景下保持数字对比度。
+            let alpha: CGFloat = material.increasedContrast ? 0.97 : (material.isLiquid ? 0.67 : 0.82)
+            let paper = PanelVisuals.rgb(dark ? 0x201F23 : 0xFEFDFC, alpha: alpha).cgColor
+            tint.colors = Array(repeating: paper, count: 6)
+        } else {
+            tint.colors = [outer, outer, inner, inner, outer, outer]
+        }
         CATransaction.commit()
     }
 

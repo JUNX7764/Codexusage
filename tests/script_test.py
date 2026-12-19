@@ -683,7 +683,7 @@ echo "build" >> "$MOCK_LOG"
         self.assertNotIn("appearance:", render_bar)
         self.assertNotIn("appearance:", render_bar_image)
 
-    def test_codesign_failure_blocks_build(self):
+    def _build_fixture(self):
         self._mock("lipo", r'''
 echo "lipo $*" >> "$MOCK_LOG"
 while [ "$#" -gt 0 ]; do
@@ -698,10 +698,33 @@ exit 2
         shutil.copy2(BUILD, project / "build.sh")
         shutil.copy2(ROOT / "Info.plist", project / "Info.plist")
         shutil.copy2(ROOT / "AppIcon.icns", project / "AppIcon.icns")
+        (project / "Resources").mkdir()
+        shutil.copy2(ROOT / "Resources/QuotaMark.png", project / "Resources/QuotaMark.png")
         shutil.copy2(UPDATE, project / "scripts" / "update.sh")
         shutil.copy2(ROOT / "vendor" / "zstd_bridge.h", project / "vendor" / "zstd_bridge.h")
         (project / "vendor" / "zstd_bridge.c").write_text("int codex_zstd_stub(void) { return 0; }\n")
         (project / f"{EXECUTABLE}.swift").write_text("// swiftc is mocked\n")
+        return project
+
+    def test_ember_build_keeps_bundles_separate(self):
+        project = self._build_fixture()
+        for flags in [[], ["--ember-preview"]]:
+            result = subprocess.run(["bash", str(project / "build.sh"), *flags], cwd=project, env=self.env,
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout)
+        ordinary = project / APP_NAME / "Contents"
+        preview = project / "CodexUsage-Ember.app" / "Contents"
+        for bundle, suffix in [(ordinary, ""), (preview, ".ember-preview")]:
+            info = plistlib.loads((bundle / "Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleIdentifier"], "com.local.codex-usage" + suffix)
+            self.assertEqual((bundle / "Resources/QuotaMark.png").read_bytes(),
+                             (ROOT / "Resources/QuotaMark.png").read_bytes())
+            self.assertEqual((bundle / "Resources/update.sh").exists(), bundle == ordinary)
+        compiles = [line for line in self.log_lines() if line.startswith("swiftc ")]
+        self.assertEqual(["-D EMBER_PREVIEW" in line for line in compiles], [False, False, True, True])
+
+    def test_codesign_failure_blocks_build(self):
+        project = self._build_fixture()
         result = subprocess.run(
             ["bash", str(project / "build.sh")], cwd=project,
             env={**self.env, "MOCK_CODESIGN_FAIL": "1"}, text=True,

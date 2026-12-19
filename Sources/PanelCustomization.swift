@@ -1,5 +1,13 @@
 import AppKit
 
+/// 布局风格与背景材质独立保存。旧版本和未知值始终回到经典。
+enum PanelDesign: String, CaseIterable {
+    case classic, ember
+    static let defaultsKey = "panel.design.v1"
+    var title: String { self == .ember ? "暖光 · 探索版" : "经典" }
+    static func parse(_ raw: String?) -> Self { raw.flatMap(Self.init(rawValue:)) ?? .classic }
+}
+
 // 卡片顺序、显隐和折叠状态共用稳定 ID。隐藏和折叠均不影响数据刷新。
 enum PanelCardID: String, CaseIterable, Codable {
     case quota, resetCards, tibo, tokens, quotaHistory, tools, response, cache
@@ -31,6 +39,9 @@ struct PanelCardLayout: Equatable {
     private(set) var order: [PanelCardID]
     private(set) var hidden: Set<PanelCardID>
     private(set) var collapsed: Set<PanelCardID>
+    private(set) var useEmberHistoryDefault = true
+    private var explicitEmberOrder = false
+    private static let emberOrder: [PanelCardID] = [.quota, .tokens, .resetCards, .tibo, .quotaHistory, .tools, .response, .cache]
 
     /// 规范化：剔除未知/重复项，缺失的卡片按默认次序补到末尾；隐藏集合只保留合法 ID。
     init(order: [PanelCardID], hidden: Set<PanelCardID> = [],
@@ -47,14 +58,28 @@ struct PanelCardLayout: Equatable {
         self.order = normalized
         self.hidden = hidden
         self.collapsed = collapsed.intersection(Self.collapsible)
+        useEmberHistoryDefault = !collapsed.contains(.quotaHistory)
+    }
+
+    // 只在未排序的布局投影默认顺序。用户移动后，两种样式和设置编辑器遵循同一顺序。
+    func order(for design: PanelDesign) -> [PanelCardID] {
+        design == .ember && !explicitEmberOrder && order == PanelCardID.allCases ? Self.emberOrder : order
     }
 
     var visibleOrder: [PanelCardID] { order.filter { !hidden.contains($0) } }
+
+    func visibleOrder(for design: PanelDesign, summary: Bool) -> [PanelCardID] {
+        if design == .ember && summary && isVisible(.quota) {
+            return [.quota, .tokens, .resetCards].filter { isVisible($0) && isExpanded($0) }
+        }
+        return order(for: design).filter(isVisible)
+    }
     func isVisible(_ id: PanelCardID) -> Bool { !hidden.contains(id) }
     func isExpanded(_ id: PanelCardID) -> Bool { !collapsed.contains(id) }
 
     mutating func setExpanded(_ expanded: Bool, for id: PanelCardID) {
         guard Self.collapsible.contains(id) else { return }
+        if id == .quotaHistory { useEmberHistoryDefault = false }
         if expanded { collapsed.remove(id) } else { collapsed.insert(id) }
     }
 
@@ -62,21 +87,22 @@ struct PanelCardLayout: Equatable {
         if visible { hidden.remove(id) } else { hidden.insert(id) }
     }
 
-    mutating func move(_ id: PanelCardID, direction: PanelCardMoveDirection) {
-        guard let index = order.firstIndex(of: id) else { return }
-        let target = direction == .up ? index - 1 : index + 1
-        guard order.indices.contains(target) else { return }
-        order.swapAt(index, target)
+    mutating func move(_ id: PanelCardID, direction: PanelCardMoveDirection, design: PanelDesign = .classic) {
+        guard let index = order(for: design).firstIndex(of: id) else { return }
+        move(id, toInsertionIndex: index + (direction == .up ? -1 : 2), design: design)
     }
 
     /// 插入位置按拖动前的行计算，最后一行之后的位置等于行数。
     @discardableResult
-    mutating func move(_ id: PanelCardID, toInsertionIndex insertion: Int) -> Bool {
-        guard (0...order.count).contains(insertion), let index = order.firstIndex(of: id) else { return false }
+    mutating func move(_ id: PanelCardID, toInsertionIndex insertion: Int, design: PanelDesign = .classic) -> Bool {
+        var updated = order(for: design)
+        guard (0...updated.count).contains(insertion), let index = updated.firstIndex(of: id) else { return false }
         let destination = insertion > index ? insertion - 1 : insertion
         guard destination != index else { return false }
-        order.remove(at: index)
-        order.insert(id, at: destination)
+        updated.remove(at: index)
+        updated.insert(id, at: destination)
+        explicitEmberOrder = design == .ember && updated == PanelCardID.allCases
+        order = design == .ember && updated == Self.emberOrder ? PanelCardID.allCases : updated
         return true
     }
 
@@ -84,6 +110,8 @@ struct PanelCardLayout: Equatable {
 
     func encoded() -> Data? {
         let payload: [String: Any] = [
+            "explicitEmberOrder": explicitEmberOrder,
+            "useEmberHistoryDefault": useEmberHistoryDefault,
             "order": order.map(\.rawValue),
             "hidden": hidden.map(\.rawValue).sorted(),
             "collapsed": collapsed.map(\.rawValue).sorted()
@@ -113,7 +141,11 @@ struct PanelCardLayout: Equatable {
         let hidden = Set(rawHidden.compactMap(PanelCardID.init(rawValue:)))
         // 旧版没有 collapsed 字段。显式保存的空数组代表用户选择全部展开。
         let collapsed = rawCollapsed.map { Set($0.compactMap(PanelCardID.init(rawValue:))) }
-        return PanelCardLayout(order: order, hidden: hidden, collapsed: collapsed ?? defaultCollapsed)
+        var result = PanelCardLayout(order: order, hidden: hidden, collapsed: collapsed ?? defaultCollapsed)
+        // 旧布局保留原来的开合选择，显式展开过的周期也不再自动收起。
+        result.useEmberHistoryDefault = (payload["useEmberHistoryDefault"] as? Bool == true) && result.isExpanded(.quotaHistory)
+        result.explicitEmberOrder = payload["explicitEmberOrder"] as? Bool == true
+        return result
     }
 
     static func load(store: UserDefaults = .standard) -> PanelCardLayout {
@@ -260,7 +292,9 @@ final class PanelCardSettingsView: NSView {
     private var layoutBeforeReset: PanelCardLayout?
     private var tagToID: [Int: PanelCardID] = [:]
 
-    var initialKeyView: NSView { layout.order.first.flatMap { rows[$0]?.checkbox } ?? finishButton }
+    private let design: PanelDesign
+    private var displayedOrder: [PanelCardID] { layout.order(for: design) }
+    var initialKeyView: NSView { displayedOrder.first.flatMap { rows[$0]?.checkbox } ?? finishButton }
 
     func focusInitialControlIfNeeded() {
         guard let window else { return }
@@ -269,7 +303,8 @@ final class PanelCardSettingsView: NSView {
         if window.makeFirstResponder(control) { control.scrollToVisible(control.bounds) }
     }
 
-    init(layout: PanelCardLayout) {
+    init(layout: PanelCardLayout, design: PanelDesign = .classic) {
+        self.design = design
         self.layout = layout
         rowsStack = NSStackView()
         super.init(frame: .zero)
@@ -349,7 +384,7 @@ final class PanelCardSettingsView: NSView {
             view.removeFromSuperview()
         }
         rows = [:]
-        for (index, id) in layout.order.enumerated() {
+        for (index, id) in displayedOrder.enumerated() {
             let checkbox = PanelCardSettingsButton(checkboxWithTitle: "", target: self, action: #selector(toggleVisible(_:)))
             checkbox.font = .systemFont(ofSize: 11)
             checkbox.tag = index
@@ -360,7 +395,7 @@ final class PanelCardSettingsView: NSView {
             Self.pinFullWidth(row, to: rowsStack)
             rows[id] = row
         }
-        tagToID = layout.order.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
+        tagToID = displayedOrder.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
         refreshRowStates()
     }
 
@@ -382,7 +417,7 @@ final class PanelCardSettingsView: NSView {
     }
 
     private func refreshRowStates() {
-        let order = layout.order
+        let order = displayedOrder
         var keyChain: [NSButton] = []
         for (index, id) in order.enumerated() {
             guard let row = rows[id] else { continue }
@@ -428,12 +463,12 @@ final class PanelCardSettingsView: NSView {
         }
 
         let insertion = insertionIndex(at: point)
-        let source = layout.order.firstIndex(of: drag.id)
+        let source = displayedOrder.firstIndex(of: drag.id)
         let target: PanelCardSettingsRow?
         let edge: PanelCardSettingsRow.DropEdge
         if let insertion, let source, insertion != source, insertion != source + 1 {
-            let last = insertion == layout.order.count
-            target = last ? layout.order.last.flatMap { rows[$0] } : rows[layout.order[insertion]]
+            let last = insertion == displayedOrder.count
+            target = last ? displayedOrder.last.flatMap { rows[$0] } : rows[displayedOrder[insertion]]
             edge = last ? .bottom : .top
         } else {
             target = nil
@@ -456,7 +491,7 @@ final class PanelCardSettingsView: NSView {
             }
             return
         }
-        guard let insertion, layout.move(drag.id, toInsertionIndex: insertion) else { return }
+        guard let insertion, layout.move(drag.id, toInsertionIndex: insertion, design: design) else { return }
         layoutBeforeReset = nil
         rebuildRows()
         if let checkbox = rows[drag.id]?.checkbox, checkbox.window?.makeFirstResponder(checkbox) == true {
@@ -481,11 +516,12 @@ final class PanelCardSettingsView: NSView {
         guard rowsStack.visibleRect.contains(location) else { return nil }
         return rowsStack.arrangedSubviews.firstIndex { row in
             rowsStack.isFlipped ? location.y < row.frame.midY : location.y > row.frame.midY
-        } ?? layout.order.count
+        } ?? displayedOrder.count
     }
 
     func verifyDragForPreview() -> Bool {
-        guard layout == .default, let window, let first = rows[.quota], let middle = rows[.tokens] else { return false }
+        let topGroup: [PanelCardID] = design == .ember ? [.tokens, .resetCards, .tibo] : [.resetCards, .tibo, .tokens]
+        guard layout == .default, let window, let first = rows[.quota], let middle = rows[topGroup[2]] else { return false }
         let originalOnChange = onChange
         var commits = 0
         onChange = { value in
@@ -518,16 +554,16 @@ final class PanelCardSettingsView: NSView {
               drag?.active == true, layout == .default, middle.isDragging == false,
               rows[.quota]?.isDragging == true, rows[.quotaHistory]?.dropEdge == .top,
               send(.leftMouseUp, at: end) else { return false }
-        guard layout.order == [.resetCards, .tibo, .tokens, .quota, .quotaHistory, .tools, .response, .cache],
+        guard displayedOrder == topGroup + [.quota, .quotaHistory, .tools, .response, .cache],
               layout.hidden.isEmpty, layout.collapsed == PanelCardLayout.defaultCollapsed,
-              commits == 1, drag == nil, let moved = rows[.quota], let newFirst = rows[.resetCards] else { return false }
+              commits == 1, drag == nil, let moved = rows[.quota], let newFirst = rows[topGroup[0]] else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
         let handle = position(moved.handle)
         let top = position(newFirst, fromTop: 0.25)
         guard send(.leftMouseDown, at: handle), send(.leftMouseDragged, at: top),
               newFirst.dropEdge == .top, send(.leftMouseUp, at: top),
-              layout == .default, commits == 2, let restored = rows[.quota], let restoredMiddle = rows[.tokens] else { return false }
+              layout == .default, commits == 2, let restored = rows[.quota], let restoredMiddle = rows[topGroup[2]] else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
         let handleAtTop = position(restored.handle)
@@ -571,7 +607,7 @@ final class PanelCardSettingsView: NSView {
 
     private func move(_ id: PanelCardID?, direction: PanelCardMoveDirection) {
         guard let id = id else { return }
-        layout.move(id, direction: direction)
+        layout.move(id, direction: direction, design: design)
         layoutBeforeReset = nil
         rebuildRows()
         if let row = rows[id] {

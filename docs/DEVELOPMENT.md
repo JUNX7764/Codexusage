@@ -1,7 +1,7 @@
 # CodexUsage 开发说明
 
 > **当前工程事实源**。构建、测试、发布或权限行为发生变化时，应在同一个提交中更新本文。
-> 最后核对：2026-12-12。
+> 暖光面板与构建流程于 2026-12-19 核对。
 
 ## 文档入口与效力
 
@@ -28,6 +28,36 @@
 
 `build.sh` 会重建项目内的 `CodexUsage.app`，替换已有构建产物，并执行 ad-hoc 签名验证。版本号来自 `git describe`；多文件拆分后必须保留合法的 top-level 入口，并同步调整构建脚本。
 
+## 暖光版离线预览
+
+在项目根目录执行以下命令。两个目标都需要 macOS 26 或更新的 SDK，应用最低部署版本仍为 macOS 13。
+
+```bash
+./build.sh --ember-preview
+open ./CodexUsage-Ember.app
+```
+
+这个目标启用编译条件 `EMBER_PREVIEW`，用独立标识 `com.local.codex-usage.ember-preview` 生成双架构预览包。它不附带更新脚本，从 Finder 打开时直接显示双账号样例。点击菜单栏的日出图标可以重新打开，使用 **⚙ → 退出暖光预览** 退出。预览使用内存中的演示数据，切换样式和账号都不保存。正式构建仍使用 `./build.sh`。
+
+下面的命令用于已完成普通构建的工作区。GUI 测试需要本机图形会话，逐条执行。第一项验证白色账号名、额度差值、切换账号、图表选日、明细开合和样式切回。随后检查布局设置、账号趋势、提醒和背景切换。
+
+```bash
+app=./CodexUsage.app/Contents/MacOS/CodexUsage
+"$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+"$app" --visual-preview-ember --visual-preview-card-settings-test
+"$app" --visual-preview-ember --visual-preview-account-switcher-test
+"$app" --visual-preview-ember --visual-preview-tibo-multi-test
+"$app" --visual-preview-ember --visual-preview-tibo-flow-test
+"$app" --visual-preview-ember-sample --visual-preview-details --visual-preview-background-test
+
+# README 中的浅色样例。附加 --visual-preview-dark 可检查深色。
+mkdir -p .tmp
+"$app" --visual-preview-ember-sample --visual-preview-content --visual-preview-output="$PWD/.tmp/overview.png"
+"$app" --visual-preview-ember-sample --visual-preview-ember-pro --visual-preview-details --visual-preview-content --visual-preview-output="$PWD/.tmp/details.png"
+```
+
+`--visual-preview-ember` 也可以搭配已有的三账号、Free、空态、过期、临近重置和等待确认夹具。`--visual-preview-ember-zero` 直接注入五小时窗口余量为零的样例。预览不验证真实账号授权、在线额度、用卡、安装或升级。
+
 ## 调试与自检
 
 ```bash
@@ -42,7 +72,7 @@ python3 -m unittest discover -s tests -p 'quota_cycle_history_test.py' -v
 python3 -m unittest discover -s tests -p '*_test.py'
 
 # Shell 语法检查
-bash -n build.sh scripts/update.sh scripts/release.sh
+bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 
 # 真实自检：读取本机凭据、联网拉一次数据后退出；不属于离线测试。跟随当前显示的账号
 # （输出首行 account source 为 cli 或 managed）

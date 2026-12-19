@@ -1,0 +1,164 @@
+import AppKit
+
+/// 只使用内存中的合成账号。--self-test 覆盖数据边界，--visual-preview-ember-test 检查真实的 AppKit 控件。
+enum EmberRegression {
+    static func run() throws {
+        func check(_ condition: Bool, _ message: String) throws {
+            if !condition { throw CodexOfflineRegression.Failure(description: "Ember: " + message) }
+        }
+        try check(PanelDesign.parse("ember") == .ember && PanelDesign.parse(nil) == .classic &&
+                  PanelDesign.parse("unknown") == .classic, "style fallback")
+        var layout = PanelCardLayout.default
+        let summary: [PanelCardID] = [.quota, .tokens, .resetCards]
+        try check(layout.visibleOrder(for: .classic, summary: true) == PanelCardID.allCases &&
+                  layout.visibleOrder(for: .ember, summary: true) == summary &&
+                  layout.order(for: .ember).starts(with: summary) && layout.useEmberHistoryDefault, "default projection")
+        layout.setExpanded(false, for: .tokens)
+        layout.setVisible(false, for: .resetCards)
+        try check(layout.visibleOrder(for: .ember, summary: true) == [.quota], "hidden or collapsed section revived")
+        layout.setVisible(false, for: .quota)
+        try check(layout.visibleOrder(for: .ember, summary: true) == layout.visibleOrder(for: .ember, summary: false),
+                  "hidden quota made details inaccessible")
+        layout.setExpanded(true, for: .quotaHistory)
+        layout.move(.tokens, direction: .down, design: .ember)
+        layout.move(.tokens, direction: .down, design: .ember)
+        try check(layout.order(for: .ember) == PanelCardID.allCases && !layout.useEmberHistoryDefault &&
+                  layout.encoded().flatMap(PanelCardLayout.decoded) == layout, "explicit order lost on reload")
+        let old = Data(#"{"order":["tools","quota"],"hidden":["response"],"collapsed":[]}"#.utf8)
+        let legacy = PanelCardLayout.decoded(from: old)
+        try check(legacy?.order(for: .ember).first == .tools && legacy?.isVisible(.response) == false &&
+                  legacy?.useEmberHistoryDefault == false, "legacy order or expansion lost")
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var window = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "—", remaining: 0, notices: [],
+            pace: 0.6, resetPresentation: QuotaOverview.resetPresentation(now + 600, now: now),
+            allowance: QuotaPace.fiveHour.allowance(usedPercent: 100), kind: .fiveHour)
+        try check(window.emberLiveValue == 0 && QuotaOverview.comparison(for: window)?.difference == -60,
+                  "true zero discarded")
+        window.notices = [.init(text: "旧数据", level: .warning)]
+        try check(window.emberLiveValue == nil && window.emberValue == 0 &&
+                  QuotaOverview.comparison(for: window) == nil, "stale window scored")
+        window.notices = []
+        window.resetPresentation = QuotaOverview.resetPresentation(now, now: now)
+        try check(window.emberValue == nil && QuotaOverview.comparison(for: window) == nil, "elapsed window scored")
+        window.resetPresentation = nil
+        window.remaining = 101
+        try check(window.emberValue == nil, "invalid remaining")
+        window.remaining = 74
+        var week = window
+        week.title = "7 天窗口"
+        week.remaining = 9
+        let names = ["abc_X99@example.org", "ABC_Y99@example.net", "", "账号 4", "alice04@example.org"]
+        var accounts = names.enumerated().map { index, name in
+            UsagePanelModel.QuotaAccount(source: .managed(String(index)), title: name, isCurrent: index == 4,
+                cardsText: "重置卡 未知", statusText: nil, quotas: [window, week], plan: "pro")
+        }
+        accounts[1].statusText = "额度已过期"
+        let tabs = EmberAccountTab.make(accounts, plan: "plus")
+        try check(tabs.map(\.name) == ["账号 1", "账号 2", "ali••04"] && tabs.last?.current == true &&
+                  tabs.last?.source == accounts.last?.source, "collision or active overflow")
+        try check(tabs.first?.subtitle == "Pro · 7d 9%" && tabs.last?.subtitle == "Plus · 7d 9%" &&
+                  tabs[1].remaining == nil && tabs[1].subtitle == "额度已过期", "plan or low window selection")
+        let aliases = EmberAccountTab.make(Array(accounts[2...3]), plan: nil)
+        try check(aliases.map(\.name) == ["账号 1", "账号 2"] &&
+                  EmberAccountTab.make([accounts[0]], plan: nil).isEmpty, "aliases or single account")
+        try check(EmberSummary.cache(0).hasContent && !EmberSummary.cache(.nan).hasContent &&
+                  !EmberSummary.tools([0, 0]).hasContent && !EmberSummary.cycles([1, -1]).hasContent,
+                  "empty graphic")
+    }
+
+    @MainActor
+    static func verifyPanel(_ panel: UsagePanelController, menu: () -> NSMenu) -> Bool {
+        let root = panel.panelContentView
+        func views<T: NSView>(_ type: T.Type) -> [T] { descendants(root).compactMap { $0 as? T } }
+        func button(_ id: String) -> NSButton? { views(NSButton.self).first { $0.identifier?.rawValue == id } }
+        func click(_ id: String) -> Bool {
+            guard let view = button(id), view.isEnabled, !view.isHiddenOrHasHiddenAncestor,
+                  view.hitTest(NSPoint(x: view.frame.midX, y: view.frame.midY)) === view else { return false }
+            view.performClick(nil)
+            root.layoutSubtreeIfNeeded()
+            return panel.isOpen
+        }
+        func fail(_ reason: String) -> Bool {
+            print("Ember panel regression failed at \(reason)")
+            return false
+        }
+        func select(_ style: PanelDesign) -> Bool {
+            let item = menu().items.compactMap(\.submenu).flatMap(\.items).first { $0.title == style.title }
+            guard let item, item.isEnabled, item.state == .off, let action = item.action else { return false }
+            return NSApp.sendAction(action, to: item.target, from: item)
+        }
+        func entries() -> [String] { views(EmberReading.self).map { $0.value.stringValue } }
+        let details = "CodexRole.footer.details"
+        let layout = panel.panelLayout
+        let names = views(NSTextField.self).filter { $0.identifier?.rawValue == "ember.account.name" }
+        guard names.count == 2, names.allSatisfy({ name in
+            guard let color = name.textColor?.usingColorSpace(.sRGB) else { return false }
+            return min(color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent) > 0.99 &&
+                name.frame.width >= name.intrinsicContentSize.width - 1
+        }), entries() == ["86%", "64%"], EmberMark.image(remaining: 86) != nil,
+           let hero = views(EmberQuotaSection.self).first, let window = root.window, panel.accountMenuButton() != nil,
+           button(PanelActionButton.refreshID.rawValue)?.keyEquivalent == "r",
+           button(details)?.accessibilityLabel() == "查看明细", views(TokenBucketRow.self).isEmpty,
+           views(MaterialFace.self).isEmpty else { return fail("overview, white tabs and controls") }
+        let check = panel.onCheckUpdate
+        var checks = 0
+        panel.onCheckUpdate = { checks += 1 }
+        defer { panel.onCheckUpdate = check }
+        guard click("CodexRole.header.version"), checks == 1 else { return fail("version action") }
+        let second = hero.readings[1]
+        guard window.makeFirstResponder(second), second.meter.showsComparison,
+              hero.explanation.stringValue.contains("折合") else { return fail("quota focus") }
+        second.performClick(nil)
+        window.makeFirstResponder(nil)
+        guard second.meter.showsComparison, hero.cancelSelection(), !hero.cancelSelection()
+        else { return fail("pin and release") }
+        guard let chart = views(DailyUsageChart.self).first else { return fail("missing chart") }
+        func chartTop() -> CGFloat {
+            let frame = chart.convert(chart.bounds, to: root)
+            return root.isFlipped ? frame.minY : root.bounds.maxY - frame.maxY
+        }
+        let top = chartTop()
+        guard panel.showChartHoverForPreview(index: 28),
+              let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                  windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                  isARepeat: false, keyCode: 49) else { return fail("select usage date") }
+        chart.keyDown(with: space)
+        guard panel.showChartHoverForPreview(index: 27), chart.axisComparison?.contains("→") == true else {
+            return fail("inline date comparison")
+        }
+        guard click(details), chart.selectedIndexForPreview == 27,
+              views(NSTextField.self).contains(where: { $0.identifier?.rawValue == "daily-comparison-message" &&
+                  !$0.isHidden && $0.stringValue.contains("→") }), chart.cancelComparison(), button(details)?.accessibilityLabel() == "收起明细",
+              views(DailyUsageChart.self).first === chart, abs(chartTop() - top) <= 1,
+              views(TokenBucketRow.self).count == 3, views(EmberSummaryView.self).count >= 2,
+              views(MaterialFace.self).isEmpty, views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 36%" })
+        else { return fail("detail content or chart moved from \(top) to \(chartTop())") }
+        chart.clearSelectionForAccountChange()
+        let local = panel.dailyReadingForPreview
+        guard let expand = views(NSButton.self).first(where: { $0.accessibilityLabel() == "展开工具明细" }) else {
+            return fail("tools disclosure")
+        }
+        expand.performClick(nil)
+        guard panel.panelLayout.isExpanded(.tools), let close = views(NSButton.self).first(where: {
+            $0.accessibilityLabel() == "收起工具明细"
+        }) else { return fail("tools did not open") }
+        close.performClick(nil)
+        guard click("quota-account-cli"), entries() == ["72%"], panel.dailyReadingForPreview == local,
+              views(NSTextField.self).contains(where: { $0.stringValue == "1 张" }),
+              views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 28%" }),
+              panel.selectUsageScopeForPreview(account: true), let official = panel.dailyReadingForPreview,
+              official != local, views(TokenBucketRow.self).count == 3, click("quota-account-managed:preview-team"),
+              entries() == ["86%", "64%"], panel.dailyReadingForPreview != official,
+              views(NSTextField.self).contains(where: { $0.stringValue == "2 张" }),
+              panel.selectUsageScopeForPreview(account: false),
+              panel.dailyReadingForPreview == local else { return fail("account and scope isolation") }
+        guard panel.scrollToEndForPreview(), click(details), views(TokenBucketRow.self).isEmpty,
+              abs(chartTop() - top) <= 1 else { return fail("fixed footer or return to overview") }
+        guard select(.classic), views(EmberHeader.self).isEmpty, button(details) == nil,
+              button("CodexRole.footer.version") != nil, panel.panelLayout == layout,
+              select(.ember), button(details) != nil, views(EmberHeader.self).count == 1,
+              panel.panelLayout == layout else { return fail("style menu round trip") }
+        return true
+    }
+}

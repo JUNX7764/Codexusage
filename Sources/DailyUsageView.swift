@@ -8,6 +8,8 @@ final class DailyUsageChart: NSView {
     private enum Scope { case local, account }
     private var scope: Scope = .account
     private var localIssue: String?
+    var ember = false { didSet { if ember != oldValue { needsDisplay = true } } }
+    var axisComparison: String? { didSet { if axisComparison != oldValue { needsDisplay = true } } }
 
     var selectedIndexForPreview: Int? { selection }
     var selectedTextForPreview: String { readingText }
@@ -17,6 +19,9 @@ final class DailyUsageChart: NSView {
     var onReadingChange: ((DailyUsageComparison.Reading?, String, String?) -> Void)? { didSet { refreshReading() } }
     private var readingText = ""
     private var orange: NSColor { PanelAccent.codex.color }
+    private static let activeBar = NSColor(name: nil) { appearance in
+        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFBE84 : 0xE97A28)
+    }
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
 
@@ -220,7 +225,8 @@ final class DailyUsageChart: NSView {
             switch item.1 { case .reported(let value), .scanned(let value): return value; default: return nil }
         }.max() ?? 1)
         let width = bounds.width / CGFloat(days.count)
-        let barWidth = min(6, width)
+        let plotHeight: CGFloat = ember ? 42 : 46
+        let barWidth = ember ? min(6.5, width * 0.64) : min(6, width)
         let barInset = (width - barWidth) / 2
         for (index, day) in days.enumerated() {
             let x = CGFloat(index) * width
@@ -235,11 +241,12 @@ final class DailyUsageChart: NSView {
             }
             if let value = dayValue {
                 let minimum: CGFloat = open ? (value == 0 ? 2 : 3) : (value == 0 ? 1 : 2)
-                let height = max(minimum, CGFloat(value / maxValue) * 46)
+                let height = max(minimum, CGFloat(value / maxValue) * plotHeight)
                 // 仅顶部 1.5pt 微圆角、底部齐平（基线）；今日空心描边柱同一路径。
-                let bar = PanelVisuals.dailyBarPath(in: NSRect(x: x + barInset, y: 46 - height, width: barWidth, height: height))
+                let bar = PanelVisuals.dailyBarPath(in: NSRect(x: x + barInset, y: plotHeight - height, width: barWidth, height: height))
+                let dim: NSColor = ember ? .labelColor.withAlphaComponent(0.22) : .tertiaryLabelColor
                 let color: NSColor = day.0 == baselineDate ? .labelColor :
-                    ((index == selection || (selection == nil && day.0 == todayKey)) ? orange : .tertiaryLabelColor)
+                    ((index == selection || (selection == nil && day.0 == todayKey)) ? (ember ? Self.activeBar : orange) : dim)
                 if open {
                     color.setStroke(); bar.lineWidth = 1; bar.stroke()
                 } else {
@@ -247,12 +254,26 @@ final class DailyUsageChart: NSView {
                 }
             }
         }
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9), .foregroundColor: NSColor.secondaryLabelColor]
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: ember ? 10.5 : 9),
+            .foregroundColor: ember ? EmberPalette.secondary : NSColor.secondaryLabelColor
+        ]
+        if ember, let axisComparison {
+            let text = axisComparison as NSString
+            let scaled: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: text.size(withAttributes: attributes).width > bounds.width ? 9 : 10.5),
+                .foregroundColor: NSColor.labelColor
+            ]
+            text.draw(at: NSPoint(x: 0, y: 47), withAttributes: scaled)
+            return
+        }
         for index in [0, 15, 29] where index < days.count {
-            let text = String(days[index].0.suffix(5)) as NSString
+            let date = String(days[index].0.suffix(5))
+            let dateText = days[index].0 == todayKey ? "今天" : date.replacingOccurrences(of: "-", with: "/")
+            let text = (ember ? dateText : date) as NSString
             let textSize = text.size(withAttributes: attributes)
             let x = min(max(0, CGFloat(index) * width - textSize.width / 2), bounds.width - textSize.width)
-            text.draw(at: NSPoint(x: x, y: 49), withAttributes: attributes)
+            text.draw(at: NSPoint(x: x, y: ember ? 47 : 49), withAttributes: attributes)
         }
     }
 }
