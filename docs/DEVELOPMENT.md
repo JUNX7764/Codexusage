@@ -174,9 +174,11 @@ Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷�
 
 齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定预览后显示真实身份，脱敏只改用于展示的模型副本。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。后台刷新不播放入场动画。
 
+`--visual-preview-polish-test` 和 `--visual-preview-tibo-test` 将测试面板高度限制在 660 pt 内，确保高分辨率竖屏也能实际滚动。普通预览与正式面板高度不变。
+
 `--visual-preview-polish-test` 验证页头热区、标题点击、快速刷新、失败详情、用卡警告、悬停脱敏及阅读位置。`--visual-preview-summary-test` 覆盖摘要与异常分支。`--visual-preview-events` 还检查日图固定基准、差值、缺失和刷新保留。
 
-在竖屏上，普通示例可能整页显示，导致阅读位置测试报 `PANEL_POLISH scroll fixture`。可用多账号和周期历史增加内容高度，再验证滚动和重新打开后的阅读位置。
+可用多账号和周期历史组合验证长列表滚动、悬停和重新打开后的阅读位置。
 
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-long --visual-preview-tools --visual-preview-quota-history=25 --visual-preview-quota-accounts --visual-preview-polish-test

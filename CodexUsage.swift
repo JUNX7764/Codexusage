@@ -3391,6 +3391,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 预览与离线回归不读也不写生产偏好；判定收敛为单一属性避免多处谓词漂移。
     private let isPreviewMode = TiboPreview.demo || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") || $0 == "--self-test" }
     var previewWidth: CGFloat?
+    var previewMaxHeight: CGFloat = .greatestFiniteMagnitude
     var isOpen: Bool { popover.isShown }
     var previewWindowNumber: Int { contentController.view.window?.windowNumber ?? 0 }
     /// 面板内容视图与窗口矩形：悬停控制器（AppDelegate 侧）的面板 tracking 与几何判定取值口。
@@ -5329,7 +5330,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         toggle(2)
         guard button("tibo.view") == nil, tiboAlerts.bell == alert else { return fail("banner preference") }
         toggle(2)
-        _ = scrollToEndForPreview()
+        guard scrollToEndForPreview() else { return fail("scroll fixture") }
         guard let view = button("tibo.view"), !view.visibleRect.isEmpty else { return fail("fixed banner") }
         view.performClick(nil)
         guard tiboAlerts.unread.isEmpty, button("tibo.view") == nil, tiboAlerts.bell == nil,
@@ -6141,7 +6142,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let chromeHeight = headerContainer.fittingSize.height + footerContainer.fittingSize.height
         let fittingHeight = max(chromeHeight + stack.fittingSize.height, 240)
         let maximumHeight = max(240, visible.height * 0.85)
-        let desiredSize = NSSize(width: panelWidth, height: min(fittingHeight, maximumHeight))
+        let desiredSize = NSSize(width: panelWidth, height: min(fittingHeight, maximumHeight, previewMaxHeight))
         contentController.preferredContentSize = desiredSize
         popover.contentSize = desiredSize
         contentController.view.layoutSubtreeIfNeeded()
@@ -7080,6 +7081,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let normal = arguments.contains("--visual-preview-normal")
         if arguments.contains("--visual-preview-narrow") {
             panelController.previewWidth = 320
+        }
+        // 竖屏能容纳整套假数据。这两项交互测试必须实际发生滚动，才能检验定位和阅读位置。
+        if arguments.contains("--visual-preview-polish-test") || arguments.contains("--visual-preview-tibo-test") {
+            panelController.previewMaxHeight = 660
         }
         let now = Date()
         usage.fiveHour = QuotaWindow(usedPercent: normal ? 40 : 10, reset: now + 8_100)
