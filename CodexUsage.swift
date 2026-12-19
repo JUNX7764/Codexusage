@@ -484,6 +484,7 @@ struct UsageData {
     var tokens7d: TokenScanner.Stats?
     var tokens30d: TokenScanner.Stats?
     var localSampleDay: String?
+    var localTrend: LocalUsageTrend?
     var localStatus: UsageSourceStatus = .pending
     var externalSampleDay: String?
     var externalTools: [String: [ExternalTokenScanner.Stats]] = [:]
@@ -2124,6 +2125,7 @@ struct UsagePanelModel: Equatable {
     var tibo: TiboSection?
     var tiboBanner: TiboAlert?
     var codexTokens: TokenSection
+    var localTrend: LocalUsageTrend? = nil
     var responseSection: TokenSection
     var cacheSection: TokenSection
     var official: OfficialUsageSnapshot?
@@ -2131,7 +2133,7 @@ struct UsagePanelModel: Equatable {
     var quotaHistory: QuotaCycleSnapshot
     var quotaHistoryAvailable: Bool
     var otherWindowOnly = false
-    var officialTodayFill: Double?   // 仅单 CLI 兼容场景允许用本机合计补今日
+    var accountEstimate: AccountTodayEstimate?
     var tools: [[ToolEntry]]
     var notices: [Notice]
     var version: String
@@ -2153,7 +2155,7 @@ struct UsagePanelModel: Equatable {
             && l.quotaAccounts == r.quotaAccounts
             && l.resetCards == r.resetCards
             && l.tibo == r.tibo && l.tiboBanner == r.tiboBanner
-            && l.codexTokens == r.codexTokens
+            && l.codexTokens == r.codexTokens && l.localTrend == r.localTrend
             && l.responseSection == r.responseSection
             && l.cacheSection == r.cacheSection
             && l.official == r.official
@@ -2161,7 +2163,7 @@ struct UsagePanelModel: Equatable {
             && l.quotaHistory == r.quotaHistory
             && l.quotaHistoryAvailable == r.quotaHistoryAvailable
             && l.otherWindowOnly == r.otherWindowOnly
-            && l.officialTodayFill == r.officialTodayFill
+            && l.accountEstimate == r.accountEstimate
             && l.tools == r.tools
             && l.notices == r.notices
             && l.version == r.version
@@ -2467,6 +2469,7 @@ final class PanelComparisonStack: NSStackView {
             // 数值语义仍可被 VoiceOver 读取：说明文字携带完整值，胶囊本身是装饰元素。
             caption.setAccessibilityValue(pair.text)
             let chip = PanelDeltaChip(text: pair.text)
+            chip.valueLabel.toolTip = pair.description
             let row = NSStackView(views: [caption, chip])
             row.orientation = .horizontal
             row.alignment = .centerY
@@ -3407,7 +3410,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var focusedTibo: TiboFocus?
     private var codexExpanded: Bool { panelLayout.isExpanded(.tokens) }
     private var externalExpanded: Bool { panelLayout.isExpanded(.tools) }
-    private var dailyExpanded: Bool { panelLayout.isExpanded(.daily) }
+    private var showingAccountTrend = false
     private var responseExpanded: Bool { panelLayout.isExpanded(.response) }
     private var cacheExpanded: Bool { panelLayout.isExpanded(.cache) }
     private var quotaHistoryExpanded: Bool { panelLayout.isExpanded(.quotaHistory) }
@@ -3426,7 +3429,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var refreshReceipt: PanelRefreshResult?
     private var receiptDismissal: DispatchWorkItem?
     private var activeDailyChart: DailyUsageChart? {
-        renderedCards[.daily].flatMap { descendants($0).compactMap { $0 as? DailyUsageChart }.first }
+        renderedCards[.tokens].flatMap { descendants($0).compactMap { $0 as? DailyUsageChart }.first }
     }
     private var expandedCodexBuckets: Set<Int> = []
     // 「模型响应」「缓存命中」卡头周期筛选（GlmUsage 同款）：内存态对齐工具明细 chip 先例，默认近 7 天。
@@ -3492,7 +3495,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var panelWidth = UsagePanelController.maximumWidth
 
     override init() {
-        // 预览与离线回归必须是默认布局基线：不读生产偏好；截图可用 --visual-preview-hide-cards=daily,tools 注入隐藏。
+        // 预览与离线回归必须是默认布局基线：不读生产偏好；截图可用 --visual-preview-hide-cards=tokens,tools 注入隐藏。
         if isPreviewMode {
             panelLayout = .default
             if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--visual-preview-hide-cards=") }) {
@@ -3713,7 +3716,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             if !stable { refreshPanelLayout() }
             if revealNextAccount {
                 revealNextAccount = false
-                for id in [PanelCardID.quota, .resetCards, .daily, .quotaHistory] {
+                var changedCards = [PanelCardID.quota, .resetCards, .quotaHistory]
+                if showingAccountTrend { changedCards.append(.tokens) }
+                for id in changedCards {
                     if let changed = renderedCards[id] { PanelMotion.reveal(changed) }
                 }
             }
@@ -3737,8 +3742,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let currentMinute = Int(now.timeIntervalSince1970 / 60)
         let currentDay = LocalScanDay.key(now)
         let minuteChanged = renderedMinute != currentMinute
-        let nextDailyStale = next.official.map { now.timeIntervalSince($0.fetchedAt) > UsageFreshness.staleSeconds } ?? false
+        let nextDailyStale = trendIsStale(next, now: now)
         let dailyTimeChanged = currentDay != renderedDay || nextDailyStale != renderedDailyStale
+        let usageChanged = showingAccountTrend
+            ? (old.official != next.official || old.officialError != next.officialError || old.accountEstimate != next.accountEstimate)
+            : (old.codexTokens != next.codexTokens || old.localTrend != next.localTrend)
         func replace(_ id: PanelCardID, changed: Bool, make: () -> NSView?) -> Bool {
             guard changed, panelLayout.isVisible(id) || (id == .resetCards && revealingHiddenReset) else { return true }
             guard let oldView = renderedCards[id], let index = stack.arrangedSubviews.firstIndex(of: oldView) else { return false }
@@ -3776,10 +3784,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                   next.resetCards.map { self.makeResetCardSection($0) }
               }),
               replace(.tibo, changed: old.tibo != next.tibo, make: { next.tibo.map { self.makeTiboSection($0) } }),
-              replace(.tokens, changed: old.codexTokens != next.codexTokens, make: {
-                  self.makeCardSection(TokenSectionView(model: next.codexTokens, expanded: self.codexExpanded,
-                      expandedBuckets: self.expandedCodexBuckets, target: self, action: #selector(toggleCodex),
-                      bucketAction: #selector(toggleCodexBucket(_:))))
+              replace(.tokens, changed: usageChanged || (codexExpanded && dailyTimeChanged), make: {
+                  self.makeUsageCard(next, reusing: self.detachDailyChart())
               }),
               replace(.response, changed: old.responseSection != next.responseSection, make: {
                   self.makeCardSection(PeriodSectionView(model: next.responseSection, selectedIndex: self.responsePeriod,
@@ -3790,14 +3796,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                   self.makeCardSection(PeriodSectionView(model: next.cacheSection, selectedIndex: self.cachePeriod,
                       expanded: self.cacheExpanded, target: self, action: #selector(toggleCache),
                       chipAction: #selector(toggleCachePeriod(_:))))
-              }),
-              replace(.daily, changed: old.official != next.official || old.officialError != next.officialError || old.officialTodayFill != next.officialTodayFill || (dailyExpanded && dailyTimeChanged), make: {
-                  let chart = self.renderedCards[.daily].flatMap { descendants($0).compactMap { $0 as? DailyUsageChart }.first }
-                  if let chart = chart, let parent = chart.superview as? NSStackView {
-                      parent.removeArrangedSubview(chart)
-                      chart.removeFromSuperview()
-                  }
-                  return self.makeCardSection(self.makeDailySection(next, reusing: chart))
               }),
               replace(.tools, changed: old.tools != next.tools, make: { self.makeCardSection(self.makeToolSection(next)) }) else { return false }
         if (old.quotaHistory != next.quotaHistory || minuteChanged),
@@ -3900,16 +3898,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let failures = raw.refreshFailures
         if displayedFailures.map(\.card) != failures.map(\.card) { showingFailures = false }
         displayedFailures = failures
-        let existingChart = activeDailyChart
-        if let chart = existingChart, let parent = chart.superview as? NSStackView {
-            parent.removeArrangedSubview(chart)
-            chart.removeFromSuperview()
-        }
+        let existingChart = detachDailyChart()
         let now = Date()
         renderedModel = model
         renderedMinute = Int(now.timeIntervalSince1970 / 60)
         renderedDay = LocalScanDay.key(now)
-        renderedDailyStale = model.official.map { now.timeIntervalSince($0.fetchedAt) > UsageFreshness.staleSeconds } ?? false
+        renderedDailyStale = trendIsStale(model, now: now)
         renderedUpdateProgressActive = UpdateProgressController.shared.isActive
         // 口径说明浮窗跨重建：行重建会摘掉锚点按钮，先记录开合并主动收起，重建完成后重锚定。
         let metricNoteWasShown = metricNotePopover.isShown
@@ -3982,9 +3976,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                             addContentRow(makeTiboSection(tibo))
                         }
                     case .tokens:
-                        addContentRow(makeCardSection(TokenSectionView(model: model.codexTokens, expanded: codexExpanded,
-                            expandedBuckets: expandedCodexBuckets, target: self, action: #selector(toggleCodex),
-                            bucketAction: #selector(toggleCodexBucket(_:)))))
+                        addContentRow(makeUsageCard(model, reusing: existingChart))
                     case .response:
                         addContentRow(makeCardSection(PeriodSectionView(model: model.responseSection, selectedIndex: responsePeriod,
                             expanded: responseExpanded, target: self, action: #selector(toggleResponse),
@@ -3993,8 +3985,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                         addContentRow(makeCardSection(PeriodSectionView(model: model.cacheSection, selectedIndex: cachePeriod,
                             expanded: cacheExpanded, target: self, action: #selector(toggleCache),
                             chipAction: #selector(toggleCachePeriod(_:)))))
-                    case .daily:
-                        addContentRow(makeCardSection(makeDailySection(model, reusing: existingChart)))
                     case .quotaHistory:
                         addContentRow(makeCardSection(makeQuotaHistorySection(model)))
                     case .tools:
@@ -4601,7 +4591,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
     func resetQuotaHistoryAccount() {
         quotaHistoryUI.reset()
-        activeDailyChart?.clearSelectionForAccountChange()
+        if showingAccountTrend { activeDailyChart?.clearSelectionForAccountChange() }
         resetSummaryExpansion()
         invalidateRefreshFeedback()
         revealNextAccount = isOpen
@@ -4611,28 +4601,98 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
     @objc private func toggleQuotaHistory() { toggleCard(.quotaHistory) }
 
-    private func makeDailySection(_ model: UsagePanelModel, reusing chart: DailyUsageChart? = nil) -> NSView {
+    private func detachDailyChart() -> DailyUsageChart? {
+        guard let chart = activeDailyChart else { return nil }
+        (chart.superview as? NSStackView)?.removeArrangedSubview(chart)
+        chart.removeFromSuperview()
+        return chart
+    }
+
+    private func trendIsStale(_ model: UsagePanelModel, now: Date) -> Bool {
+        let sampled = showingAccountTrend ? model.official?.fetchedAt : model.localTrend?.sampledAt
+        return sampled.map { now.timeIntervalSince($0) > UsageFreshness.staleSeconds } ?? false
+    }
+
+    private func makeUsageScopeButton() -> NSButton {
+        let button = PanelActionButton(frame: .zero)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.target = self
+        button.action = #selector(toggleUsageScope(_:))
+        button.identifier = NSUserInterfaceItemIdentifier("usage-scope")
+        button.isBordered = false
+        button.pointingHandCursor = true
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 5
+        button.contentTintColor = .secondaryLabelColor
+        button.imagePosition = .imageLeading
+        let symbol = showingAccountTrend ? "chevron.left" : "person.crop.circle"
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
+        let text = showingAccountTrend ? "返回本机" : "账号趋势"
+        button.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        button.setAccessibilityLabel(showingAccountTrend ? "返回本机用量" : "查看当前账号用量趋势")
+        button.toolTip = showingAccountTrend ? "返回这台 Mac 上所有账号和工具的用量" : "单独查看当前账号的官方用量与今日估算"
+        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        button.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        return button
+    }
+
+    private func makeUsageCard(_ model: UsagePanelModel, reusing chart: DailyUsageChart?) -> PanelCardView {
+        let root = PanelUI.stack(spacing: 8)
+        let account = showingAccountTrend && codexExpanded
+        if account {
+            let heading = PanelSectionHeading.make(title: "账号用量趋势", symbol: PanelVisuals.dailySymbol,
+                expanded: true, target: self, action: #selector(toggleCodex), accessory: makeUsageScopeButton(),
+                toolTip: "仅查看当前账号。累计和历史来自官方，空心柱表示今日估算。")
+            PanelUI.addFullWidth(heading, to: root)
+        } else {
+            let table = TokenSectionView(model: model.codexTokens, expanded: codexExpanded,
+                expandedBuckets: expandedCodexBuckets, target: self, action: #selector(toggleCodex),
+                bucketAction: #selector(toggleCodexBucket(_:)), accessory: codexExpanded ? makeUsageScopeButton() : nil)
+            PanelUI.addFullWidth(table, to: root)
+            guard codexExpanded, model.localTrend != nil else { return makeCardSection(root) }
+            PanelUI.addFullWidth(PanelUI.separator(), to: root)
+        }
+        PanelUI.addFullWidth(makeUsageTrend(model, account: account, reusing: chart), to: root)
+        return makeCardSection(root)
+    }
+
+    private func makeUsageTrend(_ model: UsagePanelModel, account: Bool, reusing chart: DailyUsageChart?) -> NSView {
         let root = PanelUI.stack(spacing: 6)
-        let heading = PanelSectionHeading.make(title: PanelCardID.daily.title, symbol: PanelVisuals.dailySymbol,
-            expanded: dailyExpanded, target: self,
-            action: #selector(toggleDaily), toolTip: "官方账号累计和每日 Token；覆盖范围与源时区尚未确认",
-            summary: model.official?.lifetime.map { "累计 " + Fmt.tokensAbbr($0) })
-        PanelUI.addFullWidth(heading, to: root)
-        guard dailyExpanded else { return root }
-        if model.official?.lifetime == nil && (model.official?.days.isEmpty ?? true) {
+        let now = Date()
+        let today = LocalScanDay.key(now)
+        let estimate = account ? model.accountEstimate : nil
+        if account, model.official?.lifetime == nil && (model.official?.days.isEmpty ?? true) && estimate?.day != today {
             let message = model.officialError.map { "暂无账号用量数据 · " + $0 } ?? "暂无账号用量数据"
             PanelUI.addFullWidth(PanelUI.label(message, size: 11, color: .secondaryLabelColor), to: root)
             return root
         }
-        let total = PanelUI.label(Fmt.tokensAbbr(model.official?.lifetime), size: 16, weight: .semibold, monospacedDigits: true)
-        // PRD 5.1：悬停可读未缩写总数、来源与最近成功查询时间
-        if let snapshot = model.official, let lifetime = snapshot.lifetime {
+        let amount = account ? model.official?.lifetime : model.localTrend?.total(last: 30)
+        let partial = !account && model.localTrend?.isPartial == true
+        let displayedTotal = partial ? model.codexTokens.buckets.last?.total ?? "--" : Fmt.tokensAbbr(amount)
+        let total = PanelUI.label(displayedTotal, size: 16, weight: .semibold, monospacedDigits: true)
+        if account, let snapshot = model.official, let lifetime = snapshot.lifetime {
             total.toolTip = String(format: "%.0f Token · 来源：官方账号用量 · 最后成功 %@", lifetime, Fmt.time(snapshot.fetchedAt))
+        } else if partial {
+            total.toolTip = "近 30 天已读取的本机用量，部分来源未更新。"
+        } else if !account, let trend = model.localTrend, let amount {
+            total.toolTip = String(format: "%.0f Token · 本机近 30 天 · 扫描于 %@", amount, Fmt.dayTime(trend.sampledAt))
         } else {
-            total.toolTip = "暂无累计数据"
+            total.toolTip = account ? "暂无累计数据" : "近 30 天本机数据不全"
         }
-        let dailyChart = chart ?? DailyUsageChart(snapshot: model.official, scannedToday: model.officialTodayFill)
-        if chart != nil { dailyChart.update(snapshot: model.official, scannedToday: model.officialTodayFill) }
+        let dailyChart: DailyUsageChart
+        let compared: (UsageComparison.Item, UsageComparison.Item)
+        if account {
+            dailyChart = chart ?? DailyUsageChart(snapshot: model.official, estimate: estimate)
+            chart?.update(snapshot: model.official, estimate: estimate)
+            compared = UsageComparison.evaluate(snapshot: model.official, now: now, estimate: estimate)
+        } else {
+            dailyChart = chart ?? DailyUsageChart(local: model.localTrend, now: now)
+            chart?.update(local: model.localTrend, now: now)
+            compared = UsageComparison.evaluate(local: model.localTrend, now: now)
+        }
         let readingValue = PanelUI.label("", size: 11, weight: .semibold, color: PanelAccent.codex.color, wrapping: false)
         let readingDate = PanelUI.label("", size: 10, color: .secondaryLabelColor, wrapping: false)
         readingValue.alignment = .right
@@ -4645,12 +4705,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let totalRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 7)
         totalRow.heightAnchor.constraint(equalToConstant: 28).isActive = true
         totalRow.addArrangedSubview(total)
-        totalRow.addArrangedSubview(PanelUI.label("累计 Token", size: 10, color: .secondaryLabelColor, wrapping: false))
+        totalRow.addArrangedSubview(PanelUI.label(account ? "官方累计" : (partial ? "近 30 天部分" : "近 30 天累计"), size: 10, color: .secondaryLabelColor, wrapping: false))
         totalRow.addArrangedSubview(PanelUI.spacer())
         totalRow.addArrangedSubview(reading)
         PanelUI.addFullWidth(totalRow, to: root)
         PanelUI.addFullWidth(dailyChart, to: root)
-        let compared = UsageComparison.evaluate(snapshot: model.official, now: Date(), todayFill: model.officialTodayFill)
         let comparison: NSView
         if compared.0.value == .insufficient, compared.1.value == .insufficient,
            let reason = compared.0.unavailableReason, reason == compared.1.unavailableReason {
@@ -4677,22 +4736,43 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         PanelUI.addFullWidth(comparison, to: comparisonContainer)
         PanelUI.addFullWidth(comparisonMessage, to: comparisonContainer)
         PanelUI.addFullWidth(comparisonContainer, to: root)
+        let queriedAt = Fmt.dayTime(account ? model.official?.fetchedAt : model.localTrend?.sampledAt)
+        let officialToday = model.official?.days[today]
+        func exactTokens(_ amount: Double) -> String {
+            amount.formatted(.number.precision(.fractionLength(0))) + " Token"
+        }
         dailyChart.onReadingChange = { [weak readingValue, weak readingDate, weak comparison, weak comparisonMessage] day, value, difference in
             let parts = value.components(separatedBy: "（")
             readingValue?.stringValue = parts[0]
             readingValue?.textColor = (day?.entry ?? .missing) == .missing ? .secondaryLabelColor : PanelAccent.codex.color
             let qualifier = parts.count > 1 ? parts[1].replacingOccurrences(of: "）", with: "") : ""
-            let shortQualifier = qualifier.contains("本机补值") ? "本机补值" : qualifier
-            readingDate?.stringValue = (day?.date ?? "") + (shortQualifier.isEmpty ? "" : " · " + shortQualifier)
-            readingValue?.toolTip = value
-            readingDate?.toolTip = value
+            readingDate?.stringValue = (day?.date ?? "") + (qualifier.isEmpty ? "" : " · " + qualifier)
+            let detail: String
+            if !account, let day, case .reported(let amount) = day.entry {
+                detail = "\(day.date) · 本机用量 \(exactTokens(amount))\n包含这台 Mac 上各账号和工具的记录，扫描于 \(queriedAt)"
+            } else if let day, case .scanned(let amount) = day.entry {
+                let reported = officialToday.map { "官方暂计 \(exactTokens($0))（\(queriedAt) 查询）" } ?? "官方暂无今日数据"
+                detail = "\(day.date) · 本机估算 \(exactTokens(amount))\n\(reported)\n"
+                    + "仅计入套餐和周重置时间匹配当前账号的 Codex 请求。两个数值不相加。"
+            } else if let day, case .reported(let amount) = day.entry {
+                let timing = day.isToday ? "，今日统计可能有延迟" : ""
+                let matched = day.isToday && estimate?.day == day.date ? estimate.map { "\n本机估算 \(exactTokens($0.tokens))，已采用官方值。" } : nil
+                detail = "\(day.date) · 当前账号官方用量 \(exactTokens(amount))\n"
+                    + "上次成功查询 \(queriedAt)\(timing)" + (matched ?? "")
+                    + "\n本机用量按这台 Mac 上各账号和工具的记录汇总。"
+            } else {
+                detail = value
+            }
+            readingValue?.toolTip = detail
+            readingDate?.toolTip = detail
+            readingValue?.setAccessibilityHelp(detail)
             comparison?.isHidden = difference != nil
             comparisonMessage?.isHidden = difference == nil
             comparisonMessage?.stringValue = difference ?? ""
             comparisonMessage?.setAccessibilityValue(difference)
         }
-        if let error = model.officialError { PanelUI.addFullWidth(PanelUI.label(error, size: 10, color: .secondaryLabelColor), to: root) }
-        if let snapshot = model.official, Date().timeIntervalSince(snapshot.fetchedAt) > UsageFreshness.staleSeconds {
+        if account, let error = model.officialError { PanelUI.addFullWidth(PanelUI.label(error, size: 10, color: .secondaryLabelColor), to: root) }
+        if account, let snapshot = model.official, now.timeIntervalSince(snapshot.fetchedAt) > UsageFreshness.staleSeconds {
             PanelUI.addFullWidth(PanelUI.label("数据已过期 · 最后成功 \(Fmt.dayTime(snapshot.fetchedAt))", size: 10, color: .secondaryLabelColor), to: root)
         }
         return root
@@ -4988,12 +5068,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             return fail("drag reorder, cancellation or visibility")
         }
 
-        // 排序：把「工具明细」上移，原末位「缓存命中」保持殿后（9 卡默认末两位 = 模型响应、缓存命中）；
+        // 排序：把「工具明细」上移，原末位「缓存命中」保持殿后（8 卡默认末两位 = 模型响应、缓存命中）；
         // 重建行后焦点必须落回同一行的上移按钮
         guard let toolsUp = button("上移" + PanelCardID.tools.title, in: settings),
               toolsUp.isEnabled, let focusWindow = toolsUp.window else { return fail("up button") }
         toolsUp.performClick(nil)
-        guard panelLayout.order.firstIndex(of: .tools) == 5, panelLayout.visibleOrder.last == .cache else {
+        guard panelLayout.order.firstIndex(of: .tools) == 4, panelLayout.visibleOrder.last == .cache else {
             return fail("move up")
         }
         let movedFocus = button("上移" + PanelCardID.tools.title, in: settings)
@@ -5008,22 +5088,22 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             return fail("focus across rebuild")
         }
 
-        // 隐藏两张卡并「完成」：重建后实际卡片随之变化（9 卡默认 − 隐藏 2 = 7）
-        panelLayout.setVisible(false, for: .daily)
+        // 隐藏两张卡并「完成」：重建后实际卡片随之变化（8 卡默认 − 隐藏 2 = 6）
+        panelLayout.setVisible(false, for: .tokens)
         panelLayout.setVisible(false, for: .tools)
         guard let finish = button("完成卡片设置", in: settings) else { return fail("finish button") }
         finish.performClick(nil)
         guard !showingCardSettings, editor() == nil else { return fail("finish") }
         stack.layoutSubtreeIfNeeded()
         let cards = stack.arrangedSubviews.compactMap { $0 as? PanelCardView }
-        guard cards.count == 7, verifyCardLayoutForPreview() else { return fail("rebuild after finish count=\(cards.count)") }
+        guard cards.count == PanelCardID.allCases.count - 2, verifyCardLayoutForPreview() else { return fail("rebuild after finish count=\(cards.count)") }
 
         // 重开设置页：内存布局保留（隐藏与顺序都在）
         showCardSettings()
-        guard let reopened = editor(), reopened.layout.isVisible(.daily) == false,
+        guard let reopened = editor(), reopened.layout.isVisible(.tokens) == false,
               reopened.layout.visibleOrder.last == .cache else { return fail("layout retained") }
 
-        // 恢复默认 + 完成：回到 9 卡默认布局
+        // 恢复默认 + 完成：回到 8 卡默认布局
         let customLayout = panelLayout
         guard let reset = button("恢复默认卡片布局", in: reopened) else {
             return fail("reset button")
@@ -5038,7 +5118,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard !showingCardSettings, isOpen, editor() == nil else { return fail("Escape did not finish settings") }
         stack.layoutSubtreeIfNeeded()
         let restored = stack.arrangedSubviews.compactMap { $0 as? PanelCardView }
-        guard restored.count == 9, verifyCardLayoutForPreview() else { return fail("restored count=\(restored.count)") }
+        guard restored.count == PanelCardID.allCases.count, verifyCardLayoutForPreview() else { return fail("restored count=\(restored.count)") }
 
         for iteration in 1...20 {
             showCardSettings()
@@ -5214,9 +5294,24 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleCodex() { toggleCard(.tokens) }
+    @objc private func toggleCodex() {
+        showingAccountTrend = false
+        toggleCard(.tokens)
+    }
     @objc private func toggleExternal() { toggleCard(.tools) }
-    @objc private func toggleDaily() { toggleCard(.daily) }
+    @objc private func toggleUsageScope(_ sender: NSButton) {
+        let hadFocus = sender.window?.firstResponder === sender
+        activeDailyChart?.clearSelectionForAccountChange()
+        showingAccountTrend.toggle()
+        refreshPanelLayout(animating: .tokens)
+        if hadFocus, let button = usageScopeButton { button.window?.makeFirstResponder(button) }
+    }
+
+    private var usageScopeButton: NSButton? {
+        renderedCards[.tokens].flatMap { card in
+            descendants(card).compactMap { $0 as? NSButton }.first { $0.action == #selector(toggleUsageScope(_:)) }
+        }
+    }
     @objc private func toggleResponse() { toggleCard(.response) }
     @objc private func toggleCache() { toggleCard(.cache) }
     @objc private func toggleCodexBucket(_ sender: NSButton) {
@@ -5872,7 +5967,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     func expandToolsForPreview() { panelLayout.setExpanded(true, for: .tools) }
-    func collapseDailyForPreview() { panelLayout.setExpanded(false, for: .daily) }
+    func collapseDailyForPreview() { panelLayout.setExpanded(false, for: .tokens) }
     /// 用假数据串联检查页头热区、刷新反馈、错误详情和两种打开方式。
     func verifyPanelPolishForPreview() -> Bool {
         guard isPreviewMode, isOpen, let original = model, let anchor = anchorButton,
@@ -5887,8 +5982,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               heading.hitTest(heading.convert(NSPoint(x: 4, y: 10), to: container)) === heading
         else { print("PANEL_POLISH header hit area"); return false }
         // 从标题左侧的图标热区真实点击一次，空白区也使用相同路径。
-        let wasOpen = dailyExpanded
-        if let daily = renderedCards[.daily],
+        let wasOpen = codexExpanded
+        if let daily = renderedCards[.tokens],
            let row = descendants(daily).compactMap({ $0 as? PanelHeadingRow }).first,
            let window = row.window {
             row.scrollToVisible(row.bounds)
@@ -5902,8 +5997,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 windowNumber: window.windowNumber, context: nil, eventNumber: 65, clickCount: 1, pressure: 1)
                 else { return false }
             window.sendEvent(event)
-            guard dailyExpanded != wasOpen else { print("PANEL_POLISH whole heading"); return false }
-            toggleDaily()
+            guard codexExpanded != wasOpen else { print("PANEL_POLISH whole heading"); return false }
+            toggleCodex()
         } else { return false }
         let before = original.quotas
         var next = original
@@ -5949,12 +6044,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         panelLayout.setVisible(true, for: .tibo)
         next = original
         next.officialError = "测试账号请求失败"
-        panelLayout.setExpanded(false, for: .daily)
+        panelLayout.setExpanded(false, for: .tokens)
         finishWith(next)?.performClick(nil)
-        guard showingFailures, !dailyExpanded,
+        guard showingFailures, !codexExpanded,
               descendants(stack).contains(where: { ($0 as? NSTextField)?.stringValue == "账号用量 · 测试账号请求失败" })
         else { print("PANEL_POLISH collapsed failure"); return false }
-        panelLayout.setExpanded(wasOpen, for: .daily)
+        panelLayout.setExpanded(wasOpen, for: .tokens)
         next = original
         for i in next.quotas.indices { next.quotas[i].notices = [.init(text: "刷新失败：测试超时", level: .error)] }
         next.codexTokens.notices = [.init(text: "测试来源未更新", level: .error)]
@@ -6083,15 +6178,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             case .tibo: ok = inner.contains {
                 ($0 as? NSTextField)?.stringValue == "Tibo 重置动态" || ($0 as? NSButton)?.title == "Tibo 重置动态"
             }
-            case .tokens: ok = inner.contains(where: { $0 is TokenSectionView })
+            case .tokens:
+                let buttons = inner.compactMap { $0 as? PanelDisclosureButton }.filter { $0.action == #selector(toggleCodex) }
+                ok = buttons.count == 2 && inner.contains(where: { $0 is TokenSectionView }) == !showingAccountTrend
+                    && (usageScopeButton != nil) == codexExpanded
             case .cache, .response:
                 let expanded = panelLayout.isExpanded(id)
                 ok = inner.contains(where: { $0 is PeriodSectionView })
                     && inner.filter({ $0 is ToolPeriodButton }).count == (expanded ? 3 : 0)
                     && inner.contains(where: { ($0 as? NSButton)?.accessibilityLabel() == "口径说明" }) == (expanded && id == .response)
-            case .daily:
-                let buttons = inner.compactMap { $0 as? PanelDisclosureButton }.filter { $0.action == #selector(toggleDaily) }
-                ok = buttons.count == 2
             case .quotaHistory:
                 let buttons = inner.compactMap { $0 as? PanelDisclosureButton }.filter { $0.action == #selector(toggleQuotaHistory) }
                 if quotaHistoryExpanded { historyCardHeight = card.frame.height }
@@ -6265,17 +6360,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         responseChips()[1].performClick(nil)
         guard responsePeriod == 1 else { return false }
         func dailyButtons() -> [PanelDisclosureButton] {
-            descendants(stack).compactMap { $0 as? PanelDisclosureButton }.filter { $0.action == #selector(toggleDaily) }
+            descendants(stack).compactMap { $0 as? PanelDisclosureButton }.filter { $0.action == #selector(toggleCodex) }
         }
         guard dailyButtons().count == 2 else { return false }
         dailyButtons()[0].performClick(nil)
-        guard !dailyExpanded, descendants(stack).compactMap({ $0 as? DailyUsageChart }).isEmpty else { return false }
+        guard !codexExpanded, descendants(stack).compactMap({ $0 as? DailyUsageChart }).isEmpty else { return false }
         update(model: model)
-        guard !dailyExpanded, toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2],
+        guard !codexExpanded, toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2],
               dailyButtons().count == 2, verifyCardLayoutForPreview() else { return false }
         guard window.makeFirstResponder(dailyButtons()[1]) else { return false }
         window.sendEvent(space)
-        return dailyExpanded && descendants(stack).compactMap({ $0 as? DailyUsageChart }).count == 1
+        return codexExpanded && descendants(stack).compactMap({ $0 as? DailyUsageChart }).count == 1
     }
 
     func prepareQuotaReopenForPreview() {
@@ -6288,12 +6383,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         quotaHistoryReopenExpected = nil
         return quotaHistoryUI.browser.selectedCycleID == expected.0 && quotaHistoryUI.browser.olderPage == expected.1
     }
-    func prepareReopenStateForPreview() { if dailyExpanded { toggleDaily() } }
+    func prepareReopenStateForPreview() { if codexExpanded { toggleCodex() } }
     func verifyReopenStateForPreview() -> Bool {
-        let intact = !dailyExpanded && externalExpanded && toolPeriod == 1 && responseExpanded && !cacheExpanded
+        let intact = !codexExpanded && externalExpanded && toolPeriod == 1 && responseExpanded && !cacheExpanded
             && expandedCodexBuckets == [0, 2] && verifyCardLayoutForPreview()
-        if !dailyExpanded { toggleDaily() }
+        if !codexExpanded { toggleCodex() }
         return intact
+    }
+
+    var dailyReadingForPreview: String? { activeDailyChart?.selectedTextForPreview }
+
+    @discardableResult func selectUsageScopeForPreview(account: Bool) -> Bool {
+        guard isPreviewMode else { return false }
+        if showingAccountTrend != account { usageScopeButton?.performClick(nil) }
+        return showingAccountTrend == account
     }
 
     private func chartReadoutWithinBoundsForPreview(_ chart: DailyUsageChart) -> Bool {
@@ -6314,8 +6417,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     func verifyChartInteractionsForPreview() -> Bool {
-        guard let chart = descendants(stack).compactMap({ $0 as? DailyUsageChart }).first,
-              let window = chart.window else { return false }
+        guard let data = model, let local = data.localTrend, !showingAccountTrend,
+              let initial = activeDailyChart, data.codexTokens.buckets.count == 3,
+              zip([1, 7, 30], data.codexTokens.buckets).allSatisfy({ Fmt.tokensAbbr(local.total(last: $0.0)) == $0.1.total }),
+              showChartHoverForPreview(index: 29), initial.selectedTextForPreview.contains(data.codexTokens.buckets[0].total + " Token（今日）"),
+              showChartHoverForPreview(index: 28),
+              initial.selectedTextForPreview.contains(Fmt.tokensAbbr(local.days[LocalUsageTrend.dateKeys(ending: local.sampledAt, count: 2)[1]])),
+              let window = initial.window, window.makeFirstResponder(initial),
+              let pin = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                  windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)
+        else { print("local table and chart failed"); return false }
+        initial.keyDown(with: pin)
+        guard showChartHoverForPreview(index: 27),
+              (initial.accessibilityValue() as? String)?.contains("→") == true,
+              selectUsageScopeForPreview(account: true), activeDailyChart?.cancelComparison() == false
+        else { print("device trend selection leaked across scopes"); return false }
+        defer { selectUsageScopeForPreview(account: false) }
+        guard let chart = activeDailyChart, chart.window === window else { return false }
         chart.scrollToVisible(chart.bounds)
         chart.updateTrackingAreas()
         func move(_ index: Int) -> Bool {
@@ -6334,7 +6452,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         // 无障碍与固定读数必须同步显示当日状态。
         guard let todayLabel = chart.accessibilityValue() as? String,
-              todayLabel.contains(multiAccount ? "今日暂无账号数据" : "本机补值") else { return false }
+              todayLabel.contains(multiAccount ? "今日暂无账号数据" : "本机估算") else { return false }
         func hasCombinedNotice() -> Bool {
             descendants(stack).contains { $0.identifier?.rawValue == "daily-comparison-unavailable" && !$0.isHidden }
         }
@@ -6392,14 +6510,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             guard descendants(stack).contains(where: { $0 === chart }),
                   chart.selectedIndexForPreview == 28, window.firstResponder === chart else { return false }
         }
-        // .daily 稳定替换分支：只变 officialTodayFill（本机补今日）触发 replace，
+        // 账号视图的稳定替换分支：只变 accountEstimate（本机估算）触发 replace，
         // 验证 chart 实例复用、卡片对象确实换新、选中日与焦点随替换保留
-        let oldDailyCard = renderedCards[.daily]
-        fixture.officialTodayFill = (fixture.officialTodayFill ?? 0) + 7
+        let oldDailyCard = renderedCards[.tokens]
+        fixture.accountEstimate = AccountTodayEstimate(day: LocalScanDay.key(Date()), tokens: (fixture.accountEstimate?.tokens ?? 0) + 7)
         update(model: fixture)
         let charts = descendants(stack).compactMap { $0 as? DailyUsageChart }
-        guard charts.count == 1, charts[0] === chart, renderedCards[.daily] !== oldDailyCard,
-              let dailyCard = renderedCards[.daily], descendants(dailyCard).contains(where: { $0 === chart }),
+        guard charts.count == 1, charts[0] === chart, renderedCards[.tokens] !== oldDailyCard,
+              let dailyCard = renderedCards[.tokens], descendants(dailyCard).contains(where: { $0 === chart }),
               chart.selectedIndexForPreview == 28, window.firstResponder === chart,
               comparisonText()?.contains("+10M Token") == true,
               chartReadoutWithinBoundsForPreview(chart) else { return false }
@@ -6679,6 +6797,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         revealNextAccount = false
         focusedTibo = nil
         returnPosition = nil
+        showingAccountTrend = false
         activeDailyChart?.clearSelectionForAccountChange()
         resetSummaryExpansion()
         invalidateRefreshFeedback()
@@ -6821,7 +6940,7 @@ final class TokenBucketRow: NSButton {
 
 private final class TokenSectionView: NSView {
     init(model: UsagePanelModel.TokenSection, expanded: Bool, expandedBuckets: Set<Int>,
-         target: AnyObject, action: Selector, bucketAction: Selector, noteAction: Selector? = nil) {
+         target: AnyObject, action: Selector, bucketAction: Selector, accessory: NSView? = nil, noteAction: Selector? = nil) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 4)
@@ -6839,7 +6958,7 @@ private final class TokenSectionView: NSView {
         }
         let header = PanelSectionHeading.make(title: model.title, symbol: model.accent.symbol,
             expanded: expanded, target: target, action: action,
-            inlineAccessory: noteAccessory, summary: model.buckets.first.flatMap {
+            accessory: accessory, inlineAccessory: noteAccessory, toolTip: "本机所有账号和工具的用量，按本地日历统计", summary: model.buckets.first.flatMap {
                 $0.hasData ? "今天 " + $0.total : nil
             })
         PanelUI.addFullWidth(header, to: root)
@@ -7208,6 +7327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 非当前账号的摘要供菜单和用量进度展示，不写周期历史；登录流程同一时刻只跑一个
     private let managedAccounts = ManagedAccountStore()
     private var accountSummaries: [String: AccountSummary] = [:]
+    private lazy var accountWindowOwners = AccountWindowOwners(defaults: visualPreview ? nil : .standard)
     private var accountLoginInFlight = false
     // 预览/回归的账号夹具：不读生产存储，也不读 ~/.codex/auth.json
     private var previewAccountRows: [AccountRowModel]?
@@ -7633,11 +7753,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if arguments.contains("--visual-preview-events") || arguments.contains("--visual-preview-hover-fixture") {
             let ordered = demoDays.keys.sorted(); demoDays.removeValue(forKey: ordered[0]); demoDays[ordered[1]] = 0
             demoDays.removeValue(forKey: ordered[2])
-            demoDays.removeValue(forKey: ordered[29])   // 单 CLI 显示补值，多账号保留缺失
+            demoDays.removeValue(forKey: ordered[29])   // 单账号夹具模拟可匹配请求，多账号夹具保留缺失
         }
         usage.official = OfficialUsageSnapshot(lifetime: 3_180_000_000, days: demoDays, fetchedAt: Date(),
             sparsePolicy: arguments.contains("--visual-preview-events") || arguments.contains("--visual-preview-hover-fixture") ? .officialActivity : .unknown)
         let external = [usage.extToday!, usage.ext7d!, usage.ext30d!]
+        usage.localTrend = LocalUsageTrend.preview(now: now, local: [usage.tokensToday!, usage.tokens7d!, usage.tokens30d!],
+                                                  external: external, partial: arguments.contains("--visual-preview-states"))
         // 将现有模拟量按模型分给两个工具，保持各周期工具明细与合计完全一致。
         for (tool, model) in [("Proma", "gpt-5.6-sol"), (NowledgeUsageReader.name, "gpt-5.5")] {
             usage.externalTools[tool] = external.map {
@@ -7650,6 +7772,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.sourceStatus = ["Codex": .available, "Proma": .available, NowledgeUsageReader.name: .available,
                               "Claude Code": .absent, "Hermes": .absent]
         if arguments.contains("--visual-preview-pro") { usage.planType = "pro"; usage.fiveHour = nil; usage.fiveHourNotApplicable = true }
+        if arguments.contains("--visual-preview-events") || arguments.contains("--visual-preview-hover-fixture"),
+           let reset = usage.sevenDay?.reset?.timeIntervalSince1970 {
+            usage.sevenDay?.reset = Date(timeIntervalSince1970: floor(reset))
+            if let key = AccountUsageWindow(plan: usage.planType, reset: floor(reset)) {
+                usage.tokensToday?.accountTotals[key] = 1_500_000
+            }
+        }
         fiveHourLastOK = now
         // 稍早于 now：预览 footer 显示「HH:mm 更新」的典型成功路径
         sevenDayLastOK = arguments.contains("--visual-preview-full") ? now : now.addingTimeInterval(-120)
@@ -7670,7 +7799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.extToday = nil
             usage.ext7d = nil
             usage.ext30d = nil
-            usage.official = nil; usage.externalTools = [:]
+            usage.official = nil; usage.localTrend = nil; usage.externalTools = [:]
         } else if arguments.contains("--visual-preview-states") {
             usage.fiveHour = QuotaWindow(usedPercent: 65, reset: now + 18_000)
             usage.sevenDay = nil
@@ -7761,6 +7890,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))
             }
+        }
+        if arguments.contains(where: { $0.hasPrefix("--visual-preview-account-usage") }) {
+            configureAccountUsagePreview(plus: arguments.contains("--visual-preview-account-usage-plus"))
         }
         if arguments.contains("--visual-preview-tools") { panelController.expandToolsForPreview() }
         if arguments.contains("--visual-preview-daily-collapsed") { panelController.collapseDailyForPreview() }
@@ -7877,6 +8009,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard self.ensurePreviewPanelOpen() else {
                         fputs("CodexUsage visual preview: panel did not open\n", stderr); exit(1)
                     }
+                    if arguments.contains(where: { $0.hasPrefix("--visual-preview-account-usage") }) {
+                        self.panelController.selectUsageScopeForPreview(account: true)
+                    }
                     if arguments.contains(where: { $0.hasPrefix("--visual-preview-quota-history") }) { self.panelController.scrollQuotaHistoryForPreview() }
                     if arguments.contains("--visual-preview-scroll-end") {
                         _ = self.panelController.scrollToEndForPreview()
@@ -7970,6 +8105,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// 同一秒重置的两个套餐，共用同一份模拟设备扫描。只改变面板选中的账号。
+    private func configureAccountUsagePreview(plus: Bool) {
+        let now = Date()
+        let reset = floor(now.timeIntervalSince1970) + 86_400
+        let team = AccountSource.managed("preview-plus")
+        func row(_ source: AccountSource, plan: String, name: String) -> AccountRowModel {
+            let five = plan == "plus" ? QuotaWindow(usedPercent: 10, reset: now + 7_200) : nil
+            let quota = QuotaData(fiveHour: five, sevenDay: QuotaWindow(usedPercent: 45, reset: Date(timeIntervalSince1970: reset)),
+                                  planType: plan, resetCredits: 0)
+            return AccountRowModel(source: source, title: name, tag: nil, isCurrent: false,
+                remaining5h: five == nil ? nil : 90, remaining7d: 55, status: .ok, background: AccountSummary(quota))
+        }
+        previewAccountRows = [row(.cli, plan: "pro", name: "studio@example.com"),
+                              row(team, plan: "plus", name: "work@example.com")]
+        usage.tokensToday?.accountTotals = [AccountUsageWindow(plan: "pro", reset: reset)!: 1_200_000,
+                                            AccountUsageWindow(plan: "plus", reset: reset)!: 300_000]
+        usage.official?.days[LocalScanDay.key(now)] = 90_000
+        selectAccount(plus ? team : .cli)
+    }
+
     /// 账号切换菜单的离线回归（--visual-preview-account-switcher-test）：先查菜单结构，
     /// 再经「菜单项 action → 控制器回调 → selectAccount」的真实链路切换，断言页头邮箱跟随、
     /// 续期失效的行不可选。夹具由 configureVisualPreview 注入，不读生产存储。
@@ -7998,6 +8153,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard panelController.activateAccountRowForPreview(index: 0),
               panelController.headerTextsForPreview().contains("preview@example.com"),
               current() == ["preview@example.com"] else { return fail("switch back to Codex CLI account") }
+        configureAccountUsagePreview(plus: false)
+        guard panelController.dailyReadingForPreview?.contains("4.87M Token（今日）") == true,
+              panelController.selectUsageScopeForPreview(account: true),
+              panelController.dailyReadingForPreview?.contains("约 1.2M Token（本机估算）") == true,
+              panelController.activateAccountRowForPreview(index: 1),
+              panelController.dailyReadingForPreview?.contains("约 300K Token（本机估算）") == true,
+              panelController.activateAccountRowForPreview(index: 0),
+              panelController.dailyReadingForPreview?.contains("约 1.2M Token（本机估算）") == true else {
+            return fail("account estimate did not follow Pro → Plus → Pro")
+        }
+        usage.official?.days[LocalScanDay.key(Date())] = 1_300_000
+        rebuildMenu(force: true)
+        guard panelController.dailyReadingForPreview?.contains("官方 1.3M Token") == true else {
+            return fail("official count did not replace estimate")
+        }
+        guard panelController.selectUsageScopeForPreview(account: false),
+              panelController.dailyReadingForPreview?.contains("4.87M Token（今日）") == true,
+              panelController.activateAccountRowForPreview(index: 1),
+              panelController.dailyReadingForPreview?.contains("4.87M Token（今日）") == true else {
+            return fail("account switch affected the device chart")
+        }
         return panelController.isOpen
     }
 
@@ -8343,6 +8519,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let self, self.refreshEpoch == epoch {
                         self.applyTokens(r, day: day)
                         self.applyExternal(e, day: day)
+                        // 两边都采用本轮扫描后才构造趋势。禁止用上轮保留的合计拼接新日图。
+                        if (r.error == nil || r.isPartial || r.sourceStatus == .absent),
+                           (e.error == nil || e.isPartial), self.usage.today(on: day).complete {
+                            self.usage.localTrend = LocalUsageTrend.combine(
+                                local: r.sourceStatus == .absent ? [:] : r.dailyTotals, external: e.dailyTotals,
+                                now: sampleTime, isPartial: r.isPartial || e.isPartial)
+                        } else {
+                            self.usage.localTrend = nil
+                        }
                     }
                     group.leave()
                 }
@@ -8494,6 +8679,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // 活跃和后台请求都在通过身份及请求代次校验后登记。只保存不可逆账号摘要。
+    private func rememberSummary(_ result: QuotaData, key: String, identity: String?, now: Date = Date()) {
+        let summary = AccountSummary(result, cliIdentity: key == AccountSource.cli.summaryKey ? identity : nil, now: now)
+        accountSummaries[key] = summary
+        if !summary.failed, let window = summary.usageWindow, let owner = QuotaCycleCoordinator.accountKey(identity) {
+            accountWindowOwners.observe(window: window, owner: owner, now: now)
+        }
+    }
+
     private func invalidateSummary(_ key: String) {
         summaryVersions[key, default: 0] += 1
         quotaRequests.invalidate(key: key)
@@ -8508,7 +8702,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let version = summaryVersions[key, default: 0]
             let epoch = summaryEpoch
             let context = QuotaRequestContext(key: key, snapshot: other.snapshot, store: other.store)
-            let cliIdentity = key == AccountSource.cli.summaryKey ? CodexAuth.identity(other.snapshot) : nil
             quotaRequests.background(key: key, input: context, start: { [weak self] input, done in
                 guard let self, !self.screenAsleep, !self.systemAsleep,
                       self.summaryEpoch == epoch, self.summaryVersions[key, default: 0] == version,
@@ -8534,7 +8727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     return
                 }
-                self.accountSummaries[key] = AccountSummary(response.result, cliIdentity: cliIdentity)
+                self.rememberSummary(response.result, key: key, identity: CodexAuth.identity(current))
                 self.rebuildMenu()
             })
         }
@@ -8889,8 +9082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !visualPreview, let identity = accountIdentity {
             // 离开当前账号后可立刻展示上次摘要，新的后台请求随后覆盖它。
-            accountSummaries[accountSource.summaryKey] = AccountSummary(r,
-                cliIdentity: accountSource == .cli ? identity : nil, now: now)
+            rememberSummary(r, key: accountSource.summaryKey, identity: identity, now: now)
         }
         usage.fiveHourError = usage.fiveHourNotApplicable ? nil : (r.fiveHour == nil ? (r.fiveHourError ?? r.error) : nil)
         usage.sevenDayError = r.sevenDay == nil ? (r.sevenDayError ?? r.error) : nil
@@ -9180,7 +9372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusWriter.submit(info)
     }
 
-    // 下拉面板（九卡片自上而下，见 AGENTS.md 与 docs/project/11-usage-insights-prd.md）：
+    // 下拉面板（八张卡片自上而下，见 AGENTS.md 与 docs/project/11-usage-insights-prd.md）：
     // typed model 与网络/扫描数据在同一渲染入口组装；面板关闭时延迟构建至 openPanel(byHover:) 展开前。
     private func rebuildMenu(force: Bool = false) {
         if !visualPreview && !force && !panelController.isOpen { return }
@@ -9317,7 +9509,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let managedCount = visualPreview ? (previewAccountRows ?? []).filter {
             if case .managed = $0.source { return true }; return false
         }.count : managedAccounts.knownAccountCount
-        let overview = QuotaOverview.build(rows: managedCount == 0 ? [] : accountRowsForMenu(), live: quotas,
+        let accountRows = managedCount == 0 ? [] : accountRowsForMenu()
+        let overview = QuotaOverview.build(rows: accountRows, live: quotas,
                                           liveCount: liveCount, now: quotaNow) { source in
             guard !self.visualPreview else { return false }
             let identity: String?
@@ -9428,7 +9621,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 total: Fmt.runHitRate(combined), input: Fmt.tokensAbbr(combined.sumInput),
                 output: Fmt.runRequests(combined), models: rows, hasData: true)
         }
-        let today = usage.today(on: LocalScanDay.key(Date()))
+        let dayKey = LocalScanDay.key(quotaNow)
+        let today = usage.today(on: dayKey)
+        let trend = usage.localTrend?.sampleDay == dayKey && today.complete ? usage.localTrend : nil
         let todayBucket = today.complete ? merged("今天", today.local, today.external)
                                          : bucket("今天", "今天", total: nil, input: nil, output: nil)
         let codexBuckets = [todayBucket,
@@ -9485,11 +9680,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 胶囊内只显示短版本号（去 -dirty/-g<hash> 等尾巴）
         let displayVersion = BuildInfo.version.split(separator: "-").first.map(String.init) ?? BuildInfo.version
-        // 预览只使用账号夹具，避免读取真实账号存储，同时遵循相同的补值规则。
-        let fillSource = visualPreview ? (previewAccountRows?.first(where: { $0.isCurrent })?.source ?? .cli)
-                                       : managedAccounts.activeSource
-        let officialTodayFill = UsageAttribution.officialTodayFill(
-            source: fillSource, managedAccountCount: managedCount, localTotal: today.total)
+        // 切换账号时先清空额度，再用新账号实时额度匹配。设备和外部工具合计不参与。
+        let selectedSource = visualPreview ? (accountRows.first(where: { $0.isCurrent })?.source ?? .cli) : accountSource
+        let accountEstimate = AccountTodayEstimate.resolve(
+            usage: usage, source: selectedSource, managedCount: managedCount, rows: accountRows,
+            quotaAt: sevenDayLastOK, scannedAt: tokensLastOK, now: quotaNow) { window in
+                if self.visualPreview { return [window] }
+                guard self.accountSource == self.managedAccounts.activeSource,
+                      let owner = QuotaCycleCoordinator.accountKey(self.accountIdentity) else { return [] }
+                return self.accountWindowOwners.windows(for: owner, current: window, now: quotaNow)
+            }
         let codexPeriods = [today.local, usage.tokens7d, usage.tokens30d]
         let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
         let model = UsagePanelModel(
@@ -9501,14 +9701,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             resetCards: resetSection,
             tibo: tiboSection,
             tiboBanner: panelController.tiboAlerts.banner,
-            codexTokens: codexSection,
+            codexTokens: codexSection, localTrend: trend,
             responseSection: responseSection,
             cacheSection: cacheSection,
             official: usage.official, officialError: usage.officialError,
             quotaHistory: quotaHistorySnapshot,
             quotaHistoryAvailable: (visualPreview && !CommandLine.arguments.contains("--visual-preview-quota-history-unstable")) || QuotaCycleCoordinator.accountKey(accountIdentity) != nil,
             otherWindowOnly: showsOnlyOtherWindow,
-            officialTodayFill: officialTodayFill,
+            accountEstimate: accountEstimate,
             tools: codexPeriods.enumerated().map { period, codex in
                 var rows: [UsagePanelModel.ToolEntry] = []
                 if let value = codex { rows.append(.init(name: "Codex", total: value.total, input: value.input, output: value.output, status: usage.tokensError == nil ? .available : .failed)) }
@@ -10104,28 +10304,10 @@ func onceMode() {
 if !TiboPreview.demo, CommandLine.arguments.contains("--official-usage-check") {
     let accountStore = ManagedAccountStore()
     let activeAccount = accountStore.activeForDiagnostics()
-    let managedCount = accountStore.knownAccountCount
     switch OfficialUsageReader.read(expected: activeAccount.snapshot, current: { activeAccount.store.load() }) {
     case .success(let snapshot):
-        var todayFill: Double?
-        if UsageAttribution.allowsLocalTodayFill(source: activeAccount.source, managedAccountCount: managedCount) {
-            let sampled = Date()
-            let sampleDay = LocalScanDay.key(sampled)
-            let codex = TokenScanner.scan(now: sampled)
-            let external = ExternalTokenScanner.scan(now: sampled, nowledgeSource: .local)
-            var local = UsageData()
-            local.localSampleDay = sampleDay
-            local.externalSampleDay = sampleDay
-            local.nowledgeSampleDay = external.nowledgeSampleDay
-            local.localStatus = codex.sourceStatus
-            local.tokensToday = codex.today
-            local.extToday = external.today
-            local.extError = external.error
-            local.sourceStatus = external.sourceStatus
-            todayFill = local.today(on: LocalScanDay.key(Date())).total
-        }
-        let now = Date()
-        let comparison = UsageComparison.evaluate(snapshot: snapshot, now: now, todayFill: todayFill)
+        // 诊断仅核对官方读数，不扫描会话或推断账号。
+        let comparison = UsageComparison.evaluate(snapshot: snapshot, now: Date())
         print("official usage: success; dailyComparisonReady=\(comparison.0.value != .insufficient); weeklyComparisonReady=\(comparison.1.value != .insufficient) (values withheld)")
         exit(0)
     case .failure(let failure): print("official usage: \(failure)"); exit(1)

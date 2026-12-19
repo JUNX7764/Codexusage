@@ -69,13 +69,30 @@ case "cardDisclosure":
     let legacy = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "quota"], "hidden": ["tokens"]])
     store.set(legacy, forKey: PanelCardLayout.defaultsKey)
     layout = PanelCardLayout.load(store: store)
-    check(layout.order.first == .daily && !layout.isVisible(.tokens) && layout.collapsed == [.tools, .response, .cache],
-          "legacy order and hidden cards survive new defaults")
+    check(layout.order.first == .tokens && layout.isVisible(.tokens) && layout.collapsed == [.tools, .response, .cache],
+          "visible legacy trend becomes the merged usage card")
+    let trendOnly = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "cache"], "collapsed": ["daily"]])
+    check(PanelCardLayout.decoded(from: trendOnly)?.collapsed == [.tokens], "legacy trend-only disclosure")
+    for hidden in [[], ["tokens"], ["daily"], ["tokens", "daily"]] {
+        let old = try! JSONSerialization.data(withJSONObject: [
+            "order": ["daily", "tools", "quota", "cache", "tokens", "tibo", "resetCards", "quotaHistory", "response"],
+            "hidden": hidden + ["response"], "collapsed": ["daily", "tools"]
+        ])
+        let migrated = PanelCardLayout.decoded(from: old)!
+        check(migrated.order == [.tools, .quota, .cache, .tokens, .tibo, .resetCards, .quotaHistory, .response],
+              "merging must retain the local card position and other card ordering")
+        check(migrated.isVisible(.tokens) == (hidden.count < 2) && !migrated.isVisible(.response),
+              "only hiding both old cards should hide the merged card")
+        check(migrated.collapsed == [.tools], "local disclosure takes precedence over trend disclosure")
+        let saved = migrated.encoded()!
+        check(!String(decoding: saved, as: UTF8.self).contains("daily") && PanelCardLayout.decoded(from: saved) == migrated,
+              "migration must be stable after saving the eight-card layout")
+    }
     for id in PanelCardID.allCases { layout.setExpanded(true, for: id) }
     layout.save(store: store)
     check(PanelCardLayout.load(store: store).collapsed.isEmpty, "explicitly opened details survive restart")
     for id in PanelCardID.allCases { layout.setExpanded(false, for: id) }
-    check(layout.collapsed == [.daily, .quotaHistory, .tokens, .tools, .response, .cache], "only interactive cards can collapse")
+    check(layout.collapsed == [.quotaHistory, .tokens, .tools, .response, .cache], "only interactive cards can collapse")
     layout.setVisible(false, for: .cache)
     layout.move(.cache, direction: .up)
     layout.save(store: store)
@@ -94,8 +111,8 @@ case "layoutModel":
     check(!layout.isVisible(.tools) && !layout.visibleOrder.contains(.tools), "hide card")
     layout.setVisible(true, for: .tools)
     check(layout.isVisible(.tools), "re-show card")
-    layout.move(.daily, direction: .up)
-    check(layout.order.firstIndex(of: .daily)! < layout.order.firstIndex(of: .tokens)!, "move up")
+    layout.move(.tokens, direction: .up)
+    check(layout.order.firstIndex(of: .tokens)! < layout.order.firstIndex(of: .tibo)!, "move up")
     var top = PanelCardLayout.default
     top.move(.quota, direction: .up)
     check(top.order == PanelCardID.allCases, "move at top is a no-op")
@@ -106,12 +123,12 @@ case "layoutModel":
     var dragged = PanelCardLayout.default
     dragged.setVisible(false, for: .tools)
     dragged.setExpanded(true, for: .cache)
-    check(dragged.move(.quota, toInsertionIndex: 5)
-        && dragged.order == [.resetCards, .tibo, .tokens, .daily, .quota, .quotaHistory, .tools, .response, .cache],
+    check(dragged.move(.quota, toInsertionIndex: 4)
+        && dragged.order == [.resetCards, .tibo, .tokens, .quota, .quotaHistory, .tools, .response, .cache],
         "moving downward inserts after the crossed rows in their original order")
-    check(!dragged.move(.quota, toInsertionIndex: 4) && !dragged.move(.quota, toInsertionIndex: 5),
+    check(!dragged.move(.quota, toInsertionIndex: 3) && !dragged.move(.quota, toInsertionIndex: 4),
         "slots immediately before and after the source keep its place")
-    check(!dragged.move(.quota, toInsertionIndex: -1) && !dragged.move(.quota, toInsertionIndex: 10),
+    check(!dragged.move(.quota, toInsertionIndex: -1) && !dragged.move(.quota, toInsertionIndex: dragged.order.count + 1),
         "outside insertion slots are rejected")
     check(dragged.move(.quota, toInsertionIndex: dragged.order.count) && dragged.order.last == .quota,
         "moving beyond the last row appends the source")
@@ -128,11 +145,11 @@ case "layoutModel":
     check(PanelCardLayout.load(store: store) == .default, "corrupt falls back")
     store.removeObject(forKey: PanelCardLayout.defaultsKey)
     check(PanelCardLayout.load(store: store) == .default, "missing falls back")
-    let patched = PanelCardLayout(order: [.daily, .quota], hidden: [])
-    check(patched.order == [.daily, .quota] + PanelCardID.allCases.filter { $0 != .daily && $0 != .quota },
+    let patched = PanelCardLayout(order: [.tokens, .quota], hidden: [])
+    check(patched.order == [.tokens, .quota] + PanelCardID.allCases.filter { $0 != .tokens && $0 != .quota },
           "missing cards appended in default order")
-    let duplicated = PanelCardLayout(order: [.daily, .daily, .tools], hidden: [])
-    check(duplicated.order == [.daily, .tools] + PanelCardID.allCases.filter { $0 != .daily && $0 != .tools },
+    let duplicated = PanelCardLayout(order: [.tokens, .tokens, .tools], hidden: [])
+    check(duplicated.order == [.tokens, .tools] + PanelCardID.allCases.filter { $0 != .tokens && $0 != .tools },
           "duplicates collapsed")
     check(PanelCardLayout.decoded(from: Data()) == nil, "empty payload rejected")
     let unknown = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "bogus"], "hidden": []])

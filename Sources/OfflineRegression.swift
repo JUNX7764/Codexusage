@@ -153,6 +153,10 @@ enum CodexOfflineRegression {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
+            try LocalUsageTrendRegression.run(root: root)
+            try LocalChartRegression.run()
+            try AccountUsageScannerRegression.run(root: root)
+            try AccountUsageRegression.run()
             try NowledgeUsageRegression.run(in: root)
             try TiboAlertRegression.run()
             try ResetExpiryRegression.run()
@@ -200,6 +204,13 @@ enum CodexOfflineRegression {
             try expect(UsageAttribution.owner(path: "/data/a/file.jsonl", roots: ["/data", "/data/a", "/data/a"]) == 1, "duplicate or overlapping roots attributed twice")
 
             try expect(UsageComparison.compare(0, 0) == .unchanged && UsageComparison.compare(10, 0) == .fromZero(10), "zero-base comparison wrong")
+            try expect(UsageComparison.compare(700, 1_000_000).text == "−99.93%"
+                       && UsageComparison.compare(5, 1_000).text == "−99.50%"
+                       && UsageComparison.compare(1, 10_000).text == "−99.99%"
+                       && UsageComparison.compare(1, 1_000_000).text == "降幅>99.99%"
+                       && UsageComparison.compare(1, 1e18).text == "降幅>99.99%"
+                       && UsageComparison.compare(0, 1_000_000).text == "−100%",
+                       "small positive usage must not look like zero")
             let compareNow = Date()
             let compareFmt = DateFormatter(); compareFmt.locale = Locale(identifier: "en_US_POSIX")
             compareFmt.timeZone = .current; compareFmt.dateFormat = "yyyy-MM-dd"
@@ -213,35 +224,43 @@ enum CodexOfflineRegression {
             let comparisons = UsageComparison.evaluate(snapshot: complete, now: compareNow)
             try expect(comparisons.0.value.text == "+18%" && comparisons.1.value.text == "−6%", "complete comparison mismatch")
             try expect(comparisons.0.description.contains("\(compareKey(0)) 对比 \(compareKey(1))（今日未结束）")
-                       && comparisons.0.description.contains("官方账号用量"), "daily range or source incorrect")
+                       && comparisons.0.description.contains("官方账号用量")
+                       && comparisons.0.description.contains("今日暂计 118 Token，昨日全天 100 Token"), "daily range, amounts or source incorrect")
             try expect(comparisons.1.description.contains("\(compareKey(6)) 至 \(compareKey(0))")
                        && comparisons.1.description.contains("\(compareKey(13)) 至 \(compareKey(7))")
                        && comparisons.1.description.contains("两组7日总量比较")
                        && comparisons.1.description.contains("（最近7日总量−前7日总量）÷前7日总量×100%"), "weekly range or formula incorrect")
-            // 官方缺今日桶：单 CLI 兼容补值须标来源；官方已有今日时不覆盖。
+            // 今日只取一个来源。图表、读数和两种环比同步切回官方，累计与历史不变。
             let openEnd = OfficialUsageSnapshot(lifetime: nil, days: complete.days.filter { $0.key != compareKey(0) }, fetchedAt: compareNow)
-            let filled = UsageComparison.evaluate(snapshot: openEnd, now: compareNow, todayFill: 57)
-            try expect(filled.0.value.text == "−43%" && filled.0.description.contains("今日为本机补值"), "scanned-today fill missing or unmarked")
-            try expect(filled.1.value != .insufficient && filled.1.description.contains("今日为本机补值"), "weekly fill source missing")
-            try expect(UsageComparison.evaluate(snapshot: complete, now: compareNow, todayFill: 999).0.value.text == "+18%", "fill overrode official today")
+            let localEstimate = AccountTodayEstimate(day: compareKey(0), tokens: 118)
+            var delayed = complete
+            delayed.days[compareKey(0)] = 1
+            for partial in [openEnd, delayed] {
+                let estimated = UsageComparison.evaluate(snapshot: partial, now: compareNow, estimate: localEstimate)
+                try expect(estimated.0.value == comparisons.0.value && estimated.1.value == comparisons.1.value
+                           && estimated.0.description.contains("本机估算") && estimated.1.description.contains("本机估算"),
+                           "chart and comparisons must use the same account estimate exactly once")
+                let chart = DailyUsageChart.entries(snapshot: partial, estimate: localEstimate, now: compareNow).0
+                try expect(chart.last?.1 == .scanned(118) && chart.dropLast().last?.1 == .reported(100),
+                           "account estimate overwrote history or failed to replace incomplete today")
+            }
             let unfilled = UsageComparison.evaluate(snapshot: openEnd, now: compareNow)
-            try expect(unfilled.0.value == .insufficient && unfilled.0.description.contains("缺少日期：\(compareKey(0))"), "missing today without fill not flagged")
-            let singleFill = UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 0, localTotal: 57)
-            let cliWithManaged = UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 1, localTotal: 57)
-            let managedFill = UsageAttribution.officialTodayFill(source: .managed("fixture"), managedAccountCount: 1, localTotal: 57)
-            try expect(singleFill == 57 && cliWithManaged == nil && managedFill == nil,
-                       "account source or managed accounts allowed unsafe fill")
-            try expect(UsageAttribution.officialTodayFill(source: .managed("fixture"), managedAccountCount: 0, localTotal: 57) == nil
-                       && UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 0, localTotal: nil) == nil,
-                       "missing account or missing local total allowed fill")
-            let multiComparison = UsageComparison.evaluate(snapshot: openEnd, now: compareNow, todayFill: cliWithManaged)
-            try expect(multiComparison.0.value == .insufficient && multiComparison.1.value == .insufficient,
-                       "multi-account missing today contaminated comparisons")
-            try expect(DailyUsageChart.entries(snapshot: openEnd, scannedToday: cliWithManaged, now: compareNow).0.last?.1 == .missing
-                       && DailyUsageChart.entries(snapshot: openEnd, scannedToday: managedFill, now: compareNow).0.last?.1 == .missing
-                       && DailyUsageChart.entries(snapshot: openEnd, scannedToday: singleFill, now: compareNow).0.last?.1 == .scanned(57)
-                       && DailyUsageChart.entries(snapshot: complete, scannedToday: singleFill, now: compareNow).0.last?.1 == .reported(118),
-                       "chart account scope or official precedence wrong")
+            try expect(unfilled.0.value == .insufficient && unfilled.0.description.contains("缺少日期：\(compareKey(0))"), "missing today without estimate not flagged")
+            let priorDay = AccountTodayEstimate(day: compareKey(1), tokens: 999)
+            try expect(DailyUsageChart.entries(snapshot: openEnd, estimate: priorDay, now: compareNow).0.last?.1 == .missing
+                       && UsageComparison.evaluate(snapshot: openEnd, now: compareNow, estimate: priorDay).0.value == .insufficient,
+                       "yesterday's estimate carried forward")
+            let dailyReadout = DailyUsageChart(snapshot: delayed, estimate: localEstimate)
+            dailyReadout.onReadingChange = { _, _, _ in }
+            try expect(dailyReadout.selectedTextForPreview.contains("本机估算") && !dailyReadout.selectedTextForPreview.contains("官方"),
+                       "matched estimate labeled as official")
+            dailyReadout.update(snapshot: complete, estimate: localEstimate)
+            try expect(dailyReadout.selectedTextForPreview.contains("官方 118 Token（今日暂计）")
+                       && !UsageComparison.evaluate(snapshot: complete, now: compareNow, estimate: localEstimate).0.description.contains("本机估算"),
+                       "official catch-up must retire estimate")
+            let offlineChart = DailyUsageChart.entries(snapshot: nil, estimate: localEstimate, now: compareNow).0
+            try expect(offlineChart.last?.1 == .scanned(118) && offlineChart.dropLast().allSatisfy { $0.1 == .missing },
+                       "unavailable official usage must not fabricate history")
             var yearComponents = DateComponents(); yearComponents.year = 2026; yearComponents.month = 1; yearComponents.day = 2; yearComponents.hour = 12
             let yearNow = Calendar.current.date(from: yearComponents)!
             let yearBoundary = OfficialUsageSnapshot(lifetime: nil, days: ["2026-01-02": 1], fetchedAt: yearNow)
@@ -1757,15 +1776,15 @@ enum CodexOfflineRegression {
             try expect(!customLayout.isVisible(.tools) && !customLayout.visibleOrder.contains(.tools),
                        "hidden card excluded from visible order")
             try expect(customLayout.visibleOrder.count == PanelCardID.allCases.count - 1, "hidden count")
-            customLayout.move(.daily, direction: .up)
-            try expect(customLayout.order.firstIndex(of: .daily)! < customLayout.order.firstIndex(of: .tokens)!,
+            customLayout.move(.tokens, direction: .up)
+            try expect(customLayout.order.firstIndex(of: .tokens)! < customLayout.order.firstIndex(of: .tibo)!,
                        "move up swaps neighbor")
-            for _ in 0..<6 { customLayout.move(.daily, direction: .up) }
-            try expect(customLayout.order.first == .daily, "move up clamps at top")
-            customLayout.move(.daily, direction: .up)
-            try expect(customLayout.order.first == .daily, "move at top is a no-op")
-            for _ in 0..<8 { customLayout.move(.daily, direction: .down) }
-            try expect(customLayout.order.last == .daily, "move down clamps at bottom")
+            for _ in PanelCardID.allCases { customLayout.move(.tokens, direction: .up) }
+            try expect(customLayout.order.first == .tokens, "move up clamps at top")
+            customLayout.move(.tokens, direction: .up)
+            try expect(customLayout.order.first == .tokens, "move at top is a no-op")
+            for _ in PanelCardID.allCases { customLayout.move(.tokens, direction: .down) }
+            try expect(customLayout.order.last == .tokens, "move down clamps at bottom")
             customLayout.save(store: layoutStore)
             try expect(PanelCardLayout.load(store: layoutStore) == customLayout, "layout roundtrip")
             layoutStore.set(Data("not json".utf8), forKey: PanelCardLayout.defaultsKey)
@@ -1778,8 +1797,14 @@ enum CodexOfflineRegression {
                            "unknown card id rejects layout")
                 payload["order"] = ["daily"]
                 let patched = PanelCardLayout.decoded(from: try JSONSerialization.data(withJSONObject: payload))
-                try expect(patched?.order == [.daily] + PanelCardID.allCases.filter { $0 != .daily },
-                           "missing cards appended in default order")
+                try expect(patched?.order == [.tokens] + PanelCardID.allCases.filter { $0 != .tokens },
+                           "legacy daily card must migrate before missing cards are appended")
+                payload["order"] = ["daily", "cache", "tokens", "quota"]
+                payload["hidden"] = ["tokens", "tools"]
+                payload["collapsed"] = ["tokens", "response"]
+                let merged = PanelCardLayout.decoded(from: try JSONSerialization.data(withJSONObject: payload))
+                try expect(merged?.order.prefix(3) == [.cache, .tokens, .quota] && merged?.hidden == [.tools]
+                           && merged?.collapsed == [.tokens, .response], "merged usage layout lost visibility, position or disclosure")
             } else {
                 throw Failure(description: "layout encode failed")
             }
@@ -2701,7 +2726,7 @@ enum CodexOfflineRegression {
                 let corruptPath = root.appendingPathComponent("accounts-corrupt.json").path
                 try Data("{not json".utf8).write(to: URL(fileURLWithPath: corruptPath))
                 let corrupt = ManagedAccountStore(path: corruptPath)
-                try expect(!UsageAttribution.allowsLocalTodayFill(source: corrupt.activeSource, managedAccountCount: corrupt.knownAccountCount),
+                try expect(corrupt.knownAccountCount == nil,
                        "unreadable managed account list must suppress local fill")
                 try expect(corrupt.all.isEmpty && corrupt.activeSource == .cli,
                        "corrupt store must behave as empty")
@@ -2881,7 +2906,7 @@ enum CodexOfflineRegression {
                         resetCards: nil, tibo: nil,
                         codexTokens: emptySection, responseSection: emptySection, cacheSection: emptySection,
                         official: nil, officialError: nil, quotaHistory: emptyHistory, quotaHistoryAvailable: true,
-                        officialTodayFill: nil, tools: [tools], notices: [], version: "v1.6.0",
+                        accountEstimate: nil, tools: [tools], notices: [], version: "v1.6.0",
                         refreshItem: refresh, loginItem: login)
                 }
                 let entryA = UsagePanelModel.ToolEntry(name: "Codex", total: 100, input: 80, output: 20, status: .available)
@@ -3018,7 +3043,7 @@ enum CodexOfflineRegression {
                            "detached status button show must not leave panel open or presentedByHover stuck true")
             }
 
-            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, daily reading and comparison, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
+            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, daily reading and comparison, account estimates and isolation, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
             return 0
         } catch {
             fputs("CodexUsage --self-test: FAIL: \(error)\n", stderr)

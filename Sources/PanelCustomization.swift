@@ -2,7 +2,7 @@ import AppKit
 
 // 卡片顺序、显隐和折叠状态共用稳定 ID。隐藏和折叠均不影响数据刷新。
 enum PanelCardID: String, CaseIterable, Codable {
-    case quota, resetCards, tibo, tokens, daily, quotaHistory, tools, response, cache
+    case quota, resetCards, tibo, tokens, quotaHistory, tools, response, cache
 
     var title: String {
         switch self {
@@ -10,7 +10,6 @@ enum PanelCardID: String, CaseIterable, Codable {
         case .resetCards: return "重置卡"
         case .tibo: return "Tibo 重置动态"
         case .tokens: return "本机用量"
-        case .daily: return "账号用量趋势"
         case .quotaHistory: return "额度周期回顾"
         case .tools: return "工具明细"
         case .response: return "模型响应"
@@ -25,7 +24,7 @@ enum PanelCardMoveDirection {
 
 struct PanelCardLayout: Equatable {
     static let defaultsKey = "panelCardLayoutV1"
-    static let collapsible: Set<PanelCardID> = [.tokens, .daily, .quotaHistory, .tools, .response, .cache]
+    static let collapsible: Set<PanelCardID> = [.tokens, .quotaHistory, .tools, .response, .cache]
     static let defaultCollapsed: Set<PanelCardID> = [.tools, .response, .cache]
     static let `default` = PanelCardLayout(order: PanelCardID.allCases, hidden: [])
 
@@ -94,13 +93,26 @@ struct PanelCardLayout: Equatable {
 
     static func decoded(from data: Data) -> PanelCardLayout? {
         guard let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawOrder = payload["order"] as? [String] else { return nil }
+              var rawOrder = payload["order"] as? [String] else { return nil }
+        var rawHidden = payload["hidden"] as? [String] ?? []
+        var rawCollapsed = payload["collapsed"] as? [String]
+        // 趋势并入本机用量。旧布局仅两张卡都隐藏时继续隐藏，位置和折叠优先沿用本机用量。
+        if rawOrder.contains("daily") {
+            let tokens = PanelCardID.tokens.rawValue
+            if !rawHidden.contains("daily") { rawHidden.removeAll { $0 == tokens } }
+            if rawOrder.contains(tokens) {
+                rawOrder.removeAll { $0 == "daily" }
+            } else {
+                rawOrder = rawOrder.map { $0 == "daily" ? tokens : $0 }
+                rawCollapsed = rawCollapsed?.map { $0 == "daily" ? tokens : $0 }
+            }
+        }
         let order = rawOrder.compactMap(PanelCardID.init(rawValue:))
         // 未知 ID 直接判无效回退默认；缺卡片由 init 规范化补齐。
         guard order.count == rawOrder.count else { return nil }
-        let hidden = Set((payload["hidden"] as? [String] ?? []).compactMap(PanelCardID.init(rawValue:)))
+        let hidden = Set(rawHidden.compactMap(PanelCardID.init(rawValue:)))
         // 旧版没有 collapsed 字段。显式保存的空数组代表用户选择全部展开。
-        let collapsed = (payload["collapsed"] as? [String]).map { Set($0.compactMap(PanelCardID.init(rawValue:))) }
+        let collapsed = rawCollapsed.map { Set($0.compactMap(PanelCardID.init(rawValue:))) }
         return PanelCardLayout(order: order, hidden: hidden, collapsed: collapsed ?? defaultCollapsed)
     }
 
@@ -473,7 +485,7 @@ final class PanelCardSettingsView: NSView {
     }
 
     func verifyDragForPreview() -> Bool {
-        guard layout == .default, let window, let first = rows[.quota], let middle = rows[.daily] else { return false }
+        guard layout == .default, let window, let first = rows[.quota], let middle = rows[.tokens] else { return false }
         let originalOnChange = onChange
         var commits = 0
         onChange = { value in
@@ -506,7 +518,7 @@ final class PanelCardSettingsView: NSView {
               drag?.active == true, layout == .default, middle.isDragging == false,
               rows[.quota]?.isDragging == true, rows[.quotaHistory]?.dropEdge == .top,
               send(.leftMouseUp, at: end) else { return false }
-        guard layout.order == [.resetCards, .tibo, .tokens, .daily, .quota, .quotaHistory, .tools, .response, .cache],
+        guard layout.order == [.resetCards, .tibo, .tokens, .quota, .quotaHistory, .tools, .response, .cache],
               layout.hidden.isEmpty, layout.collapsed == PanelCardLayout.defaultCollapsed,
               commits == 1, drag == nil, let moved = rows[.quota], let newFirst = rows[.resetCards] else { return false }
 
@@ -515,7 +527,7 @@ final class PanelCardSettingsView: NSView {
         let top = position(newFirst, fromTop: 0.25)
         guard send(.leftMouseDown, at: handle), send(.leftMouseDragged, at: top),
               newFirst.dropEdge == .top, send(.leftMouseUp, at: top),
-              layout == .default, commits == 2, let restored = rows[.quota], let restoredMiddle = rows[.daily] else { return false }
+              layout == .default, commits == 2, let restored = rows[.quota], let restoredMiddle = rows[.tokens] else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
         let handleAtTop = position(restored.handle)

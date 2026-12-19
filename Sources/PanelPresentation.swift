@@ -19,14 +19,17 @@ extension UsagePanelModel {
     struct RefreshFailure: Equatable {
         let card: PanelCardID
         let reasons: [String]
-        var title: String { card == .tibo ? "Tibo" : card.title }
-        var details: [String] { card == .daily ? reasons.map { "账号用量 · " + $0 } : reasons }
+        var title: String {
+            if card == .tokens && reasons.allSatisfy({ $0.hasPrefix("账号用量 · ") }) { return "账号用量" }
+            return card == .tibo ? "Tibo" : card.title
+        }
+        var details: [String] { reasons }
 
         func matches(_ text: String) -> Bool {
             if reasons.contains(text) { return true }
             // 额度明细在汇总中带窗口名，账号图无数据时在卡内另有前缀。
             if card == .quota { return reasons.contains { $0.hasSuffix(" · " + text) } }
-            return card == .daily && reasons.contains { text == "暂无账号用量数据 · " + $0 }
+            return card == .tokens && reasons.contains("账号用量 · " + text.replacingOccurrences(of: "暂无账号用量数据 · ", with: ""))
         }
     }
     var refreshFailures: [RefreshFailure] {
@@ -41,8 +44,7 @@ extension UsagePanelModel {
             RefreshFailure(card: .quota, reasons: rows),
             RefreshFailure(card: .resetCards, reasons: errors(resetCards?.notices ?? [])),
             RefreshFailure(card: .tibo, reasons: errors(tibo?.notices ?? [])),
-            RefreshFailure(card: .tokens, reasons: errors(codexTokens.notices)),
-            RefreshFailure(card: .daily, reasons: officialError.map { [$0] } ?? [])
+            RefreshFailure(card: .tokens, reasons: errors(codexTokens.notices) + (officialError.map { ["账号用量 · " + $0] } ?? []))
         ].filter { !$0.reasons.isEmpty }
     }
 

@@ -307,6 +307,7 @@ final class ManagedAccountHandle: CredentialStore {
 struct AccountSummary: Equatable {
     // CLI 行的位置固定，登录账号会变。后台结果必须与发起查询时的账号一致。
     let cliIdentity: String?
+    let usageWindow: AccountUsageWindow?
     // 估算使用原始百分比，菜单行仍显示取整后的余量。
     let used5h: Double?
     let used7d: Double?
@@ -324,6 +325,8 @@ struct AccountSummary: Equatable {
 
     init(_ result: QuotaData, cliIdentity: String? = nil, now: Date = Date()) {
         self.cliIdentity = cliIdentity
+        usageWindow = result.sevenDayError == nil && !result.sevenDayUnavailable
+            ? AccountUsageWindow(plan: result.planType, reset: result.sevenDay?.reset?.timeIntervalSince1970) : nil
         used5h = result.fiveHourNotApplicable ? nil : result.fiveHour?.usedPercent
         used7d = result.sevenDay?.usedPercent
         failed = result.error != nil
@@ -337,6 +340,7 @@ struct AccountSummary: Equatable {
     /// 当前账号直接取面板已合并的数值
     init(current usage: UsageData) {
         cliIdentity = nil
+        usageWindow = nil
         used5h = usage.fiveHourNotApplicable ? nil : usage.fiveHour?.usedPercent
         used7d = usage.sevenDay?.usedPercent
         otherWindow = usage.otherWindow

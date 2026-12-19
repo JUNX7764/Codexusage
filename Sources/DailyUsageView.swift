@@ -1,10 +1,14 @@
 import AppKit
 
 final class DailyUsageChart: NSView {
-    /// 图元口径：官方日桶 / 官方范围内缺桶（官方客户端按 0 渲染）/ 本机扫描补今日 / 缺失。
+    /// .reported 为当前图表来源的实数。推断零值与本机估算只用于账号图。
     typealias Entry = DailyUsageEntry
     private var days: [(String, Entry)] = []
     private var todayKey: String?
+    private enum Scope { case local, account }
+    private var scope: Scope = .account
+    private var localIssue: String?
+
     var selectedIndexForPreview: Int? { selection }
     var selectedTextForPreview: String { readingText }
     private var selection: Int? { didSet { refreshReading() } }
@@ -16,11 +20,12 @@ final class DailyUsageChart: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
 
-    /// 近 30 个日历日止于今日（官方最大源日期更晚时以其为界）；允许补值时用描边柱区分。
-    static func entries(snapshot: OfficialUsageSnapshot?, scannedToday: Double?, now: Date = Date()) -> ([(String, Entry)], String?) {
+    /// 近 30 个日历日止于今日（官方最大源日期更晚时以其为界）；本机估算用描边柱区分。
+    static func entries(snapshot: OfficialUsageSnapshot?, estimate: AccountTodayEstimate?, now: Date = Date()) -> ([(String, Entry)], String?) {
         var entries: [(String, Entry)] = []
         var today: String?
-        if let snapshot = snapshot, !snapshot.days.isEmpty {
+        let estimated = estimate?.preferred(on: LocalScanDay.key(now), over: snapshot)
+        if snapshot?.days.isEmpty == false || estimated != nil {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = .current
             let formatter = DateFormatter()
@@ -30,18 +35,20 @@ final class DailyUsageChart: NSView {
             formatter.dateFormat = "yyyy-MM-dd"
             let todayName = formatter.string(from: now)
             today = todayName
-            let end = max(todayName, snapshot.maxDay ?? todayName)
+            let end = max(todayName, snapshot?.maxDay ?? todayName)
             if let endDate = formatter.date(from: end) {
                 for index in (0..<30).reversed() {
                     guard let dayDate = calendar.date(byAdding: .day, value: -index, to: endDate) else { continue }
                     let day = formatter.string(from: dayDate)
                     let entry: Entry
-                    switch snapshot.day(day) {
-                    case .reported(let value): entry = .reported(value)
-                    case .inferredZero: entry = .inferredZero
-                    case .missing:
-                        if day == todayName, let scannedToday { entry = .scanned(scannedToday) }
-                        else { entry = .missing }
+                    if day == todayName, let estimated {
+                        entry = .scanned(estimated)
+                    } else {
+                        switch snapshot?.day(day) ?? .missing {
+                        case .reported(let value): entry = .reported(value)
+                        case .inferredZero: entry = .inferredZero
+                        case .missing: entry = .missing
+                        }
                     }
                     entries.append((day, entry))
                 }
@@ -49,21 +56,49 @@ final class DailyUsageChart: NSView {
         }
         return (entries, today)
     }
-    init(snapshot: OfficialUsageSnapshot?, scannedToday: Double? = nil) {
-        let data = Self.entries(snapshot: snapshot, scannedToday: scannedToday)
-        days = data.0
-        todayKey = data.1
-        super.init(frame: .zero)
+    static func entries(local: LocalUsageTrend?, now: Date = Date()) -> ([(String, Entry)], String?) {
+        let today = LocalScanDay.key(now)
+        guard let local, local.sampleDay == today, local.sampledAt <= now else { return ([], nil) }
+        let dates = LocalUsageTrend.dateKeys(ending: now, count: 30)
+        return (dates.reversed().map { ($0, local.entry(on: $0)) }, today)
+    }
+
+    convenience init(snapshot: OfficialUsageSnapshot?, estimate: AccountTodayEstimate? = nil) {
+        self.init(frame: .zero)
+        update(snapshot: snapshot, estimate: estimate)
+    }
+
+    convenience init(local: LocalUsageTrend?, now: Date = Date()) {
+        self.init(frame: .zero)
+        update(local: local, now: now)
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 61).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("账号用量趋势图，左右方向键选择日期，空格固定或取消比较，Esc 取消比较")
     }
     required init?(coder: NSCoder) { fatalError() }
-    func update(snapshot: OfficialUsageSnapshot?, scannedToday: Double?) {
-        let selectedDate = selection.flatMap { days.indices.contains($0) ? days[$0].0 : nil }
-        let data = Self.entries(snapshot: snapshot, scannedToday: scannedToday)
+
+    func update(snapshot: OfficialUsageSnapshot?, estimate: AccountTodayEstimate?) {
+        update(Self.entries(snapshot: snapshot, estimate: estimate), scope: .account)
+    }
+
+    func update(local: LocalUsageTrend?, now: Date = Date()) {
+        update(Self.entries(local: local, now: now), scope: .local, issue: local?.comparisonIssue(at: now))
+    }
+
+    private func update(_ data: ([(String, Entry)], String?), scope: Scope, issue: String? = nil) {
+        let changed = self.scope != scope
+        let selectedDate = changed ? nil : selection.flatMap { days.indices.contains($0) ? days[$0].0 : nil }
+        if changed { baselineDate = nil }
+        self.scope = scope
+        localIssue = issue
+        let title = scope == .local ? "本机用量趋势图" : "账号用量趋势图"
+        let keys = issue == nil ? "，空格固定或取消比较，Esc 取消比较" : ""
+        setAccessibilityLabel(title + "，左右方向键选择日期" + keys)
         days = data.0
         todayKey = data.1
         // didSet 同时更新图形和辅助功能，日期没变时也要显示新数值。
@@ -112,7 +147,7 @@ final class DailyUsageChart: NSView {
         DailyUsageComparison.reading(date: days[index].0, entry: days[index].1, today: todayKey)
     }
     private func comparableAmount(at index: Int) -> Double? {
-        guard days.indices.contains(index) else { return nil }
+        guard localIssue == nil, days.indices.contains(index) else { return nil }
         return DailyUsageComparison.comparableAmount(reading(at: index))
     }
     private func toggleBaseline() {
@@ -143,10 +178,16 @@ final class DailyUsageChart: NSView {
         let day = reading(at: index)
         let value: String
         switch day.entry {
-        case .reported(let amount): value = Fmt.tokensAbbr(amount) + (day.isToday ? " Token（今日未结束）" : " Token")
-        case .scanned(let amount): value = Fmt.tokensAbbr(amount) + " Token（本机补值，今日未结束）"
+        case .reported(let amount):
+            let tokens = Fmt.tokensAbbr(amount) + " Token"
+            if scope == .local {
+                value = tokens + (day.isToday ? "（今日）" : "")
+            } else {
+                value = "官方 " + tokens + (day.isToday ? "（今日暂计）" : "")
+            }
+        case .scanned(let amount): value = "约 " + Fmt.tokensAbbr(amount) + " Token（本机估算）"
         case .inferredZero: value = "0 Token（无活动记录）"
-        case .missing: value = day.isToday ? "今日暂无账号数据" : "暂无数据"
+        case .missing: value = day.isToday ? (scope == .local ? "今日暂无本机数据" : "今日暂无账号数据") : "暂无数据"
         }
         readingText = "\(day.date)\n\(value)"
         var comparison: String?

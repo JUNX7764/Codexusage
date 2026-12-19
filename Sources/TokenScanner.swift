@@ -102,6 +102,8 @@ enum TokenScanner {
         // 0=未定；1=record 源；2=整文件零 record 时回退 token_count.info.last_token_usage（先到先得）
         var usageSource: Int = 0
         var recordDaysByModel: [String: [String: [Double]]] = [:]
+        // v5 兼容扩展，旧缓存只重读今天活跃过的文件。
+        var accountUsage: AccountUsageScanner?
         // v4→v5 迁移标记：可读文件强制全量重建 timedOutput，暂不可读时保留旧总量直至恢复可读
         var needsRebuild: Bool? = nil
     }
@@ -116,6 +118,7 @@ enum TokenScanner {
         var sourceStatus: UsageSourceStatus = .available
         var isPartial = false
         var sampleDate: String?
+        var dailyTotals: [String: Double] = [:]
     }
     struct Stats {
         var input = 0.0
@@ -124,6 +127,7 @@ enum TokenScanner {
         var files = 0
         var models: [String: ModelTokenUsage] = [:]
         var runs: [String: ModelRunStats] = [:]   // 模型响应/缓存命中卡（token_usage_record 管线）
+        var accountTotals: [AccountUsageWindow: Double] = [:]   // 仅今日，按套餐和周重置时间匹配
     }
 
     static let sessionsRoot = NSHomeDirectory() + "/.codex/sessions"
@@ -135,6 +139,7 @@ enum TokenScanner {
     private static let needle = Data("\"total_token_usage\"".utf8)
     private static let contextNeedle = Data("\"turn_context\"".utf8)
     private static let recordNeedle = Data("\"token_usage_record\"".utf8)
+    private static let countNeedle = Data("\"token_count\"".utf8)
     // call_output 不带引号：custom_tool_call_output / function_call_output 的
     // 值内部不含 "call_output" 字面（前置是 `_`），裸子串才能同时覆盖两种
     private static let callOutputNeedle = Data("call_output".utf8)
@@ -179,6 +184,8 @@ enum TokenScanner {
         let todayKey = df.string(from: now)
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
+        let dayStart = calendar.startOfDay(for: now)
+        let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
         let cutoff7 = df.string(from: calendar.date(byAdding: .day, value: -6, to: now) ?? now.addingTimeInterval(-6 * 86400))
         let cutoff30 = df.string(from: calendar.date(byAdding: .day, value: -29, to: now) ?? now.addingTimeInterval(-29 * 86400))
         var seen = Set<String>()
@@ -191,7 +198,17 @@ enum TokenScanner {
             entry.days = entry.days.filter { $0.key >= cutoff30 }
             entry.daysByModel = entry.daysByModel.filter { $0.key >= cutoff30 }
             entry.recordDaysByModel = entry.recordDaysByModel.filter { $0.key >= cutoff30 }
-            if before != entry.days.count + entry.daysByModel.count + entry.recordDaysByModel.count { dirty = true; st.files[path] = entry }
+            let expired = entry.accountUsage.map { $0.day != todayKey } ?? false
+            if expired { entry.accountUsage = nil }
+            // 迁移当天旧缓存，包括最后一次请求跨扫描才拿到 token_count 的场景。
+            let recentRecord = entry.usageSource == 1 && (entry.boundaryTs ?? 0) >= dayStart.timeIntervalSince1970
+            let rebuild = entry.accountUsage == nil && entry.needsRebuild != true &&
+                (entry.days[todayKey] != nil || entry.recordDaysByModel[todayKey] != nil || recentRecord)
+            if rebuild { entry.needsRebuild = true }
+            if expired || rebuild || before != entry.days.count + entry.daysByModel.count + entry.recordDaysByModel.count {
+                dirty = true
+                st.files[path] = entry
+            }
         }
         var isDirectory: ObjCBool = false
         let rootExists = FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory)
@@ -279,18 +296,25 @@ enum TokenScanner {
                 entry.needsRebuild = nil
                 var pending = Data()
                 var consumed: UInt64 = 0
+                var accountUsage = entry.accountUsage ?? AccountUsageScanner(day: todayKey)
                 // v4 record 管线的逐文件暂存：与 token_count 差分完全独立
                 var sawRecord = false
                 var fallback: (input: Double, cached: Double, write: Double,
                                output: Double, day: String, model: String)?
                 func parseLine(_ line: Data) {
-                    guard line.range(of: needle) != nil || line.range(of: contextNeedle) != nil
+                    let isUsageLine = line.range(of: needle) != nil || line.range(of: contextNeedle) != nil
                         || line.range(of: recordNeedle) != nil || line.range(of: callOutputNeedle) != nil
-                        || line.range(of: taskStartNeedle) != nil,
-                          let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          let payload = obj["payload"] as? [String: Any] else { return }
+                        || line.range(of: taskStartNeedle) != nil
+                    guard isUsageLine || (accountUsage.awaitingCount && line.range(of: countNeedle) != nil) else { return }
+                    guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          let payload = obj["payload"] as? [String: Any] else { accountUsage.cancelPending(); return }
                     let type = obj["type"] as? String
                     let payloadType = payload["type"] as? String
+                    if accountUsage.awaitingCount && type == "event_msg" && payloadType == "token_count" {
+                        let date = Fmt.parseDateValue(obj["timestamp"])
+                        accountUsage.count(payload, at: date.flatMap { $0 >= dayStart && $0 < dayEnd ? $0 : nil })
+                    }
+                    guard isUsageLine else { return }   // 额外探测缺 total 的快照不能改变原有统计
                     if type == "turn_context" {
                         if let model = (payload["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !model.isEmpty {
@@ -300,6 +324,7 @@ enum TokenScanner {
                     }
                     // 请求起点：turn 内首请求取 task_started；跨 turn 边界不串（task_started 重置两者）
                     if type == "event_msg", payloadType == "task_started" {
+                        accountUsage.cancelPending()
                         if let ts = Fmt.parseDateValue(obj["timestamp"])?.timeIntervalSince1970 {
                             entry.turnStartTs = ts
                             entry.boundaryTs = ts
@@ -317,10 +342,12 @@ enum TokenScanner {
                         return
                     }
                     if type == "token_usage_record" {
+                        accountUsage.cancelPending()
                         // usageSource==2：整文件已由 last_token_usage 回退取得所有权（先到先得），
                         // 不混入 record 防双计；record 源文件（0/1）正常写入
                         guard let usage = payload["usage"] as? [String: Any],
                               let date = Fmt.parseDateValue(obj["timestamp"]) else { return }
+                        if date >= dayStart && date < dayEnd { accountUsage.record(payload, at: date) }
                         sawRecord = true
                         if entry.usageSource == 2 { entry.recordDaysByModel = [:] }
                         entry.usageSource = 1
@@ -477,6 +504,10 @@ enum TokenScanner {
                 entry.days = entry.days.filter { $0.key >= cutoff30 }
                 entry.daysByModel = entry.daysByModel.filter { $0.key >= cutoff30 }
                 entry.recordDaysByModel = entry.recordDaysByModel.filter { $0.key >= cutoff30 }
+                if accountUsage.hasEvidence || entry.days[todayKey] != nil || entry.recordDaysByModel[todayKey] != nil ||
+                    (entry.usageSource == 1 && (entry.boundaryTs ?? 0) >= dayStart.timeIntervalSince1970) {
+                    entry.accountUsage = accountUsage
+                }
                 st.files[path] = entry
                 dirty = true
             }
@@ -493,9 +524,13 @@ enum TokenScanner {
         r.isPartial = (enumFailed || readFailed) && (st.sampleDate != nil || !st.files.isEmpty)
         r.sampleDate = st.sampleDate
         if !enumed || enumFailed || readFailed { r.error = "无法完整读取 \(root)" }
+        if r.sourceStatus == .available {
+            r.today.accountTotals = AccountUsageScanner.totals(st.files.values.compactMap(\.accountUsage), day: todayKey, now: now)
+        }
         for e in st.files.values {
             var today = [0.0, 0.0, 0.0], seven = today, thirty = today
             for (day, values) in e.days where day <= todayKey && values.count == 3 {
+                if day >= cutoff30 { r.dailyTotals[day, default: 0] += values[2] }
                 for i in 0..<3 {
                     if day == todayKey { today[i] += values[i] }
                     if day >= cutoff7 { seven[i] += values[i] }

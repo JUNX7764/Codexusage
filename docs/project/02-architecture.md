@@ -29,7 +29,8 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `DailyUsageChart` / `UsageComparison` | 日图交互和受数据完整性约束的比较计算 |
 | `QuotaCycleReducer` / `QuotaCycleStore` / `QuotaCycleCoordinator` | 额度观测状态机、账户隔离存储与代际校验 |
 | `QuotaCycleHistoryView` / `QuotaCycleChart` | 周期双柱图与原生浏览交互；UI 状态由控制器持有 |
-| `UsageAttribution` | 处理重叠来源路径的唯一归属和账号图表的本机补值条件 |
+| `UsageAttribution`、`LocalUsageTrend` | 按唯一路径归属汇总本机用量，同一轮本地扫描提供周期表和逐日图表 |
+| `AccountUsageScanner`、`AccountWindowOwners`、`AccountTodayEstimate` | 为二级账号趋势匹配可确认的当日本机记录，不改动设备统计 |
 | `PanelCardView` / `PanelComparisonStack` 等卡片组件 | 九个业务板块的原生卡片容器、比较条与徽标 |
 | `TiboDisplay` 与相关模型 | AIHOT 重置动态的解析、排序和展示 |
 | `TiboAlertState` / `TiboAlertCenter` | 事件去重、改期与到期、跨账号共享的未读状态和偏好 |
