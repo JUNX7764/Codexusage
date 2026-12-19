@@ -1312,13 +1312,29 @@ enum StackImage {
                 .applying(.init(paletteColors: [bellInk]))) : nil
         // 铃铛独占最左侧一列，警告、标签和数字整体右移。无未读时不留空位。
         let leadingWidth = glyph.map { ceil($0.size.width) + 3 } ?? 0
+        // 单窗口只使用现有文字的宽度。过期和未知不绘制，避免误读为零。
+        let barRemaining = line2 == nil && !rows[0].isStale ? line1.remaining : nil
+        let singleRowY: CGFloat = barRemaining == nil ? 5.5 : 8
         let draw = {
+            if let value = barRemaining {
+                let track = NSRect(x: leadingWidth, y: 3, width: valueRight, height: 2.5)
+                let path = NSBezierPath(roundedRect: track, xRadius: 1.25, yRadius: 1.25)
+                NSColor.labelColor.withAlphaComponent(0.22).setFill()
+                path.fill()
+                if value > 0 {
+                    var fill = track
+                    fill.size.width *= CGFloat(min(value, 100)) / 100
+                    let radius = min(fill.width, fill.height) / 2
+                    RemainingColorTier(remaining: value).color().setFill()
+                    NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+                }
+            }
             if let glyph {
                 glyph.draw(at: NSPoint(x: 0, y: floor((21 - glyph.size.height) / 2)),
                            from: .zero, operation: .sourceOver, fraction: 1)
             }
             for (index, row) in rows.enumerated() {
-                let y: CGFloat = rows.count == 1 ? 5.5 : (index == 0 ? 10.5 : 0.5)
+                let y: CGFloat = rows.count == 1 ? singleRowY : (index == 0 ? 10.5 : 0.5)
                 if row.isStale { warning.draw(at: NSPoint(x: leadingWidth, y: y)) }
                 row.label.draw(at: NSPoint(x: leadingWidth + positions[index].label, y: y))
                 row.value.draw(at: NSPoint(x: leadingWidth + positions[index].value, y: y))
@@ -7267,8 +7283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let history = (usage.tiboEvents ?? []).filter { $0.status == "confirmed" }
             usage.resetCards = []
             usage.email = "preview@example.invalid"
-            usage.planType = "pro"
-            usage.fiveHour = QuotaWindow(usedPercent: 0, reset: now + 15_000)
+            // Finder 重开演示版时也展示单窗口。显式双窗口预览仍用于对照。
+            let single = TiboPreview.demo || arguments.contains("--visual-preview-pro")
+            usage.planType = single ? "pro" : "plus"
+            usage.fiveHourNotApplicable = single
+            usage.fiveHour = single ? nil : QuotaWindow(usedPercent: 0, reset: now + 15_000)
             usage.sevenDay = QuotaWindow(usedPercent: 43, reset: now + 230_400)
             applyTibo(.fresh(history, checkedAt: now))
             applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))

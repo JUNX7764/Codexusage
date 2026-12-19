@@ -61,6 +61,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-summary-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test --visual-preview-pro
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test --visual-preview-hide-cards=tibo --visual-preview-narrow --visual-preview-dark
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-card-settings-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts --visual-preview-hover-test
@@ -166,6 +167,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 卡片排序支持把手、标题、留白拖动，位移达到 4 pt 才进入拖动态。放手后按插入线位置一次保存。按 Esc 或拖出列表放手取消，保持显隐与折叠偏好。设置页回归还验证原生鼠标事件、拖动取消以及点击文字切换显隐。
 
 Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和阶段去重。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
+
+菜单栏按实际窗口数排版。单窗口（例如 7D、30D）在 21 pt 高的图像内绘制 2.5 pt 余量条，长度按同一行的剩余百分比计算，左侧铃铛单独占位。过期或无数据时居中显示原有文字，0% 保留底槽。双窗口保留两行。演示包默认显示 Pro 单窗口，命令行预览可用 `--visual-preview-tibo --visual-preview-pro` 复现，去掉 `--visual-preview-pro` 可对照双窗口。
 
 `--visual-preview-tibo` 依次注入历史和一条次日 02:00–08:00（北京时间）的预告，普通预览不访问系统通知或生产偏好。与 `--visual-preview-output` 合用时还会生成同名 `.bar.png` 菜单栏图。加 `-test` 的交互用例检查开关、悬停未读、查看定位、隐藏卡片、改期和关闭。测试真实通知仅使用独立演示包，复制新构建的 app，改 Bundle ID 为 `com.local.codex-usage.tibo-preview` 后重新签名。该包从 Finder 或通知启动也始终使用演示数据，系统通知带「模拟」标记。授权状态与正式应用分开，成功提交通知不代表横幅一定可见。
 

@@ -356,6 +356,28 @@ enum CodexOfflineRegression {
                 try expect(!image.isTemplate && image.cacheMode == .never
                            && image.size.width > 0 && image.tiffRepresentation != nil,
                            "menu bar uncached color image did not render for \(name.rawValue)")
+                // 取余量条中线。只有底槽的像素约 22% 不透明，已填充部分为文字色。
+                for value in [0, 8, 25, 57, 100] {
+                    let line = StackImage.Line(label: "7D", value: "\(value)%", remaining: value)
+                    let bar = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = bar.tiffRepresentation, let rep = NSBitmapImageRep(data: data)
+                    else { throw Failure(description: "missing single-window menu bar image") }
+                    let scale = CGFloat(rep.pixelsWide) / bar.size.width
+                    let width = Int((bar.size.width - 1) * scale)
+                    let y = rep.pixelsHigh - Int(4 * scale) - 1
+                    let alpha = (0..<width).map { rep.colorAt(x: $0, y: y)?.alphaComponent ?? 0 }
+                    let fill = CGFloat(alpha.filter { $0 > 0.6 }.count)
+                    try expect(abs(fill - CGFloat(width * value) / 100) <= 1.5 && alpha[width / 2] > 0.1,
+                               "incorrect remaining quota bar at \(value)%")
+                }
+                for line in [barStale, barElapsed, StackImage.Line(label: "30D", value: "--", remaining: nil)] {
+                    let image = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = image.tiffRepresentation, let rep = NSBitmapImageRep(data: data)
+                    else { throw Failure(description: "missing stale menu bar image") }
+                    let y = rep.pixelsHigh - Int(4 * CGFloat(rep.pixelsHigh) / image.size.height) - 1
+                    try expect((rep.colorAt(x: rep.pixelsWide / 2, y: y)?.alphaComponent ?? 1) == 0,
+                               "stale or absent data must not draw a remaining quota bar")
+                }
                 // 未读铃铛只能增加左侧一列，不得挤压或覆盖警告、额度文字。
                 for second in [warned, nil] {
                     func pixels(bell: Bool) -> NSBitmapImageRep? {
