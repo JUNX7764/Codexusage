@@ -93,7 +93,10 @@ extension LocalUsageTrend {
         var offset = 0
         var prior = 0.0
         for (end, total) in zip([1, 7, 30], totals) {
-            let weights = (offset..<end).map { Double(1 + ($0 * 17 + $0 * $0) % 23) }
+            let weights = (offset..<end).map { (day: Int) -> Double in
+                let seed = day * 17 + day * day
+                return Double(1 + seed % 23)
+            }
             let scale = (total - prior) / weights.reduce(0, +)
             var remaining = total - prior
             for i in offset..<end {
