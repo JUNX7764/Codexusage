@@ -6618,7 +6618,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard expandedCodexBuckets == [0, 2], let model = model else { return false }
         update(model: model)
         guard expandedCodexBuckets == [0, 2] else { return false }
-        toggleExternal()
+        // --visual-preview-tools 会预先展开工具明细。先验证初态，避免把已打开的卡片关掉。
+        guard externalExpanded == CommandLine.arguments.contains("--visual-preview-tools") else { return false }
+        if !externalExpanded { toggleExternal() }
         // 卡头周期筛选 chips 现在有三组（工具明细/模型响应/缓存命中），按 accessibility 前缀取本组断言。
         func periods() -> [ToolPeriodButton] {
             descendants(stack).compactMap { $0 as? ToolPeriodButton }
