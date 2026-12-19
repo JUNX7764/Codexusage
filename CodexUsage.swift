@@ -1310,19 +1310,21 @@ enum StackImage {
         let glyph = bell ? NSImage(systemSymbolName: "bell.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
                 .applying(.init(paletteColors: [bellInk]))) : nil
+        // 铃铛独占最左侧一列，警告、标签和数字整体右移。无未读时不留空位。
+        let leadingWidth = glyph.map { ceil($0.size.width) + 3 } ?? 0
         let draw = {
             if let glyph {
-                glyph.draw(at: NSPoint(x: valueRight + 3, y: floor((21 - glyph.size.height) / 2)),
+                glyph.draw(at: NSPoint(x: 0, y: floor((21 - glyph.size.height) / 2)),
                            from: .zero, operation: .sourceOver, fraction: 1)
             }
             for (index, row) in rows.enumerated() {
                 let y: CGFloat = rows.count == 1 ? 5.5 : (index == 0 ? 10.5 : 0.5)
-                if row.isStale { warning.draw(at: NSPoint(x: 0, y: y)) }
-                row.label.draw(at: NSPoint(x: positions[index].label, y: y))
-                row.value.draw(at: NSPoint(x: positions[index].value, y: y))
+                if row.isStale { warning.draw(at: NSPoint(x: leadingWidth, y: y)) }
+                row.label.draw(at: NSPoint(x: leadingWidth + positions[index].label, y: y))
+                row.value.draw(at: NSPoint(x: leadingWidth + positions[index].value, y: y))
             }
         }
-        let img = NSImage(size: NSSize(width: valueRight + (glyph.map { ceil($0.size.width) + 4 } ?? 1), height: 21), flipped: false) { _ in
+        let img = NSImage(size: NSSize(width: leadingWidth + valueRight + 1, height: 21), flipped: false) { _ in
             // 正常时不钉死绘制外观，由系统按每条菜单栏各自解析动态颜色，兼容双屏不同底色。
             // 显式外观仅供离线像素测试使用，生产渲染始终跟随菜单栏自身外观。
             if let appearance = appearance {

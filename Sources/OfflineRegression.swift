@@ -356,6 +356,28 @@ enum CodexOfflineRegression {
                 try expect(!image.isTemplate && image.cacheMode == .never
                            && image.size.width > 0 && image.tiffRepresentation != nil,
                            "menu bar uncached color image did not render for \(name.rawValue)")
+                // 未读铃铛只能增加左侧一列，不得挤压或覆盖警告、额度文字。
+                for second in [warned, nil] {
+                    func pixels(bell: Bool) -> NSBitmapImageRep? {
+                        StackImage.make(line1: previewLine, line2: second, appearance: appearance, bell: bell)
+                            .tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+                    }
+                    guard let plain = pixels(bell: false), let unread = pixels(bell: true),
+                          unread.pixelsHigh == plain.pixelsHigh, unread.pixelsWide > plain.pixelsWide
+                    else { throw Failure(description: "missing Tibo bell column") }
+                    let dx = unread.pixelsWide - plain.pixelsWide
+                    var hasBlue = false
+                    for y in 0..<plain.pixelsHigh {
+                        for x in 0..<dx {
+                            if let c = unread.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                               c.alphaComponent > 0.5, c.blueComponent > c.redComponent + 0.2 { hasBlue = true }
+                        }
+                        for x in 0..<plain.pixelsWide where plain.colorAt(x: x, y: y) != unread.colorAt(x: x + dx, y: y) {
+                            throw Failure(description: "Tibo bell changed the quota or warning pixels")
+                        }
+                    }
+                    try expect(hasBlue, "missing blue Tibo bell on the left")
+                }
             }
 
             // 外观重绘必须真正改变文字颜色：浅色外观画深字，深色外观画浅字。
