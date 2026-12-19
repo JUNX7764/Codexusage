@@ -154,6 +154,7 @@ enum CodexOfflineRegression {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             try NowledgeUsageRegression.run(in: root)
+            try TiboAlertRegression.run()
             // Official reader uses mock responses and a temporary auth directory only.
             let fakeHome = root.appendingPathComponent("fake-home")
             try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
@@ -2076,14 +2077,14 @@ enum CodexOfflineRegression {
                 // Fetcher Tibo ETag 清除 & 无 ETag 时 304 不返回 unchanged
                 let mockFetcherConfig = URLSessionConfiguration.ephemeral
                 mockFetcherConfig.protocolClasses = [FetcherFixtureProtocol.self]
-                Fetcher.resetTiboETagForTesting()
-                defer { Fetcher.resetTiboETagForTesting() }
-                func runTiboMock(_ fn: @escaping (URLRequest) -> (Int, [String: String], Data)) -> TiboFetchOutcome {
+                var acceptedETag: String?
+                func runTiboMock(accept: Bool = true, _ fn: @escaping (URLRequest) -> (Int, [String: String], Data)) -> TiboFetchOutcome {
                     FetcherFixtureProtocol.lock.lock(); FetcherFixtureProtocol.handler = fn; FetcherFixtureProtocol.lock.unlock()
                     let sem = DispatchSemaphore(value: 0)
                     var out: TiboFetchOutcome = .failure("timeout")
-                    Fetcher.fetchTiboResets(configuration: mockFetcherConfig) { res in out = res; sem.signal() }
+                    Fetcher.fetchTiboResets(etag: acceptedETag, configuration: mockFetcherConfig) { res in out = res; sem.signal() }
                     _ = sem.wait(timeout: .now() + 5)
+                    if accept, case .fresh(_, _, let etag) = out { acceptedETag = etag }
                     return out
                 }
                 if case .failure = runTiboMock({ _ in (304, [:], Data()) }) {} else {
@@ -2091,6 +2092,9 @@ enum CodexOfflineRegression {
                 }
                 if case .fresh = runTiboMock({ _ in (200, ["ETag": "\"e1\""], Data("{\"events\":[]}".utf8)) }) {} else {
                     throw Failure(description: "200 with ETag failed")
+                }
+                if case .fresh = runTiboMock(accept: false, { _ in (200, ["ETag": "\"sleep\""], Data("{\"events\":[]}".utf8)) }) {} else {
+                    throw Failure(description: "discarded Tibo snapshot fixture failed")
                 }
                 if case .unchanged = runTiboMock({ req in
                     (req.value(forHTTPHeaderField: "If-None-Match") == "\"e1\"" ? 304 : 500, [:], Data())

@@ -118,7 +118,7 @@ enum TiboFreshness {
                       oldLastOK: Date?, oldError: String?,
                       now: Date) -> (value: [TiboEvent]?, checkedAt: Date?, lastOK: Date?, error: String?) {
         switch outcome {
-        case .fresh(let events, let checkedAt): return (events, checkedAt, now, nil)
+        case .fresh(let events, let checkedAt, _): return (events, checkedAt, now, nil)
         case .unchanged: return (old, oldCheckedAt, now, nil)
         case .failure(let error): return (old, oldCheckedAt, oldLastOK, error)
         }
@@ -451,7 +451,7 @@ struct TiboEvent {
 
 /// fetchTiboResets 的三态结果：200 新内容 / 304 内容未变（服务端自证数据仍有效）/ 失败
 enum TiboFetchOutcome {
-    case fresh([TiboEvent], checkedAt: Date?)
+    case fresh([TiboEvent], checkedAt: Date?, etag: String? = nil)
     case unchanged
     case failure(String)
 }
@@ -648,10 +648,6 @@ enum Fetcher {
     private static let refreshLock = NSLock()
     private static var lastRefreshAttempt: [String: TimeInterval] = [:]
     private static var pendingRefresh: [String: DispatchGroup] = [:]
-
-    // Tibo 动态（AIHOT）：上次响应的 ETag，带 If-None-Match 轮询（接口要求同端点 ≥60s 间隔，5 分钟周期满足）
-    private static let tiboLock = NSLock()
-    private static var tiboETag: String?
 
     private static func perform(_ request: URLRequest, configuration: URLSessionConfiguration? = nil,
                                 completion: @escaping (Data?, HTTPURLResponse?, String?) -> Void) {
@@ -1107,7 +1103,7 @@ enum Fetcher {
 
     /// Tibo 重置动态（AIHOT v1 公开接口，匿名只读、无需凭据）。每 5 分钟轮询一次并带上
     /// 上次响应的 ETag：304 = 内容未变，视为有效成功（服务端自证数据仍当前）。
-    static func fetchTiboResets(configuration: URLSessionConfiguration? = nil,
+    static func fetchTiboResets(etag: String? = nil, configuration: URLSessionConfiguration? = nil,
                                 completion: @escaping (TiboFetchOutcome) -> Void) {
         guard let url = URL(string: tiboURL) else {
             completion(.failure("bad url")); return
@@ -1116,9 +1112,6 @@ enum Fetcher {
         req.cachePolicy = .reloadIgnoringLocalCacheData   // ETag/304 语义自己管，不用 URLCache
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("CodexUsage/1.0 (menubar; data source aihot.news)", forHTTPHeaderField: "User-Agent")
-        tiboLock.lock()
-        let etag = tiboETag
-        tiboLock.unlock()
         if let etag = etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         perform(req, configuration: configuration) { data, http, err in
             let status = http?.statusCode
@@ -1138,17 +1131,8 @@ enum Fetcher {
                 completion(.failure(parsed.error ?? "parse failed")); return
             }
             let newETag = http?.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
-            tiboLock.lock()
-            tiboETag = (newETag?.isEmpty == false) ? newETag : nil
-            tiboLock.unlock()
-            completion(.fresh(events, checkedAt: parsed.checkedAt))
+            completion(.fresh(events, checkedAt: parsed.checkedAt, etag: newETag?.isEmpty == false ? newETag : nil))
         }
-    }
-
-    static func resetTiboETagForTesting() {
-        tiboLock.lock()
-        tiboETag = nil
-        tiboLock.unlock()
     }
 
     /// 解析（严格性对齐重置卡）：events 容器缺失/类型错 → 整体失败；单条缺 title/status
@@ -1200,22 +1184,23 @@ enum TiboDisplay {
     /// 「（窗口已过，待确认）」（时间到了也不会自动确认）；已确认记录按发生时间倒序。
     /// 空列表 → 「暂无重置动态」；有事件但全部被过滤（如仅剩窗口已过的
     /// likely_completed 预告）→ 「暂无等待生效的重置」，卡片不留空白。
-    static func rows(_ events: [TiboEvent], now: Date) -> [(text: String, link: String, confirmed: Bool)] {
-        guard !events.isEmpty else { return [("暂无重置动态", "", false)] }
-        var out: [(text: String, link: String, confirmed: Bool)] = []
+    typealias Row = (text: String, link: String, confirmed: Bool, event: TiboEvent?)
+    static func rows(_ events: [TiboEvent], now: Date) -> [Row] {
+        guard !events.isEmpty else { return [("暂无重置动态", "", false, nil)] }
+        var out: [Row] = []
         for e in events.filter({ $0.status == "announced" && $0.presentationStatus != "likely_completed" })
             .sorted(by: windowDesc).prefix(1) {
             var s = e.estimateLabel.map { "预估 \($0)" } ?? e.title
             if let through = e.estimateThrough, through < now { s += "（窗口已过，待确认）" }
-            out.append((text: s, link: e.link, confirmed: false))
+            out.append((text: s, link: e.link, confirmed: false, event: e))
         }
         for event in events.filter({ $0.status == "confirmed" }).sorted(by: timeDesc) {
             let day = event.occurredAt.map { Fmt.day($0) } ?? ""
-            out.append((text: (day.isEmpty ? "" : day + " ") + event.title, link: event.link, confirmed: true))
+            out.append((text: (day.isEmpty ? "" : day + " ") + event.title, link: event.link, confirmed: true, event: event))
         }
         // 有事件但不满足任何展示条件（如仅剩窗口已过的 likely_completed 预告）→ 占位行，
         // 不能让卡片只剩标题的空白（与 AIHOT 页「当前没有等待生效的重置」同语义）
-        if out.isEmpty { return [("暂无等待生效的重置", "", false)] }
+        if out.isEmpty { return [("暂无等待生效的重置", "", false, nil)] }
         return out
     }
 
@@ -1298,7 +1283,7 @@ enum StackImage {
         }
     }
 
-    static func make(line1: Line, line2: Line?, appearance: NSAppearance? = nil) -> NSImage {
+    static func make(line1: Line, line2: Line?, appearance: NSAppearance? = nil, bell: Bool = false) -> NSImage {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
         func attributed(_ string: String, color: NSColor = .labelColor) -> NSAttributedString {
             NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: color])
@@ -1319,7 +1304,17 @@ enum StackImage {
             return (start, value, value + ceil(row.value.size().width))
         }
         let valueRight = positions.map(\.end).max() ?? 0
+        let bellInk = NSColor(name: nil) { appearance in
+            PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0x79BCFF : 0x0063C7)
+        }
+        let glyph = bell ? NSImage(systemSymbolName: "bell.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+                .applying(.init(paletteColors: [bellInk]))) : nil
         let draw = {
+            if let glyph {
+                glyph.draw(at: NSPoint(x: valueRight + 3, y: floor((21 - glyph.size.height) / 2)),
+                           from: .zero, operation: .sourceOver, fraction: 1)
+            }
             for (index, row) in rows.enumerated() {
                 let y: CGFloat = rows.count == 1 ? 5.5 : (index == 0 ? 10.5 : 0.5)
                 if row.isStale { warning.draw(at: NSPoint(x: 0, y: y)) }
@@ -1327,7 +1322,7 @@ enum StackImage {
                 row.value.draw(at: NSPoint(x: positions[index].value, y: y))
             }
         }
-        let img = NSImage(size: NSSize(width: valueRight + 1, height: 21), flipped: false) { _ in
+        let img = NSImage(size: NSSize(width: valueRight + (glyph.map { ceil($0.size.width) + 4 } ?? 1), height: 21), flipped: false) { _ in
             // 正常时不钉死绘制外观，由系统按每条菜单栏各自解析动态颜色，兼容双屏不同底色。
             // 显式外观仅供离线像素测试使用，生产渲染始终跟随菜单栏自身外观。
             if let appearance = appearance {
@@ -1995,9 +1990,14 @@ struct UsagePanelModel: Equatable {
         var text: String
         var confirmed: Bool   // 已确认发放，渲染时显示 checkmark.circle.fill
         var item: NSMenuItem?
+        var unreadKey: String?
+        var eventKey: String?
+        var isCredit = false
+        var viewID: NSUserInterfaceItemIdentifier? { eventKey.map { .init("tibo.item." + $0) } }
         // item 是每轮新建的 NSMenuItem，指针比较会导致永远不等；按展示与链接属性比较
         static func == (l: TiboRow, r: TiboRow) -> Bool {
-            l.text == r.text && l.confirmed == r.confirmed && UsagePanelModel.sameMenuItem(l.item, r.item)
+            l.text == r.text && l.confirmed == r.confirmed && l.unreadKey == r.unreadKey
+                && l.eventKey == r.eventKey && l.isCredit == r.isCredit && UsagePanelModel.sameMenuItem(l.item, r.item)
         }
     }
     struct TiboSection: Equatable {
@@ -2063,6 +2063,7 @@ struct UsagePanelModel: Equatable {
     var quotaAccounts: [QuotaAccount] = []
     var resetCards: ResetSection?
     var tibo: TiboSection?
+    var tiboBanner: TiboAlert?
     var codexTokens: TokenSection
     var responseSection: TokenSection
     var cacheSection: TokenSection
@@ -2092,7 +2093,7 @@ struct UsagePanelModel: Equatable {
             && l.quotas == r.quotas
             && l.quotaAccounts == r.quotaAccounts
             && l.resetCards == r.resetCards
-            && l.tibo == r.tibo
+            && l.tibo == r.tibo && l.tiboBanner == r.tiboBanner
             && l.codexTokens == r.codexTokens
             && l.responseSection == r.responseSection
             && l.cacheSection == r.cacheSection
@@ -2164,7 +2165,7 @@ enum PanelAccent: Equatable {
     }
 }
 
-private enum PanelUI {
+enum PanelUI {
     // 仅在同步构建视图时提供当前面板的材质。绘制和回调保存自己的副本，
     // 避免预览、其他面板或菜单栏跟随一次样式切换改变配色。
     @TaskLocal static var material = PanelMaterial.solid
@@ -3332,6 +3333,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     var onUseReset: (() -> Void)?
     private var resetSummaryExpanded: Bool?
     private var tiboSummaryExpanded = false
+    lazy var tiboAlerts = TiboAlertCenter(defaults: isPreviewMode ? nil : .standard, demo: TiboPreview.demo)
+    private var focusedTibo: TiboAlert?
     private var codexExpanded: Bool { panelLayout.isExpanded(.tokens) }
     private var externalExpanded: Bool { panelLayout.isExpanded(.tools) }
     private var dailyExpanded: Bool { panelLayout.isExpanded(.daily) }
@@ -3368,7 +3371,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     // 编辑器复用跨 10s 重建时，旧卡片栈的宽度约束要显式失活，避免约束随编辑器逐轮滞留。
     private var cardSettingsWidthConstraint: NSLayoutConstraint?
     /// 预览与离线回归不读也不写生产偏好；判定收敛为单一属性避免多处谓词漂移。
-    private let isPreviewMode = CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") || $0 == "--self-test" }
+    private let isPreviewMode = TiboPreview.demo || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") || $0 == "--self-test" }
     var previewWidth: CGFloat?
     var isOpen: Bool { popover.isShown }
     var previewWindowNumber: Int { contentController.view.window?.windowNumber ?? 0 }
@@ -3649,7 +3652,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard (updateActive || UsagePanelModel.sameMenuItem(old.updateItem, next.updateItem)),
               old.notices == next.notices,
               (old.resetCards == nil) == (next.resetCards == nil),
-              (old.tibo == nil) == (next.tibo == nil),
+              (old.tibo == nil) == (next.tibo == nil), old.tiboBanner == next.tiboBanner,
               old.quotaHistoryAvailable == next.quotaHistoryAvailable,
               old.otherWindowOnly == next.otherWindowOnly else { return false }
         let now = Date()
@@ -3773,9 +3776,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             header.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
             headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
             headerLine.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
-            headerLine.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
-            headerLine.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor)
+            headerLine.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16)
         ])
+        if let alert = model.tiboBanner, !showingCardSettings, updateConfirmation == nil {
+            let banner = TiboBanner(alert: alert, center: tiboAlerts)
+            headerContainer.addSubview(banner)
+            NSLayoutConstraint.activate([
+                banner.topAnchor.constraint(equalTo: headerLine.bottomAnchor, constant: 8),
+                banner.leadingAnchor.constraint(equalTo: headerLine.leadingAnchor),
+                banner.trailingAnchor.constraint(equalTo: headerLine.trailingAnchor),
+                banner.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor)
+            ])
+        } else {
+            headerLine.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor).isActive = true
+        }
 
         let footerLine = PanelUI.separator()
         let footer = PanelFooterView(model: model, updateMessage: updateMessage, target: self,
@@ -3861,6 +3875,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             addContentRow(makeCardSettingsSection())
             settingsFocusOwner?.window?.makeFirstResponder(settingsFocusOwner)
         } else {
+            if let alert = focusedTibo {
+                // The card may be hidden, or not yet loaded on a cold notification launch.
+                let detail = PanelCardView(padding: 8)
+                PanelUI.addFullWidth(PanelUI.label(alert.title, weight: .semibold), to: detail.contentStack)
+                PanelUI.addFullWidth(PanelUI.label(alert.detail), to: detail.contentStack)
+                detail.identifier = .init("tibo.snapshot")
+                addContentRow(detail)
+            }
             if displayedFailures.count > 1 { addContentRow(makeFailureSummary()) }
             let visible = panelLayout.visibleOrder
             if visible.isEmpty {
@@ -3959,15 +3981,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         privacy.state = maskEmailOnHover ? .on : .off
         privacy.isEnabled = panelHoverEnabled
         menu.addItem(privacy)
+        let tibo = NSMenuItem(title: "重置动态提醒", action: nil, keyEquivalent: "")
+        tibo.submenu = tiboAlerts.settingsMenu()
+        menu.addItem(tibo)
+        if TiboPreview.demo {
+            let replay = NSMenuItem(title: "重新模拟一条预告", action: #selector(AppDelegate.replayTiboPreview), keyEquivalent: "")
+            replay.target = NSApp.delegate
+            menu.addItem(replay)
+        }
         // 「开机自启」唯一入口（底部 checkbox 已移除）：model.loginItem 携带
         // title/action/state（preview 基线 .on，不触真实 LaunchAgent），点击由 AppDelegate.onToggleLogin 处理
         let login = NSMenuItem(title: "开机自启", action: nil, keyEquivalent: "")
         login.action = model?.loginItem.action
         login.target = model?.loginItem.target
         login.state = model?.loginItem.state ?? (isPreviewMode ? .on : .off)
-        menu.addItem(login)
+        if !TiboPreview.demo { menu.addItem(login) }
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出 CodexUsage", action: #selector(AppDelegate.onQuit), keyEquivalent: "q")
+        let quit = NSMenuItem(title: TiboPreview.demo ? "退出 Tibo 演示" : "退出 CodexUsage", action: #selector(AppDelegate.onQuit), keyEquivalent: "q")
         quit.keyEquivalentModifierMask = .command
         quit.target = NSApp.delegate
         menu.addItem(quit)
@@ -4810,8 +4840,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
         // 未进入设置页时菜单入口可用。
         let menu = makePanelSettingsMenu()
-        guard menu.items.map(\.title) == ["外观与布局", "卡片显示与排序…", "背景样式（\(backgroundStyle.menuTitle)）", "", "通用设置", "悬停自动展开", "悬停时隐藏邮箱", "开机自启", "", "退出 CodexUsage"],
+        guard menu.items.map(\.title) == ["外观与布局", "卡片显示与排序…", "背景样式（\(backgroundStyle.menuTitle)）", "", "通用设置", "悬停自动展开", "悬停时隐藏邮箱", "重置动态提醒", "开机自启", "", "退出 CodexUsage"],
               !menu.items[0].isEnabled, !menu.items[4].isEnabled, menu.items[1].isEnabled,
+              let alerts = menu.items[7].submenu,
+              alerts.items.map(\.title) == ["系统通知", "菜单栏未读提醒", "面板顶部提醒", "提前 1 小时提醒"],
+              alerts.items.map(\.state) == [.on, .on, .on, .off],
               let hoverItem = menu.items.first(where: { $0.title == "悬停自动展开" }),
               hoverItem.action == #selector(toggleHoverPanel), hoverItem.target === self,
               let loginItem = menu.items.first(where: { $0.title == "开机自启" }),
@@ -5139,7 +5172,41 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     @objc private func toggleTiboSummary(_ sender: NSButton) {
         tiboSummaryExpanded.toggle()
+        if tiboSummaryExpanded {
+            for row in model?.tibo?.rows ?? [] {
+                if let key = row.unreadKey { tiboAlerts.dismiss(key) }
+            }
+        }
         refreshSummaryCard(.tibo, from: sender)
+    }
+
+    /// An explicit request to view an alert is the only automatic navigation.
+    /// Hover and ordinary panel opening never consume a notification.
+    func revealTibo(_ alert: TiboAlert) {
+        guard isOpen else { return }
+        pinPreview()
+        if showingCardSettings { finishCardSettings() }
+        if updateConfirmation != nil { cancelUpdateConfirmation() }
+        let row = model?.tibo?.rows.first { $0.unreadKey == alert.key }
+        focusedTibo = row == nil || !panelLayout.isVisible(.tibo) ? alert : nil
+        tiboSummaryExpanded = alert.confirmed
+        tiboAlerts.dismiss(alert.key)
+        refreshPanelLayout()
+        if focusedTibo != nil {
+            scroll(to: 0)
+        } else if let card = renderedCards[.tibo] {
+            let top = PanelReadingPosition.top(of: card, in: stack)
+            scroll(to: 8 - top)
+            let target = row?.viewID.flatMap { id in descendants(card).first { $0.identifier == id } }
+            if let target { target.scrollToVisible(target.bounds) }
+            PanelMotion.reveal(target ?? card)
+        }
+    }
+
+    func clearStaleTiboSnapshot(events: [TiboEvent], now: Date) {
+        guard let focusedTibo, focusedTibo.isSuperseded(by: events, now: now) else { return }
+        self.focusedTibo = nil
+        if isOpen { refreshPanelLayout() }
     }
 
     private func refreshSummaryCard(_ id: PanelCardID, from sender: NSButton) {
@@ -5176,7 +5243,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if let preview = model.rows.first(where: { !$0.confirmed }) {
             if preview.text.hasPrefix("预估 ") {
                 let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-                let status = PanelUI.label("预计重置", size: 11, color: .secondaryLabelColor, wrapping: false)
+                let status = PanelUI.label(preview.isCredit ? "预计发卡" : "预计重置", size: 11, color: .secondaryLabelColor, wrapping: false)
                 status.setContentCompressionResistancePriority(.required, for: .horizontal)
                 row.addArrangedSubview(status)
                 row.addArrangedSubview(PanelUI.spacer())
@@ -5209,13 +5276,61 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             button.pointingHandCursor = true
             button.focusRingType = .default
             button.toolTip = event.text
+            button.identifier = event.viewID
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             button.setAccessibilityLabel(event.confirmed ? "已确认，\(event.text)" : event.text)
             return button
         }
         let label = PanelUI.label(title, size: 12)
+        label.identifier = event.viewID
+        label.toolTip = event.text
         if event.confirmed { label.setAccessibilityLabel("已确认，\(event.text)") }
         return label
+    }
+
+    func verifyTiboForPreview(status: NSStatusBarButton) -> Bool {
+        func fail(_ step: String) -> Bool { print("TIBO_CHECK \(step)"); return false }
+        func button(_ name: String) -> NSButton? {
+            descendants(headerContainer).first { $0.identifier?.rawValue == name } as? NSButton
+        }
+        func toggle(_ index: Int) {
+            let menu = tiboAlerts.settingsMenu()
+            menu.performActionForItem(at: index)
+        }
+        guard isPreviewMode, isOpen, let alert = tiboAlerts.banner,
+              let width = status.image?.size.width, tiboAlerts.bell == alert, tiboAlerts.unread.count == 1,
+              button("tibo.view") != nil, button("tibo.dismiss") != nil else { return fail("initial state") }
+        presentedByHover = true
+        if let model { update(model: model) }
+        guard tiboAlerts.banner == alert else { return fail("hover consumed unread") }
+        presentedByHover = false
+        toggle(1)
+        guard tiboAlerts.bell == nil, (status.image?.size.width ?? 0) < width,
+              tiboAlerts.banner == alert else { return fail("bell preference") }
+        toggle(1)
+        toggle(2)
+        guard button("tibo.view") == nil, tiboAlerts.bell == alert else { return fail("banner preference") }
+        toggle(2)
+        _ = scrollToEndForPreview()
+        guard let view = button("tibo.view"), !view.visibleRect.isEmpty else { return fail("fixed banner") }
+        view.performClick(nil)
+        guard tiboAlerts.unread.isEmpty, button("tibo.view") == nil, tiboAlerts.bell == nil,
+              isOpen, (status.image?.size.width ?? 0) < width else { return fail("view action") }
+        if panelLayout.isVisible(.tibo) {
+            guard let card = renderedCards[.tibo], !card.visibleRect.isEmpty else { return fail("reveal") }
+        } else {
+            guard focusedTibo == alert, renderedCards[.tibo] == nil else { return fail("hidden snapshot") }
+        }
+        let now = Date()
+        var event = TiboPreview.announcement(now: now)
+        tiboAlerts.ingest([event], now: now)
+        guard tiboAlerts.unread.isEmpty else { return fail("duplicate") }
+        event.estimateThrough = event.estimateThrough?.addingTimeInterval(3600)
+        tiboAlerts.ingest([event], now: now)
+        guard let close = button("tibo.dismiss"), tiboAlerts.banner?.key != alert.key else { return fail("reschedule") }
+        close.performClick(nil)
+        guard button("tibo.dismiss") == nil, tiboAlerts.bell == nil, isOpen else { return fail("dismiss") }
+        return true
     }
 
     func verifySummaryCardsForPreview() -> Bool {
@@ -6120,6 +6235,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             savedPosition = returnPosition ?? readingPosition()
         }
         revealNextAccount = false
+        focusedTibo = nil
         returnPosition = nil
         activeDailyChart?.clearSelectionForAccountChange()
         resetSummaryExpansion()
@@ -6609,7 +6725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var manualRefreshInFlight = false
     private var manualRefreshReset: DispatchWorkItem?
     private var authUsesAPIKey = false
-    private let visualPreview = CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
+    private let visualPreview = TiboPreview.demo || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠
     // （与 GlmUsage 的静默保留旧数据不同，这是刻意改进：过期数据必须可见）
     private let quotaStaleAfter = QuotaOverview.staleAfter
@@ -6622,6 +6738,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var resetCreditsLastOK: Date?
     private var otherWindowLastOK: Date?
     private var tiboLastOK: Date?
+    // Only an accepted snapshot can advance the ETag. A response discarded on sleep
+    // must not make a new announcement look unchanged after wake.
+    private var tiboETag: String?
     private var extLastOK: Date?
     private let resetRedemptions = ResetRedemptionStore()
     private var accountIdentity: String?
@@ -6652,6 +6771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let remaining5h: Int?
         let remaining7d: Int?
         let singleWindow: Bool
+        let bell: Bool
         let toolTip: String
     }
     private var statusItemAppearanceObs: NSKeyValueObservation?
@@ -6698,7 +6818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.hoverController = hover
         panelHoverController = hover
         if visualPreview
-            ? CommandLine.arguments.contains("--visual-preview-hover-test")
+            ? (TiboPreview.demo || CommandLine.arguments.contains("--visual-preview-hover-test"))
             : PanelHoverPreference.load() {
             hover.setEnabled(true)
         }
@@ -6721,6 +6841,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.rebuildMenu() // no renderBar / status.json write
             })
         }
+        let alerts = panelController.tiboAlerts
+        alerts.onChange = { [weak self] in
+            self?.renderBarImage()
+            self?.rebuildMenu()
+        }
+        alerts.onView = { [weak self] alert in
+            guard let self else { return }
+            if !self.panelController.isOpen { self.openPanel(byHover: false) }
+            self.panelController.revealTibo(alert)
+        }
+        if !visualPreview || TiboPreview.demo { alerts.connectNotifications() }
         if visualPreview {
             configureVisualPreview()
             return
@@ -7129,6 +7260,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             selectAccount(overviewPreview ? team : .cli)
         }
+        if TiboPreview.enabled {
+            // Simulate a first successful poll of history, followed by a newly published forecast.
+            let history = (usage.tiboEvents ?? []).filter { $0.status == "confirmed" }
+            usage.resetCards = []
+            usage.email = "preview@example.invalid"
+            usage.planType = "pro"
+            usage.fiveHour = QuotaWindow(usedPercent: 0, reset: now + 15_000)
+            usage.sevenDay = QuotaWindow(usedPercent: 43, reset: now + 230_400)
+            applyTibo(.fresh(history, checkedAt: now))
+            applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))
+        }
         if arguments.contains("--visual-preview-tools") { panelController.expandToolsForPreview() }
         if arguments.contains("--visual-preview-daily-collapsed") { panelController.collapseDailyForPreview() }
 
@@ -7138,8 +7280,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let sample = "## 新增\n- 支持切换面板背景样式\n\n## 优化\n- 可在安装前查看更新内容"
             panelController.showUpdateConfirmation(tag: "v9.9.9", notes: arguments.contains("--visual-preview-update-notes-long") ? Array(repeating: sample, count: 8).joined(separator: "\n") : sample)
         }
+        if TiboPreview.demo {
+            // Independent accessory app. Keep running when the system permission request takes focus.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.panelController.isOpen else { return }
+                self.openPanel(byHover: false)
+            }
+            return
+        }
         withAnchoredPreview { [weak self] in
             guard let self else { return }
+            if arguments.contains("--visual-preview-tibo-test") {
+                guard let status = self.statusItem.button,
+                      self.panelController.verifyTiboForPreview(status: status) else {
+                    fputs("CodexUsage Tibo alert test: FAIL\n", stderr); exit(1)
+                }
+                print("CodexUsage Tibo alert test: PASS"); exit(0)
+            }
             if arguments.contains("--visual-preview-background-test") {
                 guard self.panelController.verifyBackgroundForPreview() else {
                     fputs("CodexUsage background test: FAIL\n", stderr); exit(1)
@@ -7229,6 +7386,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             fputs("CodexUsage visual preview: invalid or out-of-bounds chart overlay\n", stderr); exit(1)
                         }
                     }
+                    if TiboPreview.enabled, let button = self.statusItem.button,
+                       let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds) {
+                        button.cacheDisplay(in: button.bounds, to: bitmap)
+                        let url = URL(fileURLWithPath: path).deletingPathExtension().appendingPathExtension("bar.png")
+                        try? bitmap.representation(using: .png, properties: [:])?.write(to: url)
+                    }
                     guard self.panelController.savePreviewImage(to: path) else {
                         fputs("CodexUsage visual preview: failed to save image\n", stderr)
                         exit(1)
@@ -7245,6 +7408,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    @objc func replayTiboPreview() {
+        guard TiboPreview.demo else { return }
+        let alerts = panelController.tiboAlerts
+        for alert in alerts.unread { alerts.dismiss(alert.key) }
+        let now = Date()
+        var forecast = TiboPreview.announcement(now: now)
+        forecast.id = UUID().uuidString
+        let history = (usage.tiboEvents ?? []).filter { $0.status == "confirmed" }
+        applyTibo(.fresh([forecast] + history, checkedAt: now))
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard TiboPreview.demo else { return true }
+        if !panelController.isOpen { openPanel(byHover: false) }
+        return false
     }
 
     /// 账号切换菜单的离线回归（--visual-preview-account-switcher-test）：先查菜单结构，
@@ -7539,6 +7719,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        panelController.tiboAlerts.expire()
+        panelController.clearStaleTiboSnapshot(events: usage.tiboEvents ?? [], now: Date())
         guard let work = refreshSchedule.request(manual: manual || forceFull, now: Date()) else {
             // 排队等待在飞自动刷新：手动请求仍计为在飞，footer 立即反映「刷新中…」
             if manual { setManualRefreshInFlight(true) }
@@ -7621,7 +7803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Tibo 重置动态（AIHOT 公开接口，匿名只读）：同周期；失败只降级本区块
             group.enter()
-            Fetcher.fetchTiboResets { [weak self] outcome in
+            Fetcher.fetchTiboResets(etag: tiboETag) { [weak self] outcome in
                 DispatchQueue.main.async {
                     if let self, self.refreshEpoch == epoch { self.applyTibo(outcome) }
                     group.leave()
@@ -8204,10 +8386,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyTibo(_ outcome: TiboFetchOutcome) {
         let r = TiboFreshness.apply(outcome: outcome, old: usage.tiboEvents,
             oldCheckedAt: usage.tiboCheckedAt, oldLastOK: tiboLastOK, oldError: usage.tiboError, now: Date())
+        if case .fresh(_, _, let etag) = outcome { tiboETag = etag }
         usage.tiboEvents = r.value
         usage.tiboCheckedAt = r.checkedAt
         tiboLastOK = r.lastOK
         usage.tiboError = r.error
+        if r.error == nil, let events = r.value {
+            let now = Date()
+            panelController.clearStaleTiboSnapshot(events: events, now: now)
+            panelController.tiboAlerts.ingest(events, now: now)
+        } else {
+            panelController.tiboAlerts.expire()
+        }
     }
 
     // 过期判定：距最后成功超过阈值即过期；有数据但 lastOK 为 nil（异常情况）也视为过期。
@@ -8298,6 +8488,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 菜单栏悬停提示：各来源最后成功时间 + 进行中的更新阶段
     private func barToolTip() -> String {
         var text = "Codex 用量"
+        if let alert = panelController.tiboAlerts.bell {
+            text += " · \(alert.title) · \(alert.detail)\n"
+        }
         if let other = usage.otherWindow, showsOnlyOtherWindow {
             text += " · \(other.barLabel)成功 \(otherWindowLastOK.map { Fmt.time($0) } ?? "--")"
         } else {
@@ -8350,12 +8543,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             remaining5h: line1.remaining,
             remaining7d: line2?.remaining,
             singleWindow: line2 == nil,
+            bell: panelController.tiboAlerts.bell != nil,
             toolTip: toolTip
         )
         guard key != lastRenderedBarKey else { return }
         lastRenderedBarKey = key
         barThemeDark = dark
-        statusItem.button?.image = StackImage.make(line1: line1, line2: line2)
+        statusItem.button?.image = StackImage.make(line1: line1, line2: line2, bell: key.bell)
+        let barSummary = [line1, line2].compactMap { $0 }.map { "\($0.label) \($0.value)" }.joined(separator: "，")
+        statusItem.button?.setAccessibilityLabel("Codex 用量，" + barSummary + (key.bell ? "，Tibo 有未读动态" : ""))
         statusItem.button?.title = ""
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
         statusItem.button?.toolTip = toolTip
@@ -8573,13 +8769,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var tiboSection: UsagePanelModel.TiboSection?
         if let events = usage.tiboEvents {
             let rows = TiboDisplay.rows(events, now: Date()).map { row -> UsagePanelModel.TiboRow in
-                guard let url = Fmt.webURL(row.link) else {
-                    return UsagePanelModel.TiboRow(text: row.text, confirmed: row.confirmed, item: nil)
+                let key = row.event.flatMap { event in
+                    panelController.tiboAlerts.unread.first { $0.matches(event) }?.key
                 }
-                let item = NSMenuItem(title: row.text, action: #selector(openLink(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = url
-                return UsagePanelModel.TiboRow(text: row.text, confirmed: row.confirmed, item: item)
+                let item = Fmt.webURL(row.link).map { url in
+                    let link = NSMenuItem(title: row.text, action: #selector(openLink(_:)), keyEquivalent: "")
+                    link.target = self
+                    link.representedObject = url
+                    link.identifier = key.map { NSUserInterfaceItemIdentifier($0) }
+                    return link
+                }
+                return UsagePanelModel.TiboRow(text: row.text, confirmed: row.confirmed, item: item, unreadKey: key,
+                                               eventKey: row.event?.alertKey, isCredit: row.event?.type == "reset_credit")
             }
             tiboSection = UsagePanelModel.TiboSection(rows: rows, notices: [])
         } else if let error = usage.tiboError {
@@ -8715,12 +8916,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
         let model = UsagePanelModel(
             updateItem: updateItem,
-            title: "Codex 用量", plan: (!visualPreview && authUsesAPIKey) ? "API Key" : (usage.planType ?? "Unknown"),
+            title: TiboPreview.enabled ? "Codex 用量 · 模拟" : "Codex 用量", plan: (!visualPreview && authUsesAPIKey) ? "API Key" : (usage.planType ?? "Unknown"),
             email: usage.email,
             quotas: quotas,
             quotaAccounts: overview,
             resetCards: resetSection,
             tibo: tiboSection,
+            tiboBanner: panelController.tiboAlerts.banner,
             codexTokens: codexSection,
             responseSection: responseSection,
             cacheSection: cacheSection,
@@ -8976,6 +9178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openLink(_ sender: NSMenuItem) {
+        if let key = sender.identifier?.rawValue { panelController.tiboAlerts.dismiss(key) }
         guard !visualPreview else { return }
         if let url = sender.representedObject as? URL,
            let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
@@ -9255,7 +9458,7 @@ func onceMode() {
     // Tibo 重置动态（AIHOT 公开接口）：第三方资讯源，只打印结果、不计入退出码
     if let outcome = tibo {
         switch outcome {
-        case .fresh(let events, let checkedAt):
+        case .fresh(let events, let checkedAt, _):
             print("tibo resets: \(events.count) events (AIHOT 核验 \(checkedAt.map { Fmt.dayTime($0) } ?? "--"))")
             for row in TiboDisplay.rows(events, now: Date()) { print("  " + row.text) }
         case .unchanged:
@@ -9316,7 +9519,7 @@ func onceMode() {
     exit(ok ? 0 : 1)
 }
 
-if CommandLine.arguments.contains("--official-usage-check") {
+if !TiboPreview.demo, CommandLine.arguments.contains("--official-usage-check") {
     let accountStore = ManagedAccountStore()
     let activeAccount = accountStore.activeForDiagnostics()
     let managedCount = accountStore.knownAccountCount
@@ -9347,7 +9550,7 @@ if CommandLine.arguments.contains("--official-usage-check") {
     }
 }
 
-if CommandLine.arguments.contains("--once") {
+if !TiboPreview.demo, CommandLine.arguments.contains("--once") {
     onceMode()
 }
 

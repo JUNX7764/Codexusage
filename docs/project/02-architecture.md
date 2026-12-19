@@ -32,6 +32,8 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `UsageAttribution` | 处理重叠来源路径的唯一归属和账号图表的本机补值条件 |
 | `PanelCardView` / `PanelComparisonStack` 等卡片组件 | 九个业务板块的原生卡片容器、比较条与徽标 |
 | `TiboDisplay` 与相关模型 | AIHOT 重置动态的解析、排序和展示 |
+| `TiboAlertState` / `TiboAlertCenter` | 事件去重、改期与到期、跨账号共享的未读状态和偏好 |
+| `TiboNotifications` / `TiboBanner` | 原生通知权限和点击回调、固定在面板页头下方的临时提醒 |
 | `RefreshSchedule` / `StatusSnapshotWriter` | 5 分钟周期合并调度，以及忽略易变字段并按心跳去重落盘的 `status.json` 写入器 |
 | `UpdateChecker` | 检查 GitHub Release 及更新资产 |
 | `UpdateProgressController` | 启动后台更新并恢复、展示进度 |

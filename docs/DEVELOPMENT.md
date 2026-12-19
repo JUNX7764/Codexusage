@@ -59,6 +59,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=classicMaterial --visual-preview-confirm-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-polish-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-summary-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test --visual-preview-hide-cards=tibo --visual-preview-narrow --visual-preview-dark
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-card-settings-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts --visual-preview-hover-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-pace --visual-preview-narrow --visual-preview-estimate-index=1 --visual-preview-content --visual-preview-output=/tmp/codex-pace.png
@@ -162,7 +165,11 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 卡片排序支持把手、标题、留白拖动，位移达到 4 pt 才进入拖动态。放手后按插入线位置一次保存。按 Esc 或拖出列表放手取消，保持显隐与折叠偏好。设置页回归还验证原生鼠标事件、拖动取消以及点击文字切换显隐。
 
-齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定预览后显示真实身份，脱敏只改用于展示的模型副本。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。后台刷新不播放入场动画。
+Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和阶段去重。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
+
+`--visual-preview-tibo` 依次注入历史和一条次日 02:00–08:00（北京时间）的预告，普通预览不访问系统通知或生产偏好。与 `--visual-preview-output` 合用时还会生成同名 `.bar.png` 菜单栏图。加 `-test` 的交互用例检查开关、悬停未读、查看定位、隐藏卡片、改期和关闭。测试真实通知仅使用独立演示包，复制新构建的 app，改 Bundle ID 为 `com.local.codex-usage.tibo-preview` 后重新签名。该包从 Finder 或通知启动也始终使用演示数据，系统通知带「模拟」标记。授权状态与正式应用分开，成功提交通知不代表横幅一定可见。
+
+齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定预览后显示真实身份，脱敏只改用于展示的模型副本。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。后台刷新不播放入场动画。
 
 `--visual-preview-polish-test` 验证页头热区、标题点击、快速刷新、失败详情、用卡警告、悬停脱敏及阅读位置。`--visual-preview-summary-test` 覆盖摘要与异常分支。`--visual-preview-events` 还检查日图固定基准、差值、缺失和刷新保留。
 
