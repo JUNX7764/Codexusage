@@ -15,6 +15,8 @@ enum UsageComparison {
     struct Item {
         let value: Value
         let description: String
+        // 两段范围的日期说明始终独立，合并提示只看共同原因。
+        let unavailableReason: String?
     }
     static func compare(_ current: Double, _ prior: Double) -> Value {
         guard current.isFinite, prior.isFinite, current >= 0, prior >= 0 else { return .insufficient }
@@ -28,8 +30,8 @@ enum UsageComparison {
         let source = "来源：官方账号用量"
         let weeklyFormula = "两组7日总量比较：（最近7日总量−前7日总量）÷前7日总量×100%"
         func unavailable(_ reason: String) -> (Item, Item) {
-            let daily = Item(value: .insufficient, description: source + "；" + reason)
-            let weekly = Item(value: .insufficient, description: source + "；" + reason + "；" + weeklyFormula)
+            let daily = Item(value: .insufficient, description: source + "；" + reason, unavailableReason: reason)
+            let weekly = Item(value: .insufficient, description: source + "；" + reason + "；" + weeklyFormula, unavailableReason: reason)
             return (daily, weekly)
         }
         guard let snapshot = snapshot else { return unavailable("尚未取得数据") }
@@ -49,7 +51,7 @@ enum UsageComparison {
         let ageReason: String? = age < 0 ? "查询时间异常" : (age > UsageFreshness.staleSeconds ? "查询结果已过期" : nil)
         func item(_ range: String, indexes: Range<Int>, current: Range<Int>, prior: Range<Int>) -> Item {
             let prefix = source + "；" + range
-            if let ageReason = ageReason { return Item(value: .insufficient, description: prefix + "；" + ageReason) }
+            if let ageReason { return Item(value: .insufficient, description: prefix + "；" + ageReason, unavailableReason: ageReason) }
             func value(_ index: Int) -> Double? {
                 switch snapshot.day(dates[index]) {
                 case .reported(let amount): return amount
@@ -58,7 +60,10 @@ enum UsageComparison {
                 }
             }
             let missing = indexes.filter { value($0) == nil }.map { dates[$0] }
-            guard missing.isEmpty else { return Item(value: .insufficient, description: prefix + "；缺少日期：" + missing.joined(separator: "、")) }
+            guard missing.isEmpty else {
+                return Item(value: .insufficient, description: prefix + "；缺少日期：" + missing.joined(separator: "、"),
+                            unavailableReason: "每日数据不全")
+            }
             func total(_ range: Range<Int>) -> Double {
                 range.reduce(0.0) { sum, index in sum + (value(index) ?? 0) }
             }
@@ -67,7 +72,7 @@ enum UsageComparison {
             let usedFill = indexes.contains(0) && snapshot.day(dates[0]) == .missing && todayFill != nil
             let note = (value == .insufficient ? "；数值无效" : (inferred ? "；范围内无活动记录日期按 0 计" : ""))
                 + (usedFill ? "；今日为本机补值" : "")
-            return Item(value: value, description: prefix + note)
+            return Item(value: value, description: prefix + note, unavailableReason: value == .insufficient ? "数值无效" : nil)
         }
         return (item(dailyRange, indexes: 0..<2, current: 0..<1, prior: 1..<2),
                 item(weeklyRange, indexes: 0..<14, current: 0..<7, prior: 7..<14))

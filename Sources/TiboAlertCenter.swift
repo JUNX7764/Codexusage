@@ -24,6 +24,7 @@ final class TiboAlertCenter: NSObject {
     private let demo: Bool
     var onChange: (() -> Void)?
     var onView: ((TiboAlert) -> Void)?
+    var onOpenExpiringCards: (() -> Void)?
     var unread: [TiboAlert] { state.unread }
     var banner: TiboAlert? { options.contains(.banner) ? unread.first : nil }
     var bell: TiboAlert? { options.contains(.bell) ? unread.first : nil }
@@ -42,7 +43,17 @@ final class TiboAlertCenter: NSObject {
 
     func connectNotifications() {
         notifications = TiboNotifications { [weak self] key in self?.view(key) }
+        if let defaults, !demo, let notifications {
+            let expiry = ResetExpiryNotifications(defaults: defaults, delivery: notifications)
+            expiry.onOpen = { [weak self] in self?.onOpenExpiringCards?() }
+            notifications.expiry = expiry
+            if !options.contains(.system) { updateExpiringCards(identity: nil, cards: [], now: Date()) }
+        }
         expire()
+    }
+
+    func updateExpiringCards(identity: String?, cards: [ResetCard], now: Date) {
+        notifications?.expiry?.update(identity: options.contains(.system) ? identity : nil, cards: cards, now: now)
     }
 
     // Always ingest the successful snapshot, including a reused 304, for the one-hour option.
@@ -96,6 +107,7 @@ final class TiboAlertCenter: NSObject {
         for option in Option.allCases {
             let item = NSMenuItem(title: option.title, action: #selector(toggle(_:)), keyEquivalent: "")
             item.target = self
+            if option == .system { item.toolTip = "同时控制 Tibo 动态和当前账号的重置卡到期通知" }
             item.representedObject = option
             item.state = options.contains(option) ? .on : .off
             menu.addItem(item)
@@ -123,7 +135,10 @@ final class TiboAlertCenter: NSObject {
         sender.state = enabled ? .on : .off
         if option == .system {
             if enabled { notifications?.authorize() }
-            else { for alert in unread { notifications?.remove(alert.key) } }
+            else {
+                for alert in unread { notifications?.remove(alert.key) }
+                updateExpiringCards(identity: nil, cards: [], now: Date())
+            }
         }
         onChange?()
     }

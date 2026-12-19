@@ -1,9 +1,9 @@
 import Foundation
 import UserNotifications
 
-/// AppDelegate 在启动时持有并在主线程调用。只处理本应用的 Tibo 通知，
-/// 提醒的已读、到期和跨进程去重由 TiboAlertState 管理。
-final class TiboNotifications: NSObject, UNUserNotificationCenterDelegate {
+/// 全应用共用一个通知代理。Tibo 未读动态和账号重置卡使用不同标识和去重状态。
+final class TiboNotifications: NSObject, UNUserNotificationCenterDelegate, ResetExpiryDelivery {
+    var expiry: ResetExpiryNotifications?
     private static let prefix = "tibo."
     private let center: UNUserNotificationCenter?
     private let onOpen: (String) -> Void
@@ -71,27 +71,61 @@ final class TiboNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func remove(_ key: String) {
         waiting.removeValue(forKey: key)
-        let ids = [Self.prefix + key]
+        withdrawNotification(id: Self.prefix + key)
+    }
+
+    func checkExpiryPermission(_ done: @escaping (Bool) -> Void) {
+        guard let center else { return done(false) }
+        center.getNotificationSettings { settings in
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async { done(allowed) }
+        }
+    }
+
+    func postExpiry(id: String, count: Int, first: Date, done: @escaping (Bool) -> Void) {
+        guard let center else { return done(false) }
+        let content = UNMutableNotificationContent()
+        content.title = "\(count) 张重置卡即将到期"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        content.body = (count > 1 ? "最早 " : "") + formatter.string(from: first) + " 到期，点击查看重置卡"
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
+            DispatchQueue.main.async { done(error == nil) }
+        }
+    }
+
+    func withdrawNotification(id: String) {
+        let ids = [id]
         center?.removePendingNotificationRequests(withIdentifiers: ids)
         center?.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler(notification.request.identifier.hasPrefix(Self.prefix) ? [.banner, .list] : [])
+        let id = notification.request.identifier
+        guard id.hasPrefix(ResetExpiryNotifications.prefix) else {
+            completionHandler(id.hasPrefix(Self.prefix) ? [.banner, .list] : [])
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            completionHandler(self?.expiry?.matches(id) == true ? [.banner, .list] : [])
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let id = response.notification.request.identifier
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              id.hasPrefix(Self.prefix), id.count > Self.prefix.count else {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
             completionHandler()
             return
         }
-        let key = String(id.dropFirst(Self.prefix.count))
         DispatchQueue.main.async { [weak self] in
-            self?.onOpen(key)
+            if id.hasPrefix(Self.prefix), id.count > Self.prefix.count {
+                self?.onOpen(String(id.dropFirst(Self.prefix.count)))
+            } else if id.hasPrefix(ResetExpiryNotifications.prefix) {
+                self?.expiry?.open(id)
+            }
             completionHandler()
         }
     }

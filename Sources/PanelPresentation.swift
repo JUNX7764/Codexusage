@@ -11,12 +11,25 @@ extension UsagePanelModel {
             display.quotaAccounts[index].title = "账号 \(index + 1)"
         }
         if resetCards?.accountTitle != nil { display.resetCards?.accountTitle = alias }
-        display.resetCards?.useEnabled = false
+        if resetCards?.useEnabled == true { display.resetCards?.useTitle = "核对账号" }
         return display
     }
 
-    /// 同时有多个刷新错误时集中列出原因。每张卡仍直接保留旧数据时间和待核对的用卡警告。
-    var refreshFailures: [String] {
+    /// 一个板块只计一次，额度的多个窗口仍分别列出原因。
+    struct RefreshFailure: Equatable {
+        let card: PanelCardID
+        let reasons: [String]
+        var title: String { card == .tibo ? "Tibo" : card.title }
+        var details: [String] { card == .daily ? reasons.map { "账号用量 · " + $0 } : reasons }
+
+        func matches(_ text: String) -> Bool {
+            if reasons.contains(text) { return true }
+            // 额度明细在汇总中带窗口名，账号图无数据时在卡内另有前缀。
+            if card == .quota { return reasons.contains { $0.hasSuffix(" · " + text) } }
+            return card == .daily && reasons.contains { text == "暂无账号用量数据 · " + $0 }
+        }
+    }
+    var refreshFailures: [RefreshFailure] {
         func errors(_ notices: [Notice]) -> [String] {
             notices.filter { $0.level == .error }.map(\.text)
         }
@@ -24,11 +37,13 @@ extension UsagePanelModel {
             errors(quota.notices).map { "\(quota.title) · \($0)" }
         }
         if rows.isEmpty { rows += errors(notices) }
-        rows += errors(resetCards?.notices ?? [])
-        rows += errors(tibo?.notices ?? [])
-        rows += errors(codexTokens.notices)
-        if let officialError { rows.append("账号用量 · \(officialError)") }
-        return rows
+        return [
+            RefreshFailure(card: .quota, reasons: rows),
+            RefreshFailure(card: .resetCards, reasons: errors(resetCards?.notices ?? [])),
+            RefreshFailure(card: .tibo, reasons: errors(tibo?.notices ?? [])),
+            RefreshFailure(card: .tokens, reasons: errors(codexTokens.notices)),
+            RefreshFailure(card: .daily, reasons: officialError.map { [$0] } ?? [])
+        ].filter { !$0.reasons.isEmpty }
     }
 
     func summarizingFailures() -> Self {
@@ -91,6 +106,13 @@ struct PanelReadingPosition {
 struct PanelRefreshResult: Equatable {
     let text: String
     let changedWindow: String?
+    var failures: [UsagePanelModel.RefreshFailure] = []
+
+    static func failure(_ items: [UsagePanelModel.RefreshFailure]) -> Self? {
+        guard let first = items.first else { return nil }
+        let subject = items.count == 1 ? first.title + (first.card == .tibo ? " " : "") : "\(items.count) 项"
+        return Self(text: "\(subject)未更新 ›", changedWindow: nil, failures: items)
+    }
 
     static func comparing(_ before: [UsagePanelModel.Quota], _ after: UsagePanelModel) -> Self? {
         guard after.quotaErrorLine == nil, after.refreshFailures.isEmpty,

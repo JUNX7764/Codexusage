@@ -155,6 +155,12 @@ enum CodexOfflineRegression {
             defer { try? FileManager.default.removeItem(at: root) }
             try NowledgeUsageRegression.run(in: root)
             try TiboAlertRegression.run()
+            try ResetExpiryRegression.run()
+            try expect(ResetExpiryHint(remaining: 0) == nil && ResetExpiryHint(remaining: 259_201) == nil &&
+                       ResetExpiryHint(remaining: 259_200)?.urgent == false &&
+                       ResetExpiryHint(remaining: 86_401)?.urgent == false &&
+                       ResetExpiryHint(remaining: 86_400)?.urgent == true &&
+                       ResetExpiryHint(remaining: 59)?.countdown == "1 分钟内到期", "重置卡临期边界")
             // Official reader uses mock responses and a temporary auth directory only.
             let fakeHome = root.appendingPathComponent("fake-home")
             try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)

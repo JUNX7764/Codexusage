@@ -168,11 +168,22 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和阶段去重。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
 
-菜单栏按实际窗口数排版。单窗口（例如 7D、30D）在 21 pt 高的图像内绘制 2.5 pt 余量条，长度按同一行的剩余百分比计算，左侧铃铛单独占位。过期或无数据时居中显示原有文字，0% 保留底槽。双窗口保留两行。演示包默认显示 Pro 单窗口，命令行预览可用 `--visual-preview-tibo --visual-preview-pro` 复现，去掉 `--visual-preview-pro` 可对照双窗口。
+菜单栏按实际窗口数排版。单窗口（例如 7D、30D）在 21 pt 高的图像内绘制 2.5 pt 余量条，长度按同一行的剩余百分比计算，左侧铃铛单独占位。过期或无数据时居中显示原有文字，0% 保留底槽。双窗口保留两行。演示包默认选中 Pro 单窗口账号，命令行单账号预览可用 `--visual-preview-tibo --visual-preview-pro` 复现，去掉 `--visual-preview-pro` 可对照双窗口。
 
 `--visual-preview-tibo` 依次注入历史和一条次日 02:00–08:00（北京时间）的预告，普通预览不访问系统通知或生产偏好。与 `--visual-preview-output` 合用时还会生成同名 `.bar.png` 菜单栏图。加 `-test` 的交互用例检查开关、悬停未读、查看定位、隐藏卡片、改期和关闭。测试真实通知仅使用独立演示包，复制新构建的 app，改 Bundle ID 为 `com.local.codex-usage.tibo-preview` 后重新签名。该包从 Finder 或通知启动也始终使用演示数据，系统通知带「模拟」标记。授权状态与正式应用分开，成功提交通知不代表横幅一定可见。
 
-齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定预览后显示真实身份，脱敏只改用于展示的模型副本。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。后台刷新不播放入场动画。
+多账号模拟与独立演示包使用同一份夹具。Pro 账号有一张约 6 小时后到期、一张 14 天后到期的卡，Plus 账号无卡。切换时菜单栏、卡片与账号用量联动，Tibo 未读保持不变。以下命令仅使用模拟数据，在 GUI 会话下逐条运行。
+
+```bash
+mkdir -p .tmp
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi --visual-preview-output="$PWD/.tmp/pro.png"
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi-plus --visual-preview-narrow --visual-preview-output="$PWD/.tmp/plus.png"
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi-test --visual-preview-narrow
+```
+
+`ResetExpiryHint` 按本地截止时间显示 72 小时和 24 小时两档提示。临期系统通知仅在当前账号明细核验成功、卡可用、用卡状态已确定、系统开关和已有授权都允许时投递。后台账号的摘要不包含到期时间。通知按账号、卡 ID 和截止时间的 SHA-256 摘要去重，`resetExpiry.history.v1` 只保存摘要、截止时间和随机通知 ID。失效或切号时撤回已投递通知，保留未过期的去重记录。从通知启动时等首次明细核验成功再定位，临时展示隐藏卡不改布局偏好。分批进入 24 小时时，仅新卡触发推送，内容按当前全部临期卡的总数和最早到期时间合并。演示包只投递模拟 Tibo 通知，离线自检用内存替身验证临期通知和点击，不调用系统通知服务。
+
+齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定、刷新或处理提醒保留悬停脱敏状态。点匿名行先进入账号菜单，点「核对账号」只解除当前面板脱敏，后续用卡仍走原确认流程。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。手动刷新失败时底部提示保留 5 秒，按板块计数。点击单项定位具体原因，目标隐藏、折叠或多项失败时展开详情，不更改卡片偏好。后台刷新不播放入场动画。
 
 `--visual-preview-polish-test` 和 `--visual-preview-tibo-test` 将测试面板高度限制在 660 pt 内，确保高分辨率竖屏也能实际滚动。普通预览与正式面板高度不变。
 

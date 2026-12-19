@@ -1400,12 +1400,12 @@ enum Fmt {
         guard let d = d else { return "" }
         return zhFormatter("MM-dd").string(from: d)
     }
-    /// 重置卡到期提示（本地时区）：今天内 → "今天 HH:mm"；明天 → "明天 HH:mm"；否则完整日期
-    static func expires(_ d: Date) -> String {
+    /// 临期提示条在本地时间 72 小时内只需月日，确认框和远期卡始终保留完整日期。
+    static func expires(_ d: Date, compact: Bool = false) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(d) { return zhFormatter("'今天' HH:mm").string(from: d) }
         if cal.isDateInTomorrow(d) { return zhFormatter("'明天' HH:mm").string(from: d) }
-        return zhFormatter("yyyy-MM-dd HH:mm").string(from: d)
+        return zhFormatter(compact ? "MM/dd HH:mm" : "yyyy-MM-dd HH:mm").string(from: d)
     }
     /// 第三方内容（AIHOT 事件）的链接只允许 http/https 打开，其他 scheme 一律拒绝
     static func webURL(_ s: String) -> URL? {
@@ -1989,6 +1989,7 @@ struct UsagePanelModel: Equatable {
         var name: String
         var expires: String
         var warning: Bool
+        var expiryHint: ResetExpiryHint? = nil
     }
     struct ResetSection: Equatable {
         var count: Int?
@@ -2000,6 +2001,9 @@ struct UsagePanelModel: Equatable {
         var accountTitle: String? = nil
         var hasUnresolvedRedemption = false
 
+        var isConfirmedEmpty: Bool {
+            rows.isEmpty && emptyText != nil && notices.isEmpty && !hasUnresolvedRedemption && useTitle == nil
+        }
         var expandsByDefault: Bool {
             hasUnresolvedRedemption || rows.filter(\.warning).count > 1
         }
@@ -2012,6 +2016,14 @@ struct UsagePanelModel: Equatable {
         var eventKey: String?
         var isCredit = false
         var viewID: NSUserInterfaceItemIdentifier? { eventKey.map { .init("tibo.item." + $0) } }
+        var sourceTitle: String? {
+            guard let url = item?.representedObject as? URL, let host = url.host?.lowercased() else { return nil }
+            if host == "aihot.news" || host.hasSuffix(".aihot.news") { return "查看 AIHOT" }
+            if ["x.com", "twitter.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+                return "查看原帖"
+            }
+            return "查看来源"
+        }
         // item 是每轮新建的 NSMenuItem，指针比较会导致永远不等；按展示与链接属性比较
         static func == (l: TiboRow, r: TiboRow) -> Bool {
             l.text == r.text && l.confirmed == r.confirmed && l.unreadKey == r.unreadKey
@@ -2844,11 +2856,12 @@ final class QuotaWindowView: NSView {
         let remainingColor: NSColor = shownRemaining == nil || muted
             ? .secondaryLabelColor : RemainingColorTier(remaining: shownRemaining).color()
         let remaining = PanelUI.label(shownRemaining.map { "\($0)%" } ?? "—",
-            size: 14, weight: .semibold, color: remainingColor,
+            size: isCurrent ? 16 : 14, weight: .semibold, color: remainingColor,
             wrapping: false, monospacedDigits: true)
         remaining.identifier = NSUserInterfaceItemIdentifier("quotaRemaining-\(model.title)")
         remaining.alignment = .right
-        remaining.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        // 16 pt 等宽数字的「100%」需要 46.5 pt，给系统字体取整留出余量。
+        remaining.widthAnchor.constraint(equalToConstant: 48).isActive = true
         main.addArrangedSubview(remaining)
         let spacer = PanelUI.spacer()
         main.addArrangedSubview(spacer)
@@ -3006,7 +3019,7 @@ final class QuotaCardSectionView: PanelCardView {
                 button.toolTip = account.title + (account.isCurrent ? "，当前账号" : "，点击切换账号")
                 button.setAccessibilityLabel(account.title + (account.isCurrent ? "，当前账号" : "，切换账号") + "，" + account.cardsText + (account.statusText.map { "，" + $0 } ?? ""))
                 let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-                let name = PanelUI.label(account.title, size: 12, weight: .semibold, wrapping: false)
+                let name = PanelUI.label(account.title, size: 12, weight: account.isCurrent ? .semibold : .regular, wrapping: false)
                 name.cell?.lineBreakMode = .byTruncatingMiddle
                 name.toolTip = account.title
                 row.addArrangedSubview(name)
@@ -3121,10 +3134,11 @@ final class ResetCardSectionView: PanelCardView {
             button.setAccessibilityLabel(useTitle)
             header.addArrangedSubview(button)
         } else if let empty = model.emptyText {
-            header.addArrangedSubview(PanelUI.label(empty, size: 11, color: .secondaryLabelColor, wrapping: false))
+            header.addArrangedSubview(PanelUI.label(model.isConfirmedEmpty ? "当前账号暂无可用" : empty,
+                size: 11, color: .secondaryLabelColor, wrapping: false))
         }
         PanelUI.addFullWidth(header, to: contentStack)
-        if let title = model.accountTitle {
+        if let title = model.accountTitle, !model.isConfirmedEmpty {
             let owner = PanelUI.label(title, size: 11, color: .secondaryLabelColor, wrapping: false)
             owner.lineBreakMode = .byTruncatingMiddle
             owner.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -3134,10 +3148,17 @@ final class ResetCardSectionView: PanelCardView {
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: contentStack)
         }
+        let urgent = model.rows.first { $0.expiryHint != nil }
+        if let urgent, let hint = urgent.expiryHint, model.useEnabled, model.notices.isEmpty,
+           !model.hasUnresolvedRedemption {
+            let multiple = model.rows.filter { $0.expiryHint != nil }.count > 1
+            let strip = ResetExpiryStrip(hint: hint, time: urgent.expires, multiple: multiple)
+            PanelUI.addFullWidth(strip, to: contentStack)
+        } else if !expanded, let earliest = model.rows.first {
+            addExpiryRow(earliest, summary: true)
+        }
         if expanded {
             for row in model.rows { addExpiryRow(row, summary: false) }
-        } else if let earliest = model.rows.first {
-            addExpiryRow(earliest, summary: true)
         }
     }
 
@@ -3350,9 +3371,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var workspaceObserver: NSObjectProtocol?
     var onUseReset: (() -> Void)?
     private var resetSummaryExpanded: Bool?
+    private var revealingHiddenReset = false
     private var tiboSummaryExpanded = false
     lazy var tiboAlerts = TiboAlertCenter(defaults: isPreviewMode ? nil : .standard, demo: TiboPreview.demo)
-    private var focusedTibo: TiboAlert?
+    private typealias TiboFocus = (alert: TiboAlert, row: UsagePanelModel.TiboRow?)
+    private var focusedTibo: TiboFocus?
     private var codexExpanded: Bool { panelLayout.isExpanded(.tokens) }
     private var externalExpanded: Bool { panelLayout.isExpanded(.tools) }
     private var dailyExpanded: Bool { panelLayout.isExpanded(.daily) }
@@ -3364,7 +3387,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var toolPeriod = 0
     private var savedPosition: PanelReadingPosition?
     private var returnPosition: PanelReadingPosition?
-    private var displayedFailures: [String] = []
+    private var displayedFailures: [UsagePanelModel.RefreshFailure] = []
     private var showingFailures = false
     private var revealNextAccount = false
     private static let maskEmailKey = "panel.hoverOpen.hideEmail"
@@ -3434,6 +3457,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     weak var hoverController: PanelHoverController?
     /// 面板当前是否由悬停驻留打开且尚未固定（pin）：首次点击与面板内点击都会转 false
     var presentedByHover = false
+    private var pinnedFromHover = false
+    private var masksIdentity: Bool { maskEmailOnHover && (presentedByHover || pinnedFromHover) }
     private static let maximumWidth: CGFloat = 330
     private var panelWidth = UsagePanelController.maximumWidth
 
@@ -3558,23 +3583,36 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func makeQuotaCard(_ model: UsagePanelModel) -> QuotaCardSectionView {
         QuotaCardSectionView(quotas: model.quotas, accounts: model.quotaAccounts,
-            expanded: quotaAccountsExpanded, onSelect: { [weak self] in self?.onSelectAccount?($0) },
+            expanded: quotaAccountsExpanded, onSelect: { [weak self] source in
+                guard let self else { return }
+                if self.masksIdentity {
+                    // 匿名行不能盲切，先让用户在原有账号菜单中确认目标。
+                    if let button = self.accountMenuButton() { self.showAccountSwitcherMenu(button) }
+                } else {
+                    self.onSelectAccount?(source)
+                }
+            },
             onToggle: { [weak self] in
                 self?.quotaAccountsExpanded.toggle()
                 self?.refreshPanelLayout()
             })
     }
 
-    func invalidateRefreshFeedback() {
+    func invalidateRefreshFeedback(resetFooter: Bool = false) {
+        let hadReceipt = refreshReceipt != nil
         refreshStarted = nil
         initialQuotas = nil
         refreshReceipt = nil
         receiptDismissal?.cancel()
         receiptDismissal = nil
+        if resetFooter, hadReceipt, isOpen, let model { installChrome(model: presentation(model)) }
     }
 
     private func updateRefreshFeedback(previous: UsagePanelModel?, next: UsagePanelModel) -> Bool {
         guard isOpen else { return false }
+        if let receipt = refreshReceipt, receipt.failures != next.refreshFailures {
+            invalidateRefreshFeedback(resetFooter: true)
+        }
         if next.refreshInFlight && previous?.refreshInFlight != true {
             invalidateRefreshFeedback()
             refreshStarted = ProcessInfo.processInfo.systemUptime
@@ -3583,21 +3621,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard !next.refreshInFlight, previous?.refreshInFlight == true else { return false }
         defer { initialQuotas = nil; refreshStarted = nil }
         guard let before = initialQuotas,
-              let result = PanelRefreshResult.comparing(before, next) else { return false }
+              let result = PanelRefreshResult.failure(next.refreshFailures) ?? PanelRefreshResult.comparing(before, next) else { return false }
         refreshReceipt = result
         let dismissal = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.refreshReceipt = nil
-            if self.isOpen, let current = self.model, !current.refreshInFlight, current.quotaErrorLine == nil,
-               let label = descendants(self.footerContainer).compactMap({ $0 as? NSTextField })
-                .first(where: { $0.identifier?.rawValue == "CodexRole.footer.updatedAt" && $0.stringValue == result.text }) {
-                label.stringValue = current.quotaLastOKText.isEmpty ? "—" : "额度 \(current.quotaLastOKText) 更新"
-                label.textColor = self.materialVeil.material.foreground(.secondaryLabelColor)
-                label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            }
+            self?.invalidateRefreshFeedback(resetFooter: true)
         }
         receiptDismissal = dismissal
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.9, execute: dismissal)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (result.failures.isEmpty ? 1.9 : 5), execute: dismissal)
         return true
     }
 
@@ -3619,7 +3649,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func presentation(_ raw: UsagePanelModel) -> UsagePanelModel {
-        let visible = presentedByHover && maskEmailOnHover ? raw.hidingAccountNames() : raw
+        let visible = masksIdentity ? raw.hidingAccountNames() : raw
         return visible.refreshFailures.count > 1 ? visible.summarizingFailures() : visible
     }
 
@@ -3681,7 +3711,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let nextDailyStale = next.official.map { now.timeIntervalSince($0.fetchedAt) > UsageFreshness.staleSeconds } ?? false
         let dailyTimeChanged = currentDay != renderedDay || nextDailyStale != renderedDailyStale
         func replace(_ id: PanelCardID, changed: Bool, make: () -> NSView?) -> Bool {
-            guard changed, panelLayout.isVisible(id) else { return true }
+            guard changed, panelLayout.isVisible(id) || (id == .resetCards && revealingHiddenReset) else { return true }
             guard let oldView = renderedCards[id], let index = stack.arrangedSubviews.firstIndex(of: oldView) else { return false }
             let focused = contentController.view.window?.firstResponder as? NSView
             let noteHostedInCard = metricNotePopover.isShown && (metricNoteTarget?.isDescendant(of: oldView) ?? false)
@@ -3838,8 +3868,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private func buildContent() {
         guard let raw = model else { return }
         let model = presentation(raw)
-        displayedFailures = raw.refreshFailures
-        if displayedFailures.count < 2 { showingFailures = false }
+        let failures = raw.refreshFailures
+        if displayedFailures.map(\.card) != failures.map(\.card) { showingFailures = false }
+        displayedFailures = failures
         let existingChart = activeDailyChart
         if let chart = existingChart, let parent = chart.superview as? NSStackView {
             parent.removeArrangedSubview(chart)
@@ -3894,16 +3925,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             addContentRow(makeCardSettingsSection())
             settingsFocusOwner?.window?.makeFirstResponder(settingsFocusOwner)
         } else {
-            if let alert = focusedTibo {
-                // The card may be hidden, or not yet loaded on a cold notification launch.
+            if let focus = focusedTibo, !panelLayout.isVisible(.tibo) || model.tibo == nil {
+                // 仅在原卡片不可用时单独显示，不改变用户的显隐和排序。
                 let detail = PanelCardView(padding: 8)
-                PanelUI.addFullWidth(PanelUI.label(alert.title, weight: .semibold), to: detail.contentStack)
-                PanelUI.addFullWidth(PanelUI.label(alert.detail), to: detail.contentStack)
+                PanelUI.addFullWidth(PanelUI.label(focus.alert.title, weight: .semibold), to: detail.contentStack)
+                PanelUI.addFullWidth(makeTiboDetail(focus), to: detail.contentStack)
                 detail.identifier = .init("tibo.snapshot")
                 addContentRow(detail)
             }
-            if displayedFailures.count > 1 { addContentRow(makeFailureSummary()) }
-            let visible = panelLayout.visibleOrder
+            if displayedFailures.count > 1 || showingFailures { addContentRow(makeFailureSummary()) }
+            var visible = panelLayout.visibleOrder
+            if revealingHiddenReset && !panelLayout.isVisible(.resetCards) { visible.insert(.resetCards, at: 0) }
             if visible.isEmpty {
                 addContentRow(makeEmptyCardsState())
             } else {
@@ -4119,7 +4151,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     /// 页头里的「切换账号」图标按钮（账号菜单回归与截图的入口）
-    func accountMenuButtonForPreview() -> NSButton? {
+    func accountMenuButton() -> NSButton? {
         descendants(contentController.view).compactMap { $0 as? NSButton }
             .first { $0.accessibilityLabel() == "切换账号" }
     }
@@ -4221,7 +4253,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     func verifyAccountSwitcherForPreview(expectedTitles: [String], currentIndex: Int) -> String? {
         func check(_ ok: Bool, _ what: String) -> String? { ok ? nil : what }
         // 页头图标按钮直连控制器的菜单入口
-        guard let button = accountMenuButtonForPreview() else { return "account button missing" }
+        guard let button = accountMenuButton() else { return "account button missing" }
         if let miss = check(button.target === self && button.action == #selector(showAccountSwitcherMenu(_:))
                             && button.toolTip == "切换账号" && button.title.isEmpty, "account button wiring") { return miss }
         let rows = accountRows?() ?? []
@@ -4337,7 +4369,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 真实弹出账号菜单并截图（--visual-preview-account-switcher-menu）：默认态 → 真实鼠标悬停账号行 →
     /// 悬停「添加账号…」。截图期间真实鼠标移动会扰动高亮。
     func captureAccountMenuForPreview(outputPath: String) {
-        guard isOpen, let button = accountMenuButtonForPreview(), button.window != nil else {
+        guard isOpen, let button = accountMenuButton(), button.window != nil else {
             fputs("CodexUsage account menu capture: panel closed or account button missing\n", stderr); exit(1)
         }
         let menu = makeAccountSwitcherMenu()
@@ -4396,6 +4428,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     @objc private func toggleHoverPrivacy() {
         maskEmailOnHover.toggle()
+        if isOpen { refreshPanelLayout() }
         if !isPreviewMode { UserDefaults.standard.set(maskEmailOnHover, forKey: Self.maskEmailKey) }
     }
 
@@ -4558,7 +4591,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             PanelUI.addFullWidth(PanelUI.label(message, size: 11, color: .secondaryLabelColor), to: root)
             return root
         }
-        let total = PanelUI.label(Fmt.tokensAbbr(model.official?.lifetime), size: 19, weight: .semibold, monospacedDigits: true)
+        let total = PanelUI.label(Fmt.tokensAbbr(model.official?.lifetime), size: 16, weight: .semibold, monospacedDigits: true)
         // PRD 5.1：悬停可读未缩写总数、来源与最近成功查询时间
         if let snapshot = model.official, let lifetime = snapshot.lifetime {
             total.toolTip = String(format: "%.0f Token · 来源：官方账号用量 · 最后成功 %@", lifetime, Fmt.time(snapshot.fetchedAt))
@@ -4585,10 +4618,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         PanelUI.addFullWidth(totalRow, to: root)
         PanelUI.addFullWidth(dailyChart, to: root)
         let compared = UsageComparison.evaluate(snapshot: model.official, now: Date(), todayFill: model.officialTodayFill)
-        let comparison = PanelComparisonStack(pairs: [
-            ("日环比", compared.0.value.text, compared.0.description),
-            ("7日环比", compared.1.value.text, compared.1.description)
-        ])
+        let comparison: NSView
+        if compared.0.value == .insufficient, compared.1.value == .insufficient,
+           let reason = compared.0.unavailableReason, reason == compared.1.unavailableReason {
+            let summary = PanelUI.label("\(reason)，暂无法计算日环比和 7 日环比", size: 11, color: .secondaryLabelColor, wrapping: false)
+            summary.identifier = NSUserInterfaceItemIdentifier("daily-comparison-unavailable")
+            summary.alignment = .center
+            summary.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            let details = compared.0.description + "\n" + compared.1.description
+            summary.toolTip = details
+            summary.setAccessibilityHelp(details)
+            comparison = summary
+        } else {
+            comparison = PanelComparisonStack(pairs: [
+                ("日环比", compared.0.value.text, compared.0.description),
+                ("7日环比", compared.1.value.text, compared.1.description)
+            ])
+        }
         let comparisonMessage = PanelUI.label("", size: 10, color: .secondaryLabelColor, wrapping: false)
         comparisonMessage.alignment = .center
         comparisonMessage.heightAnchor.constraint(equalToConstant: 32).isActive = true
@@ -4598,12 +4644,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         PanelUI.addFullWidth(comparison, to: comparisonContainer)
         PanelUI.addFullWidth(comparisonMessage, to: comparisonContainer)
         PanelUI.addFullWidth(comparisonContainer, to: root)
-        dailyChart.onReadingChange = { [weak readingValue, weak readingDate, weak comparison, weak comparisonMessage] date, value, difference in
+        dailyChart.onReadingChange = { [weak readingValue, weak readingDate, weak comparison, weak comparisonMessage] day, value, difference in
             let parts = value.components(separatedBy: "（")
             readingValue?.stringValue = parts[0]
+            readingValue?.textColor = (day?.entry ?? .missing) == .missing ? .secondaryLabelColor : PanelAccent.codex.color
             let qualifier = parts.count > 1 ? parts[1].replacingOccurrences(of: "）", with: "") : ""
             let shortQualifier = qualifier.contains("本机补值") ? "本机补值" : qualifier
-            readingDate?.stringValue = date + (shortQualifier.isEmpty ? "" : " · " + shortQualifier)
+            readingDate?.stringValue = (day?.date ?? "") + (shortQualifier.isEmpty ? "" : " · " + shortQualifier)
             readingValue?.toolTip = value
             readingDate?.toolTip = value
             comparison?.isHidden = difference != nil
@@ -5037,21 +5084,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     func pinPreview() {
         guard presentedByHover else { return }
+        // 固定面板只改变关闭方式，普通操作和后台刷新都沿用原来的隐私状态。
+        pinnedFromHover = true
         presentedByHover = false
-        guard maskEmailOnHover else { return }
-        // 保留当前鼠标事件对应的视图，等菜单跟踪和按钮动作处理完成后才换掉匿名文本。
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isOpen, !self.presentedByHover, let model = self.model else { return }
-            self.update(model: model)
-        }
     }
 
     private func makeFailureSummary() -> NSView {
         let root = PanelUI.stack(spacing: 4)
         let title = showingFailures ? "收起详情" : "查看详情"
-        let item = NSMenuItem(title: "部分数据未更新  ·  \(title)", action: #selector(toggleFailureDetails), keyEquivalent: "")
+        let subject = displayedFailures.count == 1 ? displayedFailures[0].title : "部分数据"
+        let item = NSMenuItem(title: "\(subject)未更新  ·  \(title)", action: #selector(toggleFailureDetails), keyEquivalent: "")
         item.target = self
-        item.toolTip = displayedFailures.joined(separator: "\n")
+        let details = displayedFailures.flatMap(\.details)
+        item.toolTip = details.joined(separator: "\n")
         let button = makeActionButton(item, .subtleAccent)
         button.identifier = NSUserInterfaceItemIdentifier("failureDetails")
         button.action = #selector(toggleFailureDetails)
@@ -5061,15 +5106,36 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         button.alignment = .center
         PanelUI.addFullWidth(button, to: root)
         if showingFailures {
-            for reason in displayedFailures {
+            for reason in details {
                 PanelUI.addFullWidth(PanelUI.label(reason, size: 11, color: .secondaryLabelColor), to: root)
             }
         }
         return root
     }
 
-    @objc private func toggleFailureDetails() {
-        showingFailures.toggle()
+    @objc fileprivate func revealRefreshFailure() {
+        guard let receipt = refreshReceipt, let first = receipt.failures.first,
+              receipt.failures == model?.refreshFailures else { return }
+        pinPreview()
+        if showingCardSettings { finishCardSettings() }
+        if updateConfirmation != nil { cancelUpdateConfirmation() }
+        if receipt.failures.count == 1, panelLayout.isExpanded(first.card),
+           let card = renderedCards[first.card],
+           let label = descendants(card).compactMap({ $0 as? NSTextField }).first(where: {
+               !$0.isHiddenOrHasHiddenAncestor && first.matches($0.stringValue)
+           }) {
+            scroll(to: 8 - PanelReadingPosition.top(of: card, in: stack))
+            label.scrollToVisible(label.bounds)
+            PanelMotion.reveal(label)
+            return
+        }
+        setFailureDetails(true)
+    }
+
+    @objc private func toggleFailureDetails() { setFailureDetails(!showingFailures) }
+
+    private func setFailureDetails(_ visible: Bool) {
+        showingFailures = visible
         refreshPanelLayout()
         scroll(to: 0)
         let control = descendants(stack).first { $0.identifier?.rawValue == "failureDetails" }
@@ -5160,7 +5226,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return result
     }
     @objc fileprivate func requestUpdateCheck() { onCheckUpdate?() }
-    @objc fileprivate func requestUseReset() { onUseReset?() }
+    @objc fileprivate func requestUseReset() {
+        if masksIdentity {
+            pinPreview()
+            pinnedFromHover = false
+            refreshPanelLayout()
+            return
+        }
+        onUseReset?()
+    }
     func setUpdateMessage(_ message: String?, dismissAfter: TimeInterval? = nil) {
         updateMessageDismissal?.cancel()
         updateMessageDismissal = nil
@@ -5175,6 +5249,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     func resetSummaryExpansion() {
         resetSummaryExpanded = nil
+        revealingHiddenReset = false
         tiboSummaryExpanded = false
     }
 
@@ -5190,40 +5265,54 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleTiboSummary(_ sender: NSButton) {
+        // 展开历史本身不代表逐条查阅，也不能清掉顶部仍未读的预告。
         tiboSummaryExpanded.toggle()
-        if tiboSummaryExpanded {
-            for row in model?.tibo?.rows ?? [] {
-                if let key = row.unreadKey { tiboAlerts.dismiss(key) }
-            }
-        }
+        if !tiboSummaryExpanded, focusedTibo?.alert.confirmed == true { focusedTibo = nil }
         refreshSummaryCard(.tibo, from: sender)
     }
 
     /// An explicit request to view an alert is the only automatic navigation.
     /// Hover and ordinary panel opening never consume a notification.
+    func revealExpiringCards() {
+        guard isOpen, let section = model?.resetCards, section.useEnabled,
+              section.rows.contains(where: { $0.expiryHint?.urgent == true }) else { return }
+        pinPreview()
+        if showingCardSettings { finishCardSettings() }
+        if updateConfirmation != nil { cancelUpdateConfirmation() }
+        // 只在本次查看期间显示该卡，关闭面板或切换账号立即恢复原布局。
+        revealingHiddenReset = !panelLayout.isVisible(.resetCards)
+        resetSummaryExpanded = true
+        refreshPanelLayout()
+        if let card = renderedCards[.resetCards] {
+            scroll(to: 8 - PanelReadingPosition.top(of: card, in: stack))
+            PanelMotion.reveal(card)
+        }
+    }
+
     func revealTibo(_ alert: TiboAlert) {
         guard isOpen else { return }
         pinPreview()
         if showingCardSettings { finishCardSettings() }
         if updateConfirmation != nil { cancelUpdateConfirmation() }
         let row = model?.tibo?.rows.first { $0.unreadKey == alert.key }
-        focusedTibo = row == nil || !panelLayout.isVisible(.tibo) ? alert : nil
+        // 已读会立即重建模型。先记住目标行，确保第三方原帖仅由用户主动点击打开。
+        focusedTibo = (alert, row)
         tiboSummaryExpanded = alert.confirmed
         tiboAlerts.dismiss(alert.key)
         refreshPanelLayout()
-        if focusedTibo != nil {
-            scroll(to: 0)
-        } else if let card = renderedCards[.tibo] {
+        if let card = renderedCards[.tibo] {
             let top = PanelReadingPosition.top(of: card, in: stack)
             scroll(to: 8 - top)
-            let target = row?.viewID.flatMap { id in descendants(card).first { $0.identifier == id } }
+            let target = descendants(card).first { $0.identifier?.rawValue == "tibo.detail" }
             if let target { target.scrollToVisible(target.bounds) }
             PanelMotion.reveal(target ?? card)
+        } else {
+            scroll(to: 0)
         }
     }
 
     func clearStaleTiboSnapshot(events: [TiboEvent], now: Date) {
-        guard let focusedTibo, focusedTibo.isSuperseded(by: events, now: now) else { return }
+        guard let focusedTibo, focusedTibo.alert.isSuperseded(by: events, now: now) else { return }
         self.focusedTibo = nil
         if isOpen { refreshPanelLayout() }
     }
@@ -5241,6 +5330,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private func makeTiboSection(_ model: UsagePanelModel.TiboSection) -> NSView {
         let card = PanelCardView(padding: 8)
         let history = model.rows.filter(\.confirmed)
+        let preview = model.rows.first { !$0.confirmed }
+        let inBanner = preview?.unreadKey.map { $0 == self.model?.tiboBanner?.key } ?? false
+        let count = "历史 \(history.count) 条"
         let header: NSStackView
         if history.isEmpty {
             header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
@@ -5248,8 +5340,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             header.addArrangedSubview(PanelUI.symbol("bell", size: 14))
             header.addArrangedSubview(PanelUI.label("Tibo 重置动态", size: 12, weight: .semibold, wrapping: false))
             header.addArrangedSubview(PanelUI.spacer())
+            if inBanner { header.addArrangedSubview(PanelUI.label(count, size: 11, color: .secondaryLabelColor)) }
         } else {
-            let count = "\(history.count) 条记录"
             header = PanelSectionHeading.make(title: "Tibo 重置动态", symbol: "bell",
                 expanded: tiboSummaryExpanded, target: self, action: #selector(toggleTiboSummary(_:)),
                 accessory: PanelUI.label(count, size: 11, color: .secondaryLabelColor, wrapping: false))
@@ -5259,7 +5351,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
         }
         PanelUI.addFullWidth(header, to: card.contentStack)
-        if let preview = model.rows.first(where: { !$0.confirmed }) {
+        let focus: TiboFocus? = focusedTibo.map { selected in
+            let key = selected.row?.eventKey ?? selected.alert.key
+            return (selected.alert, model.rows.first { $0.eventKey == key } ?? selected.row)
+        }
+        if let focus, !focus.alert.confirmed {
+            PanelUI.addFullWidth(makeTiboDetail(focus), to: card.contentStack)
+        }
+        let inDetail = focus?.alert.confirmed == false &&
+            (preview?.eventKey == nil || preview?.eventKey == focus?.row?.eventKey)
+        if let preview, !inBanner, !inDetail {
             if preview.text.hasPrefix("预估 ") {
                 let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
                 let status = PanelUI.label(preview.isCredit ? "预计发卡" : "预计重置", size: 11, color: .secondaryLabelColor, wrapping: false)
@@ -5271,14 +5372,22 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             } else {
                 PanelUI.addFullWidth(makeTiboItem(preview, title: preview.text), to: card.contentStack)
             }
-        } else if !history.isEmpty {
+        } else if preview == nil, !history.isEmpty, focus == nil {
             PanelUI.addFullWidth(PanelUI.label("暂无重置预告", size: 11, color: .secondaryLabelColor), to: card.contentStack)
         }
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: card.contentStack)
         }
+        if let focus, focus.alert.confirmed, !history.contains(where: { $0.eventKey == focus.row?.eventKey }) {
+            // 来源尚未加载或该记录已滚出近期列表，保留用户正在查看的通知快照。
+            PanelUI.addFullWidth(makeTiboDetail(focus), to: card.contentStack)
+        }
         if tiboSummaryExpanded {
             for event in history {
+                if let focus, focus.alert.confirmed, let key = event.eventKey, key == focus.row?.eventKey {
+                    PanelUI.addFullWidth(makeTiboDetail((focus.alert, event)), to: card.contentStack)
+                    continue
+                }
                 let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
                 row.addArrangedSubview(PanelUI.symbol("checkmark.circle.fill", size: 12, color: .systemGreen))
                 row.addArrangedSubview(makeTiboItem(event, title: event.text))
@@ -5287,6 +5396,34 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
         }
         return card
+    }
+
+    private func makeTiboDetail(_ focus: TiboFocus) -> NSView {
+        let (alert, event) = focus
+        let detail = PanelUI.stack(spacing: 3)
+        detail.identifier = .init("tibo.detail")
+        let title = alert.confirmed ? (event?.text ?? alert.title) : alert.detail
+        let headline = PanelUI.label(title, weight: .medium)
+        headline.identifier = event?.viewID
+        PanelUI.addFullWidth(headline, to: detail)
+        if alert.confirmed {
+            PanelUI.addFullWidth(PanelUI.label(alert.detail, size: 11, color: .secondaryLabelColor), to: detail)
+        }
+        let source = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        let state = alert.confirmed ? "已确认" : (event.map { $0.isCredit ? "预估发卡" : "预估重置" } ?? "预估")
+        source.addArrangedSubview(PanelUI.label("来源 AIHOT · \(state)", size: 11, color: .secondaryLabelColor))
+        source.addArrangedSubview(PanelUI.spacer())
+        if let event, let item = event.item, let title = event.sourceTitle {
+            let button = makeActionButton(item, .plain, title: title + " ↗")
+            button.identifier = .init("tibo.source")
+            button.pointingHandCursor = true
+            button.focusRingType = .default
+            button.toolTip = (item.representedObject as? URL)?.absoluteString
+            button.setAccessibilityLabel("\(title)，在浏览器中打开")
+            source.addArrangedSubview(button)
+        }
+        PanelUI.addFullWidth(source, to: detail)
+        return detail
     }
 
     private func makeTiboItem(_ event: UsagePanelModel.TiboRow, title: String) -> NSView {
@@ -5307,6 +5444,73 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return label
     }
 
+    func verifyMultiAccountAlertForPreview() -> Bool {
+        func fail(_ reason: String) -> Bool { print("MULTI_ALERT", reason); return false }
+        func resetViews() -> [NSView] { renderedCards[.resetCards].map { descendants($0) } ?? [] }
+        func strip() -> NSView? { resetViews().first { $0.identifier?.rawValue == "reset-expiry" } }
+        func switchTo(_ id: String) -> Bool {
+            guard let button = descendants(stack).compactMap({ $0 as? NSButton })
+                    .first(where: { $0.identifier?.rawValue == "quota-account-" + id }) else { return false }
+            button.performClick(nil)
+            return true
+        }
+        guard isPreviewMode, isOpen, let alert = tiboAlerts.banner,
+              let original = model, original.quotaAccounts.count == 2, original.quotas.count == 1,
+              original.resetCards?.count == 2, let urgent = strip(), !urgent.visibleRect.isEmpty,
+              descendants(urgent).contains(where: { ($0 as? NSTextField)?.stringValue == "1 张将在 6 小时内到期" })
+        else { return fail("Pro and urgent expiry") }
+        panelLayout.setVisible(false, for: .resetCards)
+        refreshPanelLayout()
+        guard strip() == nil else { return fail("hide reset card") }
+        revealExpiringCards()
+        guard strip() != nil, !panelLayout.isVisible(.resetCards), resetViews().filter({ $0.identifier?.rawValue == "reset-card-name" }).count == 2,
+              tiboAlerts.banner == alert else { return fail("open expiry without consuming Tibo") }
+        guard switchTo("managed:preview-team"), !revealingHiddenReset, renderedCards[.resetCards] == nil
+            else { return fail("hidden reset card leaked after switch") }
+        panelLayout.setVisible(true, for: .resetCards)
+        refreshPanelLayout()
+        guard model?.quotas.count == 2, model?.resetCards?.isConfirmedEmpty == true,
+              strip() == nil, let card = renderedCards[.resetCards], card.frame.height <= 42,
+              resetViews().contains(where: { ($0 as? NSTextField)?.stringValue == "当前账号暂无可用" }),
+              tiboAlerts.banner == alert else { return fail("Plus and compact empty state") }
+        guard let full = descendants(stack).compactMap({ $0 as? NSTextField }).first(where: {
+            $0.identifier?.rawValue.hasPrefix("quotaRemaining-") == true && $0.stringValue == "100%"
+        }), full.font?.pointSize == 16, full.bounds.width >= full.intrinsicContentSize.width
+        else { return fail("full percentage truncated") }
+        guard switchTo("cli"), let fresh = model, fresh.resetCards == original.resetCards, strip() != nil
+            else { return fail("switch back to Pro") }
+        var amber = fresh
+        amber.resetCards?.rows[0].expires = Fmt.expires(Date() + 48 * 3600, compact: true)
+        amber.resetCards?.rows[0].expiryHint = ResetExpiryHint(remaining: 48 * 3600)
+        update(model: amber)
+        guard let warning = strip(), descendants(warning).compactMap({ $0 as? NSTextField }).allSatisfy({
+            $0.bounds.width >= $0.intrinsicContentSize.width - 0.5
+        }) else { return fail("72-hour strip truncated") }
+        var stale = fresh
+        stale.resetCards?.notices = [.init(text: "上次结果未知", level: .warning)]
+        stale.resetCards?.hasUnresolvedRedemption = true
+        update(model: stale)
+        guard strip() == nil else { return fail("unverified card warning") }
+        presentedByHover = true
+        update(model: fresh)
+        pinPreview()
+        guard let dismiss = descendants(contentController.view).compactMap({ $0 as? NSButton })
+            .first(where: { $0.identifier?.rawValue == "tibo.dismiss" }) else { return fail("dismiss button") }
+        dismiss.performClick(nil)
+        guard checkHoverPresentation(masked: true), tiboAlerts.banner == nil, strip() != nil,
+              let check = resetViews().compactMap({ $0 as? NSButton }).first(where: { $0.title == "核对账号" })
+            else { return fail("dismiss while masked") }
+        let callback = onUseReset
+        defer { onUseReset = callback }
+        var requested = false
+        onUseReset = { requested = true }
+        check.performClick(nil)
+        guard !requested, checkHoverPresentation(masked: false),
+              resetViews().contains(where: { ($0 as? NSButton)?.title == "使用重置卡" })
+            else { return fail("identity confirmation must never redeem") }
+        return true
+    }
+
     func verifyTiboForPreview(status: NSStatusBarButton) -> Bool {
         func fail(_ step: String) -> Bool { print("TIBO_CHECK \(step)"); return false }
         func button(_ name: String) -> NSButton? {
@@ -5316,9 +5520,30 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let menu = tiboAlerts.settingsMenu()
             menu.performActionForItem(at: index)
         }
+        func cardViews() -> [NSView] { renderedCards[.tibo].map(descendants) ?? [] }
+        func hasForecast() -> Bool {
+            cardViews().contains { $0.identifier?.rawValue.hasPrefix("tibo.item.") == true }
+        }
+        func detail() -> NSView? { descendants(stack).first { $0.identifier?.rawValue == "tibo.detail" } }
         guard isPreviewMode, isOpen, let alert = tiboAlerts.banner,
               let width = status.image?.size.width, tiboAlerts.bell == alert, tiboAlerts.unread.count == 1,
               button("tibo.view") != nil, button("tibo.dismiss") != nil else { return fail("initial state") }
+        if panelLayout.isVisible(.tibo) {
+            let count = model?.tibo?.rows.filter(\.confirmed).count ?? 0
+            guard !hasForecast(), cardViews().contains(where: {
+                ($0 as? NSTextField)?.stringValue == "历史 \(count) 条"
+            }) else { return fail("duplicate forecast below banner") }
+            if count > 0 {
+                func historyButton() -> NSButton? {
+                    cardViews().compactMap { $0 as? NSButton }.first { $0.action == #selector(toggleTiboSummary(_:)) }
+                }
+                guard let expand = historyButton() else { return fail("history action") }
+                expand.performClick(nil)
+                guard tiboSummaryExpanded, tiboAlerts.banner == alert,
+                      let collapse = historyButton() else { return fail("history consumed forecast") }
+                collapse.performClick(nil)
+            }
+        }
         presentedByHover = true
         if let model { update(model: model) }
         guard tiboAlerts.banner == alert else { return fail("hover consumed unread") }
@@ -5328,7 +5553,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               tiboAlerts.banner == alert else { return fail("bell preference") }
         toggle(1)
         toggle(2)
-        guard button("tibo.view") == nil, tiboAlerts.bell == alert else { return fail("banner preference") }
+        guard button("tibo.view") == nil, tiboAlerts.bell == alert,
+              !panelLayout.isVisible(.tibo) || hasForecast() else { return fail("banner preference") }
         toggle(2)
         guard scrollToEndForPreview() else { return fail("scroll fixture") }
         guard let view = button("tibo.view"), !view.visibleRect.isEmpty else { return fail("fixed banner") }
@@ -5338,17 +5564,61 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if panelLayout.isVisible(.tibo) {
             guard let card = renderedCards[.tibo], !card.visibleRect.isEmpty else { return fail("reveal") }
         } else {
-            guard focusedTibo == alert, renderedCards[.tibo] == nil else { return fail("hidden snapshot") }
+            guard focusedTibo?.alert == alert, renderedCards[.tibo] == nil else { return fail("hidden snapshot") }
+        }
+        guard let shown = detail(), !shown.visibleRect.isEmpty,
+              descendants(shown).contains(where: { ($0 as? NSTextField)?.stringValue == "来源 AIHOT · 预估重置" }),
+              descendants(shown).contains(where: { ($0 as? NSTextField)?.stringValue == alert.detail }),
+              !descendants(shown).contains(where: { $0.identifier?.rawValue == "tibo.source" }) else {
+            return fail("inline detail or missing-link action")
         }
         let now = Date()
         var event = TiboPreview.announcement(now: now)
         tiboAlerts.ingest([event], now: now)
         guard tiboAlerts.unread.isEmpty else { return fail("duplicate") }
         event.estimateThrough = event.estimateThrough?.addingTimeInterval(3600)
+        clearStaleTiboSnapshot(events: [event], now: now)
+        guard detail() == nil else { return fail("stale detail") }
         tiboAlerts.ingest([event], now: now)
-        guard let close = button("tibo.dismiss"), tiboAlerts.banner?.key != alert.key else { return fail("reschedule") }
+        guard let changed = tiboAlerts.banner, changed.key != alert.key else { return fail("reschedule") }
+        // 让面板夹具与上面的模拟改期一致，再用原生关闭按钮验证恢复摘要。
+        if panelLayout.isVisible(.tibo) {
+            guard var fixture = model, let index = fixture.tibo?.rows.firstIndex(where: { !$0.confirmed })
+            else { return fail("missing forecast") }
+            fixture.tibo?.rows[index].unreadKey = changed.key
+            fixture.tibo?.rows[index].eventKey = event.alertKey
+            update(model: fixture)
+            guard !hasForecast() else { return fail("rescheduled forecast duplicated") }
+        }
+        guard let close = button("tibo.dismiss") else { return fail("dismiss action") }
         close.performClick(nil)
-        guard button("tibo.dismiss") == nil, tiboAlerts.bell == nil, isOpen else { return fail("dismiss") }
+        guard button("tibo.dismiss") == nil, tiboAlerts.bell == nil, isOpen, detail() == nil,
+              !panelLayout.isVisible(.tibo) || hasForecast() else { return fail("dismiss") }
+
+        // 先预告、再确认另一事件。点击确认只消费这一条，保留独立预告。
+        var other = event
+        other.id = "test-independent"
+        tiboAlerts.ingest([other], now: now)
+        var confirmed = event
+        confirmed.id = "test-confirmation"
+        confirmed.status = "confirmed"
+        confirmed.occurredAt = now
+        tiboAlerts.ingest([other, confirmed], now: now)
+        guard tiboAlerts.unread.count == 2, tiboAlerts.banner?.matches(confirmed) == true,
+              var fixture = model else { return fail("multiple notices") }
+        let source = NSMenuItem()
+        source.representedObject = URL(string: "https://x.com/demo/status/1")
+        fixture.tibo?.rows.append(.init(text: "额度重置已完成", confirmed: true, item: source,
+            unreadKey: confirmed.alertKey, eventKey: confirmed.alertKey))
+        update(model: fixture)
+        guard let open = button("tibo.view") else { return fail("confirmation action") }
+        open.performClick(nil)
+        guard tiboAlerts.unread.count == 1, tiboAlerts.banner?.matches(other) == true,
+              let confirmation = detail(),
+              descendants(confirmation).contains(where: { ($0 as? NSTextField)?.stringValue == "来源 AIHOT · 已确认" }),
+              descendants(confirmation).contains(where: {
+                  $0.identifier?.rawValue == "tibo.source" && ($0 as? NSButton)?.attributedTitle.string == "查看原帖 ↗"
+              }) else { return fail("confirmation detail or unrelated notice consumed") }
         return true
     }
 
@@ -5380,6 +5650,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let previewURL = URL(string: "https://example.invalid/estimate")!
         let confirmURL = URL(string: "https://example.invalid/confirmed")!
         let earlierURL = URL(string: "https://example.invalid/earlier")!
+        var source = UsagePanelModel.TiboRow(text: "预告", confirmed: false, item: nil)
+        guard source.sourceTitle == nil else { return false }
+        source.item = actionLink(URL(string: "https://x.com/demo/status/1")!)
+        guard source.sourceTitle == "查看原帖" else { return false }
+        source.item = actionLink(URL(string: "https://aihot.news/codex-reset")!)
+        guard source.sourceTitle == "查看 AIHOT" else { return false }
         var fixture = original
         fixture.resetCards = .init(count: 2, emptyText: nil, rows: [
             .init(name: "测试卡", expires: "今天 10:00", warning: true),
@@ -5496,7 +5772,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 用假数据串联检查页头热区、刷新反馈、错误详情和两种打开方式。
     func verifyPanelPolishForPreview() -> Bool {
         guard isPreviewMode, isOpen, let original = model, let anchor = anchorButton,
-              let header = accountMenuButtonForPreview(), let gear = descendants(headerContainer)
+              let header = accountMenuButton(), let gear = descendants(headerContainer)
                 .compactMap({ $0 as? NSButton }).first(where: { $0.action == #selector(showPanelSettingsMenu(_:)) }),
               let parent = header.superview, header.bounds.width > 220,
               abs(gear.frame.maxX - parent.bounds.maxX) < 1,
@@ -5540,19 +5816,58 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard PanelRefreshResult.comparing(expired, next) == nil,
               refreshReceipt?.changedWindow == before.last?.title,
               refreshReceipt?.text.contains("\(start)% → \(start - 1)%") == true else { print("PANEL_POLISH receipt"); return false }
-        invalidateRefreshFeedback()
+        func failureButton() -> NSButton? {
+            descendants(footerContainer).compactMap { $0 as? NSButton }.first { $0.action == #selector(revealRefreshFailure) }
+        }
+        func finishWith(_ result: UsagePanelModel) -> NSButton? {
+            var active = original
+            active.refreshInFlight = true
+            update(model: active)
+            update(model: result)
+            return failureButton()
+        }
         next = original
-        next.quotas[0].notices = [.init(text: "刷新失败：测试超时", level: .error)]
+        let tiboReason = "Tibo 刷新失败：测试超时"
+        next.tibo?.notices = [.init(text: tiboReason, level: .error)]
+        update(model: next)
+        guard failureButton() == nil, let single = finishWith(next), single.title == "Tibo 未更新 ›",
+              scrollToEndForPreview() else { print("PANEL_POLISH single failure"); return false }
+        single.performClick(nil)
+        guard !showingFailures, let card = renderedCards[.tibo],
+              descendants(card).contains(where: { ($0 as? NSTextField)?.stringValue == tiboReason && !$0.visibleRect.isEmpty })
+        else { print("PANEL_POLISH error target"); return false }
+        panelLayout.setVisible(false, for: .tibo)
+        refreshPanelLayout()
+        failureButton()?.performClick(nil)
+        guard showingFailures, renderedCards[.tibo] == nil,
+              descendants(stack).contains(where: { ($0 as? NSTextField)?.stringValue == tiboReason })
+        else { print("PANEL_POLISH hidden failure"); return false }
+        panelLayout.setVisible(true, for: .tibo)
+        next = original
+        next.officialError = "测试账号请求失败"
+        panelLayout.setExpanded(false, for: .daily)
+        finishWith(next)?.performClick(nil)
+        guard showingFailures, !dailyExpanded,
+              descendants(stack).contains(where: { ($0 as? NSTextField)?.stringValue == "账号用量 · 测试账号请求失败" })
+        else { print("PANEL_POLISH collapsed failure"); return false }
+        panelLayout.setExpanded(wasOpen, for: .daily)
+        next = original
+        for i in next.quotas.indices { next.quotas[i].notices = [.init(text: "刷新失败：测试超时", level: .error)] }
         next.codexTokens.notices = [.init(text: "测试来源未更新", level: .error)]
         next.resetCards?.notices = [.init(text: "待核对的用卡记录", level: .warning)]
-        update(model: next)
-        guard let summary = descendants(stack).first(where: { $0.identifier?.rawValue == "failureDetails" }) as? NSButton,
+        guard let multi = finishWith(next), multi.title == "2 项未更新 ›",
+              let summary = descendants(stack).first(where: { $0.identifier?.rawValue == "failureDetails" }) as? NSButton,
               descendants(stack).contains(where: { ($0 as? NSTextField)?.stringValue == "待核对的用卡记录" }),
               PanelRefreshResult.comparing(before, next) == nil else { print("PANEL_POLISH errors"); return false }
         summary.performClick(nil)
+        guard showingFailures else { print("PANEL_POLISH summary"); return false }
+        toggleFailureDetails()
+        failureButton()?.performClick(nil)
         guard showingFailures, descendants(stack).contains(where: { ($0 as? NSTextField)?.stringValue == "测试来源未更新" }) else {
             print("PANEL_POLISH error details"); return false
         }
+        receiptDismissal?.perform()
+        guard failureButton() == nil, showingFailures else { print("PANEL_POLISH receipt expiry"); return false }
         update(model: original)
         expandAllTokenBucketsForPreview()
         guard scrollToEndForPreview() else { print("PANEL_POLISH scroll fixture"); return false }
@@ -5915,7 +6230,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         // 无障碍与固定读数必须同步显示当日状态。
         guard let todayLabel = chart.accessibilityValue() as? String,
-              todayLabel.contains(multiAccount ? "暂无数据" : "本机补值") else { return false }
+              todayLabel.contains(multiAccount ? "今日暂无账号数据" : "本机补值") else { return false }
+        func hasCombinedNotice() -> Bool {
+            descendants(stack).contains { $0.identifier?.rawValue == "daily-comparison-unavailable" && !$0.isHidden }
+        }
+        guard hasCombinedNotice() == multiAccount else { return false }
         func comparisonText() -> String? {
             descendants(stack).compactMap { $0 as? NSTextField }.first {
                 $0.identifier?.rawValue == "daily-comparison-message" && !$0.isHidden
@@ -5934,11 +6253,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
         }
         // 显式零值可作基准，跨日即时比较；缺失和今日不可参与。
-        guard click(1), comparisonText()?.contains("已固定") == true,
+        guard click(1), comparisonText()?.contains("已固定") == true, !hasCombinedNotice(),
               move(3), comparisonText()?.contains("+10M Token") == true,
               move(0), comparisonText()?.contains("不可比较") == true,
               move(29), comparisonText()?.contains("不可比较") == true,
-              click(1), comparisonText() == nil,
+              click(1), comparisonText() == nil, hasCombinedNotice() == multiAccount,
               let space = keyEvent(49, " "), move(1) else { return false }
         chart.keyDown(with: space)
         guard comparisonText()?.contains("已固定") == true, move(3),
@@ -6270,6 +6589,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         removeMonitors()
         // hover 呈现标记与未决 hover 转换随关闭复位（preview 确认测试有手动通知调用，必须幂等）
         presentedByHover = false
+        pinnedFromHover = false
         hoverController?.panelDidClose()
         anchorButton = nil
     }
@@ -6602,8 +6922,21 @@ private final class PanelFooterView: NSView {
         meta.addArrangedSubview(PanelUI.spacer())
 
         // 更新时间：7 天或套餐唯一窗口失败/过期时红字提示（tooltip 携带完整合成文案，时间口径仍为最后成功时刻）
-        let updatedAt: NSTextField
-        if let receipt, !model.refreshInFlight, model.refreshFailures.isEmpty, model.quotaErrorLine == nil {
+        let updatedAt: NSView
+        if let receipt, !model.refreshInFlight, !receipt.failures.isEmpty {
+            let action = #selector(UsagePanelController.revealRefreshFailure)
+            let item = NSMenuItem(title: receipt.text, action: action, keyEquivalent: "")
+            let button = buttonFactory(item, .plain, nil)
+            button.action = action
+            button.pointingHandCursor = true
+            button.cell?.wraps = false
+            button.attributedTitle = NSAttributedString(string: receipt.text, attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: button.material.accent
+            ])
+            button.toolTip = receipt.failures.flatMap(\.details).joined(separator: "\n")
+            button.setAccessibilityLabel(receipt.text.replacingOccurrences(of: " ›", with: "，查看原因"))
+            updatedAt = button
+        } else if let receipt, !model.refreshInFlight, model.refreshFailures.isEmpty, model.quotaErrorLine == nil {
             updatedAt = PanelUI.label(receipt.text, size: 11, weight: .medium, wrapping: false, monospacedDigits: true)
         } else if let errorLine = model.quotaErrorLine {
             updatedAt = PanelUI.label("刷新失败", size: 11, color: .systemRed, wrapping: false)
@@ -6870,6 +7203,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !self.panelController.isOpen { self.openPanel(byHover: false) }
             self.panelController.revealTibo(alert)
         }
+        alerts.onOpenExpiringCards = { [weak self] in
+            guard let self, !self.visualPreview, let identity = self.accountIdentity else { return }
+            let generation = self.accountGeneration
+            guard self.acceptAccountResponse(generation: generation, identity: identity),
+                  self.verifiedResetOwner == identity, let earliest = self.nextResetCard()?.card,
+                  earliest.expires.timeIntervalSinceNow <= ResetExpiryHint.urgentThreshold else { return }
+            if !self.panelController.isOpen { self.openPanel(byHover: false) }
+            guard self.accountGeneration == generation, self.accountIdentity == identity else { return }
+            self.rebuildMenu(force: true)
+            self.panelController.revealExpiringCards()
+        }
         if !visualPreview || TiboPreview.demo { alerts.connectNotifications() }
         if visualPreview {
             configureVisualPreview()
@@ -6937,6 +7281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let center = NSWorkspace.shared.notificationCenter
         func pauseForSleep() {
             stopPeriodicTimers()
+            panelController.invalidateRefreshFeedback(resetFooter: true)
             summaryEpoch += 1
             refreshEpoch += 1
             quotaRequests.invalidateAll()
@@ -7257,7 +7602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // 账号切换夹具：Codex CLI 当前账号 + 两个托管账号（一个续期失效）；不读生产存储
         let overviewPreview = arguments.contains { $0.hasPrefix("--visual-preview-quota-accounts") }
-        if overviewPreview || arguments.contains(where: { $0.hasPrefix("--visual-preview-account-switcher") }) {
+        if TiboPreview.multiple || overviewPreview || arguments.contains(where: { $0.hasPrefix("--visual-preview-account-switcher") }) {
             func fixture(_ source: AccountSource, _ email: String, _ five: Int?, _ seven: Int?, _ count: Int?) -> AccountRowModel {
                 let quota = QuotaData(fiveHourNotApplicable: five == nil,
                     fiveHour: five.map { QuotaWindow(usedPercent: Double(100 - $0), reset: now + 8_100) },
@@ -7269,7 +7614,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let team = AccountSource.managed("preview-team")
             let expired = fixture(.managed("preview-old"), "old-account@example.com", nil, nil, nil)
-            if overviewPreview {
+            if TiboPreview.multiple {
+                previewAccountRows = [fixture(.cli, "studio@example.com", nil, 57, 2),
+                    fixture(team, "work@example.com", 100, 65, 0)]
+            } else if overviewPreview {
                 previewAccountRows = [fixture(.cli, "preview@example.com", nil, 77, 0),
                     fixture(team, "team@example.com", 86, 54, 2),
                     fixture(.managed("preview-dev"), "dev@example.com", nil, 18, 1)]
@@ -7281,19 +7629,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 previewAccountRows = [fixture(.cli, "preview@example.com", 90, 10, 3),
                     fixture(team, "team@example.com", 12, 45, 0), expired]
             }
-            selectAccount(overviewPreview ? team : .cli)
+            let startWithPlus = TiboPreview.multiple ? arguments.contains("--visual-preview-tibo-multi-plus") : overviewPreview
+            selectAccount(startWithPlus ? team : .cli)
         }
         if TiboPreview.enabled {
             // Simulate a first successful poll of history, followed by a newly published forecast.
             let history = (usage.tiboEvents ?? []).filter { $0.status == "confirmed" }
-            usage.resetCards = []
-            usage.email = "preview@example.invalid"
-            // Finder 重开演示版时也展示单窗口。显式双窗口预览仍用于对照。
-            let single = TiboPreview.demo || arguments.contains("--visual-preview-pro")
-            usage.planType = single ? "pro" : "plus"
-            usage.fiveHourNotApplicable = single
-            usage.fiveHour = single ? nil : QuotaWindow(usedPercent: 0, reset: now + 15_000)
-            usage.sevenDay = QuotaWindow(usedPercent: 43, reset: now + 230_400)
+            if !TiboPreview.multiple {
+                usage.resetCards = []
+                usage.email = "preview@example.invalid"
+                let single = arguments.contains("--visual-preview-pro")
+                usage.planType = single ? "pro" : "plus"
+                usage.fiveHourNotApplicable = single
+                usage.fiveHour = single ? nil : QuotaWindow(usedPercent: 0, reset: now + 15_000)
+                usage.sevenDay = QuotaWindow(usedPercent: 43, reset: now + 230_400)
+            }
             applyTibo(.fresh(history, checkedAt: now))
             applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))
         }
@@ -7316,6 +7666,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         withAnchoredPreview { [weak self] in
             guard let self else { return }
+            if arguments.contains("--visual-preview-tibo-multi-test") {
+                guard self.ensurePreviewPanelOpen(), self.panelController.verifyMultiAccountAlertForPreview() else {
+                    fputs("CodexUsage multi-account alerts: FAIL\n", stderr); exit(1)
+                }
+                print("CodexUsage multi-account alerts: PASS"); exit(0)
+            }
             if arguments.contains("--visual-preview-tibo-test") {
                 guard let status = self.statusItem.button,
                       self.panelController.verifyTiboForPreview(status: status) else {
@@ -7537,8 +7893,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func currentTitle() -> String? { previewAccountRows?.first { $0.isCurrent }?.title }
         // 等菜单窗口出现且位置稳定 0.3s 再点（固定延时会被菜单弹出时机与淡入动画打乱），悬停 → 按下 → 抬起分拍发
         func click(row: Int) -> String? {
-            guard panelController.isOpen, let button = panelController.accountMenuButtonForPreview(), button.window != nil else {
-                return "panel closed (isOpen=\(panelController.isOpen), button=\(panelController.accountMenuButtonForPreview() != nil))"
+            guard panelController.isOpen, let button = panelController.accountMenuButton(), button.window != nil else {
+                return "panel closed (isOpen=\(panelController.isOpen), button=\(panelController.accountMenuButton() != nil))"
             }
             let controller = panelController
             let menu = controller.makeAccountSwitcherMenu()
@@ -7744,6 +8100,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.setManualRefreshInFlight(false)
             }
             return
+        }
+        if resetCardsStale {
+            panelController.tiboAlerts.updateExpiringCards(identity: nil, cards: [], now: Date())
         }
         panelController.tiboAlerts.expire()
         panelController.clearStaleTiboSnapshot(events: usage.tiboEvents ?? [], now: Date())
@@ -8051,13 +8410,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.resetQuotaHistoryAccount()
             let row = rows[index]
             usage.email = row.title
+            if TiboPreview.multiple { usage.official = TiboPreview.usage(isPro: source == .cli) }
             usage.planType = row.remaining5h == nil ? "pro" : "plus"
             usage.fiveHourNotApplicable = row.remaining5h == nil
             usage.fiveHour = row.remaining5h.map { QuotaWindow(usedPercent: Double(100 - $0), reset: row.background?.reset5h) }
             usage.sevenDay = row.remaining7d.map { QuotaWindow(usedPercent: Double(100 - $0), reset: row.background?.reset7d) }
             usage.resetCards = (0..<(row.background?.resetCredits ?? 0)).map { i in
-                ResetCard(expires: Date() + Double(i+1) * 86_400, name: "全额重置卡", id: "fixture-\(i)", usable: true)
+                let lifetime = TiboPreview.multiple ? (i == 0 ? 6 * 3600.0 : 14 * 86_400.0) : Double(i + 1) * 86_400
+                return ResetCard(expires: TiboPreview.sessionStart + lifetime, name: "全额重置卡", id: "fixture-\(i)", usable: true)
             }
+            renderBarImage()
             rebuildMenu(force: true)
             return
         }
@@ -8170,6 +8532,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard AccountIsolation.reconcile(identity: current, current: &accountIdentity, generation: &accountGeneration,
                                          sourceChanged: source != accountSource) else {
             return resolved.snapshot
+        }
+        // 首次加载等明细返回再核验上次的通知，真正切换账号时立即撤回旧提醒。
+        if accountGeneration > 1 || current == nil {
+            panelController.tiboAlerts.updateExpiringCards(identity: nil, cards: [], now: Date())
         }
         accountSource = source
         panelController.resetQuotaHistoryAccount()
@@ -8307,7 +8673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hover.iconExited()
         wait(0.6)
         expectShown(true, "pinned-survives-icon-exit")
-        guard panelController.checkHoverPresentation(masked: false) else { fail("pin restores email") }
+        rebuildMenu(force: true)
+        guard panelController.checkHoverPresentation(masked: true) else { fail("pin or refresh exposed email") }
 
         // 5. pin 后再点 → 关闭
         togglePanel()
@@ -8322,6 +8689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hover.panelExited()
         wait(0.6)
         expectShown(true, "panel-click-pinned-survives-exit")
+        guard panelController.checkHoverPresentation(masked: true) else { fail("panel click exposed email") }
         togglePanel()
         expectShown(false, "close-after-panel-pin")
 
@@ -8399,12 +8767,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.ext30d = result.thirty
     }
 
+    private var verifiedResetOwner: String? {
+        guard !visualPreview, let identity = accountIdentity, identity.hasPrefix("account:"),
+              !resetCardsStale, usage.resetCardsError == nil,
+              !resetRedemptions.isInFlight(identity), resetRedemptions.state(for: identity) == .none else { return nil }
+        return identity
+    }
+
     private func applyResetCards(_ cards: [ResetCard]?, _ err: String?) {
         let r = CodexFreshness.apply(fresh: cards, failure: err,
             old: usage.resetCards, oldLastOK: resetCardsLastOK, oldError: usage.resetCardsError, now: Date())
         usage.resetCards = r.value
         resetCardsLastOK = r.lastOK
         usage.resetCardsError = r.error
+        panelController.tiboAlerts.updateExpiringCards(identity: verifiedResetOwner, cards: cards ?? [], now: Date())
     }
 
     // Tibo 动态：304 = 内容未变但服务端确认有效（推进成功时间）；失败保留旧数据与旧成功时间。
@@ -8709,9 +9085,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let storedCards = usage.resetCards {
             let cards = CodexFreshness.availableCards(storedCards, now: quotaNow)
             let rows = cards.map { card in
-                UsagePanelModel.ResetRow(name: card.name,
-                    expires: Fmt.expires(card.expires),
-                    warning: card.expires.timeIntervalSince(quotaNow) <= 72 * 3600)
+                let hint = ResetExpiryHint(remaining: card.expires.timeIntervalSince(quotaNow))
+                return UsagePanelModel.ResetRow(name: card.name,
+                    expires: Fmt.expires(card.expires, compact: hint != nil),
+                    warning: hint != nil, expiryHint: card.usable ? hint : nil)
             }
             resetSection = UsagePanelModel.ResetSection(
                 count: cards.isEmpty ? nil : cards.count,
@@ -8794,7 +9171,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var tiboSection: UsagePanelModel.TiboSection?
         if let events = usage.tiboEvents {
-            let rows = TiboDisplay.rows(events, now: Date()).map { row -> UsagePanelModel.TiboRow in
+            let now = Date()
+            var display = TiboDisplay.rows(events, now: now)
+            // 卡片只摘要一条预告，但每条未读预告都必须能定位到自己的原帖。
+            let mainKey = display.first(where: { !$0.confirmed })?.event?.alertKey
+            for event in events where event.status == "announced" && event.alertKey != mainKey {
+                guard panelController.tiboAlerts.unread.contains(where: { $0.matches(event) }),
+                      let extra = TiboDisplay.rows([event], now: now).first, extra.event != nil else { continue }
+                display.append(extra)
+            }
+            let rows = display.map { row -> UsagePanelModel.TiboRow in
                 let key = row.event.flatMap { event in
                     panelController.tiboAlerts.unread.first { $0.matches(event) }?.key
                 }
@@ -8896,12 +9282,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let error = usage.tokensError {
             codexNotices.append(notice("Codex用量统计失败：\(error)", .error))
         }
-        if let error = usage.extError { codexNotices.append(notice("部分数据 · 外部统计失败：\(error)", .warning)) }
-        else if (hasUsage && !today.complete) || usage.sourceStatus.values.contains(.failed)
+        if let error = usage.extError { codexNotices.append(notice("部分数据 · 外部统计失败：\(error)", .error)) }
+        else if usage.sourceStatus.values.contains(.failed) {
+            let failed = usage.sourceStatus.compactMap { $0.value == .failed ? $0.key : nil }.sorted()
+            codexNotices.append(notice("部分数据 · " + failed.joined(separator: "、") + " 读取失败", .error))
+        } else if (hasUsage && !today.complete)
                     || usage.sourceStatus.contains(where: { name, status in
                         status == .absent && (usage.externalTools[name]?.contains(where: { $0.total > 0 }) ?? false)
                     }) {
-            codexNotices.append(notice("部分数据 · 有来源尚未读取或读取失败", .warning))
+            codexNotices.append(notice("部分数据 · 有来源尚未读取", .warning))
         }
         let codexSection = UsagePanelModel.TokenSection(title: PanelCardID.tokens.title, accent: .codex,
             buckets: codexBuckets, notices: codexNotices)
@@ -9026,7 +9415,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func beginUseReset() {
-        guard !visualPreview else { return }
+        guard !visualPreview else {
+            if TiboPreview.demo { panelController.setUpdateMessage("演示模式，不会使用重置卡", dismissAfter: 4) }
+            return
+        }
         let initialLoaded = activeCredentials().loaded
         guard let initialAuth = synchronizeAccount(auth: initialLoaded),
               let identity = CodexAuth.identity(initialAuth), identity == accountIdentity,
@@ -9089,6 +9481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.setUpdateMessage("无法保存或核对用卡记录，请稍后重试", dismissAfter: 7); rebuildMenu(); return
         }
         let now = Date()
+        panelController.tiboAlerts.updateExpiringCards(identity: nil, cards: [], now: now)
         let operationHash = QuotaCycleCoordinator.operationHash(request.key)
         let operationGeneration = accountGeneration
         if !isRetry {

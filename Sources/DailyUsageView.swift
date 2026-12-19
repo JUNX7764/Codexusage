@@ -10,7 +10,7 @@ final class DailyUsageChart: NSView {
     private var selection: Int? { didSet { refreshReading() } }
     private var baselineDate: String?
     /// 日期与读数以及临时比较结果；刷新时重新绑定新卡片。
-    var onReadingChange: ((String, String, String?) -> Void)? { didSet { refreshReading() } }
+    var onReadingChange: ((DailyUsageComparison.Reading?, String, String?) -> Void)? { didSet { refreshReading() } }
     private var readingText = ""
     private var orange: NSColor { PanelAccent.codex.color }
     override var acceptsFirstResponder: Bool { true }
@@ -58,7 +58,7 @@ final class DailyUsageChart: NSView {
         heightAnchor.constraint(equalToConstant: 61).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("账号用量简析图，左右方向键选择日期，空格固定或取消比较，Esc 取消比较")
+        setAccessibilityLabel("账号用量趋势图，左右方向键选择日期，空格固定或取消比较，Esc 取消比较")
     }
     required init?(coder: NSCoder) { fatalError() }
     func update(snapshot: OfficialUsageSnapshot?, scannedToday: Double?) {
@@ -137,7 +137,7 @@ final class DailyUsageChart: NSView {
         guard let index = index, days.indices.contains(index) else {
             readingText = "暂无每日数据"
             setAccessibilityValue(readingText)
-            onReadingChange?("", readingText, nil)
+            onReadingChange?(nil, readingText, nil)
             return
         }
         let day = reading(at: index)
@@ -146,7 +146,7 @@ final class DailyUsageChart: NSView {
         case .reported(let amount): value = Fmt.tokensAbbr(amount) + (day.isToday ? " Token（今日未结束）" : " Token")
         case .scanned(let amount): value = Fmt.tokensAbbr(amount) + " Token（本机补值，今日未结束）"
         case .inferredZero: value = "0 Token（无活动记录）"
-        case .missing: value = "暂无数据"
+        case .missing: value = day.isToday ? "今日暂无账号数据" : "暂无数据"
         }
         readingText = "\(day.date)\n\(value)"
         var comparison: String?
@@ -159,7 +159,7 @@ final class DailyUsageChart: NSView {
             } else { comparison = "\(baseline) · 今日或缺失数据不可比较" }
         }
         setAccessibilityValue(readingText.replacingOccurrences(of: "\n", with: "，") + (comparison.map { "，" + $0 } ?? ""))
-        onReadingChange?(day.date, value, comparison)
+        onReadingChange?(day, value, comparison)
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
