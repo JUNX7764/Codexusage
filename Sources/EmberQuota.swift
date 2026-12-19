@@ -3,7 +3,7 @@ import AppKit
 /// 主、次窗口共用经典面板的分段、端点和匀速比较。整个读数区只产生一个键盘焦点。
 final class EmberReading: NSButton {
     let quota: UsagePanelModel.Quota
-    let comparison: QuotaOverview.Comparison?
+    var comparison: QuotaOverview.Comparison? { meter.comparison }
     let meter: QuotaProgressView
     let reset: NSTextField
     let value: NSTextField
@@ -16,9 +16,8 @@ final class EmberReading: NSButton {
 
     init(_ quota: UsagePanelModel.Quota, primary: Bool) {
         self.quota = quota
-        comparison = QuotaOverview.comparison(for: quota)
-        let fresh = quota.emberLiveValue != nil
-        let shown = quota.emberValue
+        let fresh = quota.liveRemaining != nil
+        let shown = quota.displayableRemaining
         let status = !fresh && shown != nil ? "上次剩余" : "剩余"
         caption = PanelUI.label(quota.emberTitle + status, size: primary ? 13.5 : 12.5, weight: .medium,
                                 color: EmberPalette.caption, wrapping: false)
@@ -98,9 +97,9 @@ final class EmberReading: NSButton {
 
     func display(inspected: Bool, pinned: Bool) {
         meter.setRowHovered(inspected)
-        let warning = quota.emberLiveValue.map { RemainingColorTier(remaining: $0) == .red } ?? false
+        let warning = RemainingColorTier(remaining: quota.liveRemaining) == .red
         caption.textColor = inspected ? EmberPalette.gold : warning ? EmberPalette.warning : EmberPalette.caption
-        setAccessibilityValue([pinned ? "已固定" : nil, value.stringValue, quota.emberReset, comparison?.detail]
+        setAccessibilityValue([pinned ? "已固定" : nil, value.stringValue, reset.stringValue, comparison?.detail]
             .compactMap { $0 }.joined(separator: "，"))
     }
 
@@ -238,7 +237,7 @@ final class EmberQuotaSection: NSView {
     private func updateHint() {
         let valid = readings.filter { $0.comparison != nil }
         let active = valid.first { $0.quota.title == (inspected.last ?? pinned) }
-        let low = valid.filter { RemainingColorTier(remaining: $0.quota.emberLiveValue) == .red }
+        let low = valid.filter { RemainingColorTier(remaining: $0.comparison?.remaining) == .red }
             .min { ($0.comparison?.remaining ?? 100) < ($1.comparison?.remaining ?? 100) }
         let deficit = valid.filter { ($0.comparison?.difference ?? 0) < 0 }
             .min { ($0.comparison?.difference ?? 0) < ($1.comparison?.difference ?? 0) }
@@ -294,7 +293,7 @@ final class EmberQuotaSection: NSView {
             NSGradient(starting: EmberPalette.top, ending: EmberPalette.top.withAlphaComponent(0))?
                 .draw(from: .zero, to: CGPoint(x: 0, y: tabs.isEmpty ? 22 : 44), options: [])
         }
-        guard let row = readings.first, let percent = row.quota.emberLiveValue,
+        guard let row = readings.first, let percent = row.quota.liveRemaining,
               let image = EmberMark.image(remaining: percent) else { return }
         let side = min(127, bounds.width * 0.36)
         let center = CGPoint(x: bounds.width * 0.717, y: row.convert(row.bounds, to: self).minY + 63)

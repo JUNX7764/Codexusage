@@ -100,10 +100,7 @@ enum QuotaOverview {
     }
 
     static func comparison(for quota: UsagePanelModel.Quota) -> Comparison? {
-        guard let remaining = quota.remaining, (0...100).contains(remaining),
-              let fraction = quota.markerFraction,
-              quota.resetPresentation?.phase != .elapsed,
-              !quota.notices.contains(where: { $0.level != .info }) else { return nil }
+        guard let remaining = quota.liveRemaining, let fraction = quota.markerFraction else { return nil }
         return Comparison(remaining: remaining, fraction: fraction, allowance: quota.allowance)
     }
 

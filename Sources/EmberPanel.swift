@@ -11,6 +11,8 @@ enum PanelPreview {
         || CommandLine.arguments.contains("--visual-preview-ember-test")
     static let historyDate = emberSample ? TiboPreview.sessionStart : QuotaCyclePreviewFixture.now
     static let active = TiboPreview.demo || emberApp || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
+    static let simulatesPanelEvents = CommandLine.arguments.contains("--visual-preview-events")
+        || CommandLine.arguments.contains("--visual-preview-hover-test")
 }
 
 enum EmberPalette {
@@ -34,13 +36,6 @@ enum EmberPalette {
 
 extension UsagePanelModel.Quota {
     var emberTitle: String { title.replacingOccurrences(of: "窗口", with: "") }
-    var emberValue: Int? {
-        guard resetPresentation?.phase != .elapsed, let remaining, (0...100).contains(remaining) else { return nil }
-        return remaining
-    }
-    var emberLiveValue: Int? {
-        notices.contains { $0.level != .info } ? nil : emberValue
-    }
     var emberReset: String {
         let raw = resetPresentation?.text ?? resetText
         if resetPresentation?.phase == .approaching {
@@ -83,8 +78,8 @@ struct EmberAccountTab {
             return [short, provider, "@" + host, workspace, alternate]
         }
         // 每一轮只比较仍未区分的账号，避免其他账号占用可用的域名。
-        var resolved = [Int: String]()
-        for column in 0..<(candidates.map(\.count).max() ?? 0) {
+        var resolved = [String?](repeating: nil, count: accounts.count)
+        for column in 0..<(candidates.lazy.map(\.count).max() ?? 0) {
             let pending = candidates.indices.filter { resolved[$0] == nil && candidates[$0].indices.contains(column) }
             let groups = Dictionary(grouping: pending) { candidates[$0][column].lowercased() }
             for (key, indices) in groups where !key.isEmpty && indices.count == 1 {
@@ -93,26 +88,25 @@ struct EmberAccountTab {
             }
         }
         let managed = accounts.indices.filter { accounts[$0].source != .cli }
-        return accounts.indices.map { index in
-            if let name = resolved[index] { return name }
-            guard let rank = managed.firstIndex(of: index) else { return "Codex" }
-            return managed.count == 1 ? "应用内" : "应用内 \(rank + 1)"
+        for (rank, index) in managed.enumerated() where resolved[index] == nil {
+            resolved[index] = managed.count == 1 ? "应用内" : "应用内 \(rank + 1)"
         }
+        return resolved.map { $0 ?? "Codex" }
     }
 
     private static func summary(_ account: Account) -> (text: String, ring: Int?) {
         if let status = account.statusText { return (status, nil) }
         // 只看窗口类型，不按数组下标或套餐猜测。旧值、缺失和真实的 0% 分开处理。
-        let live = account.quotas.filter { $0.notices.isEmpty && $0.emberValue != nil }
-        let five = live.first { $0.kind == .fiveHour }?.emberValue
-        let week = live.first { $0.kind == .sevenDay }?.emberValue
+        let live = account.quotas.filter { $0.notices.isEmpty && $0.displayableRemaining != nil }
+        let five = live.first { $0.kind == .fiveHour }?.remaining
+        let week = live.first { $0.kind == .sevenDay }?.remaining
         if five != nil || week != nil {
             func percent(_ value: Int?) -> String { value.map { "\($0)%" } ?? "—" }
             let low = [five, week].compactMap { $0 }.min()
             let ring = RemainingColorTier(remaining: low) == .red ? low : five ?? week
             return ("5H \(percent(five)) · 7D \(percent(week))", ring)
         }
-        if let other = live.first(where: { $0.kind == nil }), let value = other.emberValue {
+        if let other = live.first(where: { $0.kind == nil }), let value = other.remaining {
             let period = other.emberTitle.replacingOccurrences(of: " 天", with: "D")
                 .replacingOccurrences(of: " 小时", with: "H")
             return ("\(period) \(value)%", value)
@@ -129,8 +123,7 @@ struct EmberAccountTab {
         let names = names(for: accounts)
         return indices.map { index in
             let account = accounts[index]
-            let badge = SubscriptionBadge.resolve(account.isCurrent ? plan : account.plan).title
-            let subscription = badge == "Unknown" ? nil : badge
+            let subscription = SubscriptionBadge.resolve(account.isCurrent ? plan : account.plan).knownTitle
             let usage = summary(account)
             let action = account.isCurrent ? "当前账号" : "切换账号"
             let identity = account.title.contains("@") ? account.title : names[index]
@@ -180,8 +173,7 @@ final class EmberHeader: NSView {
                                   color: .white, wrapping: false)
         brand.setContentCompressionResistancePriority(.required, for: .horizontal)
         name.addArrangedSubview(brand)
-        let plan = SubscriptionBadge.resolve(model.plan).title
-        if !showTabs, plan != "Unknown" {
+        if !showTabs, let plan = SubscriptionBadge.resolve(model.plan).knownTitle {
             let badge = PanelUI.label("· " + plan, size: 12, weight: .medium,
                                       color: EmberPalette.gold, wrapping: false)
             badge.allowsExpansionToolTips = true
@@ -283,6 +275,8 @@ final class EmberAccountBar: NSView {
             let text = PanelUI.stack(alignment: showRing ? .leading : .centerX, spacing: 1)
             text.widthAnchor.constraint(equalToConstant: availableText).isActive = true
             let heading = PanelUI.stack(orientation: .horizontal, alignment: .firstBaseline, spacing: 5)
+            // 默认的 gravityAreas 会在尾部留下可变空白，账号与套餐需要作为一组对齐。
+            heading.distribution = .fill
             let nameSize: CGFloat = dense ? 12 : 13
             let name = PanelUI.label(tab.name, size: nameSize, weight: .semibold, color: .white, wrapping: false)
             name.identifier = .init("ember.account.name")

@@ -44,7 +44,7 @@ open ./CodexUsage-Ember.app
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
-# 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏、匿名悬停和账号切换
+# 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏下长短标题居中、匿名悬停和账号切换
 "$app" --visual-preview-ember-test --visual-preview-ember-domains --visual-preview-narrow
 "$app" --visual-preview-ember-sample --visual-preview-ember-domains --visual-preview-hover-test
 "$app" --visual-preview-ember --visual-preview-card-settings-test
@@ -145,6 +145,8 @@ bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-events
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-narrow --visual-preview-account-switcher --visual-preview-events
 ```
+
+`--visual-preview-events` 和 `--visual-preview-hover-test` 使用应用控制关闭的弹窗，仅保留本地事件监听，避免其他应用抢走焦点或外部点击干扰测试。事件回归会主动让出焦点，确认弹窗保持打开，再通过本地事件检查 Esc、窗外点击、重开和刷新。普通预览和正式运行仍使用系统临时弹窗及全局点击监听。
 
 悬停时序回归 `--visual-preview-hover-test` 需要真实 GUI 会话（预览图标会真实出现在菜单栏），逐个运行且运行期间不要移动鼠标：测试先用 `detachTrackingForTesting()` 断开真实 tracking，再以固定几何/指针注入合成驱动状态机；等待步骤经 Timer 调度进入（不能从主队列 dispatch 块内嵌套 `RunLoop.run(until:)`，否则 show/hide 的 asyncAfter 会被饿死，GlmUsage 移植时的实测教训）。失败时输出 `CodexUsage hover test: FAIL <步骤>` 并以非零码退出。
 

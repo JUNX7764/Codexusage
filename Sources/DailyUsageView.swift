@@ -18,7 +18,6 @@ final class DailyUsageChart: NSView {
     /// 日期与读数以及临时比较结果；刷新时重新绑定新卡片。
     var onReadingChange: ((DailyUsageComparison.Reading?, String, String?) -> Void)? { didSet { refreshReading() } }
     private var readingText = ""
-    private var orange: NSColor { PanelAccent.codex.color }
     private static let activeBar = NSColor(name: nil) { appearance in
         PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFBE84 : 0xE97A28)
     }
@@ -228,6 +227,8 @@ final class DailyUsageChart: NSView {
         let plotHeight: CGFloat = ember ? 42 : 46
         let barWidth = ember ? min(6.5, width * 0.64) : min(6, width)
         let barInset = (width - barWidth) / 2
+        let active = ember ? Self.activeBar : PanelAccent.codex.color
+        let dim: NSColor = ember ? .labelColor.withAlphaComponent(0.22) : .tertiaryLabelColor
         for (index, day) in days.enumerated() {
             let x = CGFloat(index) * width
 
@@ -244,9 +245,8 @@ final class DailyUsageChart: NSView {
                 let height = max(minimum, CGFloat(value / maxValue) * plotHeight)
                 // 仅顶部 1.5pt 微圆角、底部齐平（基线）；今日空心描边柱同一路径。
                 let bar = PanelVisuals.dailyBarPath(in: NSRect(x: x + barInset, y: plotHeight - height, width: barWidth, height: height))
-                let dim: NSColor = ember ? .labelColor.withAlphaComponent(0.22) : .tertiaryLabelColor
-                let color: NSColor = day.0 == baselineDate ? .labelColor :
-                    ((index == selection || (selection == nil && day.0 == todayKey)) ? (ember ? Self.activeBar : orange) : dim)
+                let selected = index == selection || (selection == nil && day.0 == todayKey)
+                let color: NSColor = day.0 == baselineDate ? .labelColor : (selected ? active : dim)
                 if open {
                     color.setStroke(); bar.lineWidth = 1; bar.stroke()
                 } else {
@@ -269,8 +269,12 @@ final class DailyUsageChart: NSView {
         }
         for index in [0, 15, 29] where index < days.count {
             let date = String(days[index].0.suffix(5))
-            let dateText = days[index].0 == todayKey ? "今天" : date.replacingOccurrences(of: "-", with: "/")
-            let text = (ember ? dateText : date) as NSString
+            let text: NSString
+            if ember {
+                text = (days[index].0 == todayKey ? "今天" : date.replacingOccurrences(of: "-", with: "/")) as NSString
+            } else {
+                text = date as NSString
+            }
             let textSize = text.size(withAttributes: attributes)
             let x = min(max(0, CGFloat(index) * width - textSize.width / 2), bounds.width - textSize.width)
             text.draw(at: NSPoint(x: x, y: ember ? 47 : 49), withAttributes: attributes)

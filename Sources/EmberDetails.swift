@@ -25,8 +25,8 @@ enum EmberSummary {
         guard let current = state.current else {
             return (model.otherWindowOnly ? "无 7 天窗口" : "暂无记录", nil)
         }
-        let values = (state.closed.suffix(5) + [current]).map(\.lastObservedUsedPercent)
         if current.expectedResetAt <= now { return ("等待重置确认", nil) }
+        let values = (state.closed.suffix(5) + [current]).map(\.lastObservedUsedPercent)
         let percentage = QuotaCycleChart.usedPercentage(current.lastObservedUsedPercent)
         return ("本轮已用 " + percentage, .cycles(values))
     }
@@ -94,18 +94,16 @@ final class EmberSummaryView: NSView {
 /// 复用同一张原生趋势图和日期选择。概览只给读数和图，明细在原位补环比。
 final class EmberTrendView: NSView {
     private let title = PanelUI.label("", size: 12, weight: .medium, wrapping: false)
-    private let value = PanelUI.label("", size: 18, weight: .semibold, wrapping: false, monospacedDigits: true)
+    private let value: NSTextField
     private let unit = PanelUI.label("Token", size: 11, color: .secondaryLabelColor, wrapping: false)
-    private let message = PanelUI.label("", size: 11, color: .secondaryLabelColor, wrapping: false, monospacedDigits: true)
     private let account: Bool
-    private let summary: Bool
     private let readingWidth: CGFloat
 
-    init(model: UsagePanelModel, chart: DailyUsageChart, account: Bool, summary: Bool,
-         scope: NSButton, comparison: (UsageComparison.Item, UsageComparison.Item), now: Date, width: CGFloat) {
+    init(model: UsagePanelModel, chart: DailyUsageChart, account: Bool, scope: NSButton,
+         comparison: (UsageComparison.Item, UsageComparison.Item)?, now: Date, width: CGFloat) {
         readingWidth = width - scope.fittingSize.width - 16
         self.account = account
-        self.summary = summary
+        value = PanelUI.label("", size: account ? 16.5 : 18, weight: .semibold, wrapping: false, monospacedDigits: true)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 5)
@@ -126,8 +124,8 @@ final class EmberTrendView: NSView {
         row.heightAnchor.constraint(equalToConstant: 29).isActive = true
         PanelUI.addFullWidth(row, to: root)
         PanelUI.addFullWidth(chart, to: root)
-        let comparisons = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
-        if !summary {
+        if let comparison {
+            let comparisons = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
             comparisons.identifier = .init("daily-comparison")
             comparisons.heightAnchor.constraint(equalToConstant: 20).isActive = true
             func add(_ caption: String, _ item: UsageComparison.Item) {
@@ -154,6 +152,7 @@ final class EmberTrendView: NSView {
                 add("7日环比", comparison.1)
             }
             PanelUI.addFullWidth(comparisons, to: root)
+            let message = PanelUI.label("", size: 11, color: .secondaryLabelColor, wrapping: false, monospacedDigits: true)
             message.identifier = .init("daily-comparison-message")
             message.heightAnchor.constraint(equalToConstant: 20).isActive = true
             message.allowsExpansionToolTips = true
@@ -164,6 +163,19 @@ final class EmberTrendView: NSView {
                 cumulative.setAccessibilityHelp(String(format: "%.0f Token", total))
                 PanelUI.addFullWidth(cumulative, to: root)
             }
+            chart.onReadingChange = { [weak self, weak comparisons, weak message] day, text, difference in
+                guard let self else { return }
+                self.update(day, text: text)
+                comparisons?.isHidden = difference != nil
+                message?.isHidden = difference == nil
+                message?.stringValue = difference ?? ""
+            }
+        } else {
+            chart.onReadingChange = { [weak self, weak chart] day, text, difference in
+                guard let self else { return }
+                self.update(day, text: text)
+                chart?.axisComparison = difference
+            }
         }
         if account {
             if let error = model.officialError {
@@ -173,23 +185,12 @@ final class EmberTrendView: NSView {
                 PanelUI.addFullWidth(PanelUI.label("数据已过期 · 最后成功 \(Fmt.dayTime(snapshot.fetchedAt))",
                                                    size: 11, color: .secondaryLabelColor), to: root)
             }
-        } else if summary {
+        } else if comparison == nil {
             let notices = model.codexTokens.notices.filter { $0.level != .info || model.localTrend != nil }
             for notice in PanelUI.notices(notices) { PanelUI.addFullWidth(notice, to: root) }
         }
         addSubview(root)
         PanelUI.pin(root, to: self)
-        chart.onReadingChange = { [weak self, weak chart, weak comparisons] day, text, difference in
-            guard let self else { return }
-            self.update(day, text: text)
-            if self.summary {
-                chart?.axisComparison = difference
-            } else {
-                comparisons?.isHidden = difference != nil
-                self.message.isHidden = difference == nil
-                self.message.stringValue = difference ?? ""
-            }
-        }
     }
     required init?(coder: NSCoder) { nil }
 
@@ -209,8 +210,6 @@ final class EmberTrendView: NSView {
         }
         // 标题、读数、单位不能互相挤掉半个词，图表滑动时保持字号稳定。
         let available = readingWidth - title.intrinsicContentSize.width - unit.intrinsicContentSize.width
-        let size: CGFloat = account ? 16.5 : 18
-        if value.font?.pointSize != size { value.font = .monospacedDigitSystemFont(ofSize: size, weight: .semibold) }
         unit.isHidden = value.stringValue == "—" || value.intrinsicContentSize.width > available
         value.setAccessibilityValue(text)
         value.setAccessibilityHelp(day?.date)

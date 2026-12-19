@@ -1994,6 +1994,16 @@ struct UsagePanelModel: Equatable {
         var allowance: String? = nil
         var kind: QuotaPace? = nil
 
+        // 到期后不沿用上轮数值。有警告时仍能显示上次余量，但不做匀速比较。
+        var displayableRemaining: Int? {
+            guard resetPresentation?.phase != .elapsed, let remaining, (0...100).contains(remaining) else { return nil }
+            return remaining
+        }
+
+        var liveRemaining: Int? {
+            notices.contains { $0.level != .info } ? nil : displayableRemaining
+        }
+
         var allowanceHelp: String {
             let time = resetPresentation?.originalTime ?? resetText
             return time + "\n时长按剩余额度匀速折算。超前或节余按与匀速参考相差的额度计算。"
@@ -2594,6 +2604,8 @@ class PanelCardView: NSView {
 struct SubscriptionBadge {
     let title: String
     let rgb: UInt32
+    private static let unknown = SubscriptionBadge(title: "Unknown", rgb: 0x9CA3AF)
+    var knownTitle: String? { title == Self.unknown.title ? nil : title }
 
     static func resolve(_ raw: String?, apiKey: Bool = false) -> SubscriptionBadge {
         if apiKey { return SubscriptionBadge(title: "API Key", rgb: 0x64748B) }
@@ -2614,7 +2626,7 @@ struct SubscriptionBadge {
         case "business premium": return .init(title: "Business Premium", rgb: 0x256F78)
         case "enterprise": return .init(title: "Enterprise", rgb: 0x38465F)
         case "edu": return .init(title: "Edu", rgb: 0x578E68)
-        default: return .init(title: "Unknown", rgb: 0x9CA3AF)
+        default: return unknown
         }
     }
 
@@ -2740,7 +2752,7 @@ final class QuotaProgressView: NSView {
     private static let dotDiameter: CGFloat = 3.2
     private let ember: Bool
     private let remaining: Int?
-    fileprivate let comparison: QuotaOverview.Comparison?
+    let comparison: QuotaOverview.Comparison?
     private let muted: Bool
     private let track = CALayer()
     private let fill = CALayer()
@@ -3320,17 +3332,19 @@ private enum PanelSectionHeading {
         row.spacing = 6
         row.distribution = .fill
         row.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        let iconBox = NSView()
-        iconBox.translatesAutoresizingMaskIntoConstraints = false
-        let icon = PanelUI.symbol(symbol, size: 14, color: .secondaryLabelColor)
-        iconBox.addSubview(icon)
-        NSLayoutConstraint.activate([
-            iconBox.widthAnchor.constraint(equalToConstant: 20),
-            iconBox.heightAnchor.constraint(equalToConstant: 20),
-            icon.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
-        ])
-        if !ember || symbol == "ticket" { row.addArrangedSubview(iconBox) }
+        if !ember || symbol == "ticket" {
+            let iconBox = NSView()
+            iconBox.translatesAutoresizingMaskIntoConstraints = false
+            let icon = PanelUI.symbol(symbol, size: 14, color: .secondaryLabelColor)
+            iconBox.addSubview(icon)
+            NSLayoutConstraint.activate([
+                iconBox.widthAnchor.constraint(equalToConstant: 20),
+                iconBox.heightAnchor.constraint(equalToConstant: 20),
+                icon.centerXAnchor.constraint(equalTo: iconBox.centerXAnchor),
+                icon.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
+            ])
+            row.addArrangedSubview(iconBox)
+        }
         let label = PanelDisclosureButton(title: title, target: target, action: action)
         label.isBordered = false
         label.font = .systemFont(ofSize: ember ? 12.5 : 12, weight: .semibold)
@@ -3489,15 +3503,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         usesEmber && panelLayout.isVisible(.quota) && !showingCardSettings && updateConfirmation == nil
     }
     fileprivate var canShowEmberSummary: Bool {
-        showsEmberQuota && panelLayout.visibleOrder.contains { id in
-            id != .quota && id != .resetCards && (id != .tibo || model?.tibo != nil)
+        showsEmberQuota && panelLayout.order.contains { id in
+            id != .quota && id != .resetCards && panelLayout.isVisible(id) && (id != .tibo || model?.tibo != nil)
         }
     }
     fileprivate var showingEmberSummary: Bool { canShowEmberSummary && (!emberDetails || presentedByHover) }
     private var visibleCardIDs: [PanelCardID] {
-        var ids = panelLayout.visibleOrder(for: design, summary: showingEmberSummary)
+        let summary = showingEmberSummary
+        var ids = panelLayout.visibleOrder(for: design, summary: summary)
         // 已确认的普通重置没有横幅，概览保留一行直到用户主动查看。
-        if showingEmberSummary, panelLayout.isVisible(.tibo), model?.tibo?.confirmation != nil {
+        if summary, panelLayout.isVisible(.tibo), model?.tibo?.confirmation != nil {
             ids.append(.tibo)
         }
         if revealingHiddenReset && !panelLayout.isVisible(.resetCards) { ids.insert(.resetCards, at: 0) }
@@ -3555,6 +3570,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     var previewMaxHeight: CGFloat = .greatestFiniteMagnitude
     var isOpen: Bool { popover.isShown }
     var previewWindowNumber: Int { contentController.view.window?.windowNumber ?? 0 }
+    fileprivate var hasIsolatedPreviewMonitors: Bool { localMonitor != nil && globalMonitor == nil }
     /// 面板内容视图与窗口矩形：悬停控制器（AppDelegate 侧）的面板 tracking 与几何判定取值口。
     /// 内容视图跨开合与 10s 就地重建复用，tracking 装一次即可（inVisibleRect 自动跟随）。
     var panelContentView: NSView { contentController.view }
@@ -3631,14 +3647,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.applyBackgroundStyle() }
         popover.contentViewController = contentController
-        popover.behavior = .transient
+        // 合成事件测试自己投递 Esc 和窗外点击，隔离其他应用造成的失焦与鼠标事件。
+        popover.behavior = PanelPreview.simulatesPanelEvents ? .applicationDefined : .transient
         popover.animates = false
         popover.delegate = self
-        // 悬停时序回归进程：改用 applicationDefined，避免测试期间的真实鼠标点击
-        // （用户正在用机）把 transient Popover 关掉造成时序断言误报；生产与普通预览不变
-        if CommandLine.arguments.contains("--visual-preview-hover-test") {
-            popover.behavior = .applicationDefined
-        }
         if CommandLine.arguments.contains("--visual-preview-dark") {
             popover.appearance = NSAppearance(named: .darkAqua)
         }
@@ -3813,10 +3825,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         quotaHistoryUI.browser.update(model.quotaHistory.state.closed + (model.quotaHistory.state.current.map { [$0] } ?? []))
         // 阅读版本说明期间保留滚动位置；数据更新仍写入模型，关闭说明后刷新显示。
         if isOpen && (showingCardSettings || updateConfirmation != nil) {
-            if renderedModel?.email != presentation(model).email || previous?.plan != model.plan ||
+            let visible = presentation(model)
+            if renderedModel?.email != visible.email || previous?.plan != model.plan ||
                previous?.refreshInFlight != model.refreshInFlight || previous?.email != model.email ||
                previous?.quotaLastOKText != model.quotaLastOKText || previous?.quotaErrorLine != model.quotaErrorLine {
-                let visible = presentation(model)
                 installChrome(model: visible)
                 renderedModel = visible
             }
@@ -3865,15 +3877,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let minuteChanged = renderedMinute != currentMinute
         let nextDailyStale = trendIsStale(next, now: now)
         let dailyTimeChanged = currentDay != renderedDay || nextDailyStale != renderedDailyStale
-        let localChanged = old.codexTokens != next.codexTokens || old.localTrend != next.localTrend
-        let accountChanged = old.official != next.official || old.officialError != next.officialError || old.accountEstimate != next.accountEstimate
-        let usageChanged = showingAccountTrend ? accountChanged || (usesEmber && localChanged) : localChanged
         let visible = visibleCardIDs
         if usesEmber && (renderedCards[.tibo] != nil) != (visible.contains(.tibo) && next.tibo != nil) {
             return false
         }
-        func replace(_ id: PanelCardID, changed: Bool) -> Bool {
-            guard changed, visible.contains(id) else { return true }
+        let historyChanged = visible.contains(.quotaHistory) && (minuteChanged || old.quotaHistory != next.quotaHistory)
+        var usageChanged: Bool {
+            let accountChanged = showingAccountTrend && (old.official != next.official ||
+                old.officialError != next.officialError || old.accountEstimate != next.accountEstimate)
+            // 暖光的账号趋势与本机明细在同一区块。
+            let showsLocal = !showingAccountTrend || usesEmber
+            return accountChanged || (showsLocal && (old.codexTokens != next.codexTokens || old.localTrend != next.localTrend))
+        }
+        func replace(_ id: PanelCardID, changed: @autoclosure () -> Bool) -> Bool {
+            guard visible.contains(id), changed() else { return true }
             guard let oldView = renderedCards[id], let index = stack.arrangedSubviews.firstIndex(of: oldView) else { return false }
             let focused = contentController.view.window?.firstResponder as? NSView
             let noteHostedInCard = metricNotePopover.isShown && (metricNoteTarget?.isDescendant(of: oldView) ?? false)
@@ -3913,10 +3930,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               replace(.response, changed: old.responseSection != next.responseSection),
               replace(.cache, changed: old.cacheSection != next.cacheSection),
               replace(.tools, changed: old.tools != next.tools),
-              replace(.quotaHistory, changed: usesEmber && !quotaHistoryExpanded && (old.quotaHistory != next.quotaHistory || minuteChanged))
+              replace(.quotaHistory, changed: usesEmber && !quotaHistoryExpanded && historyChanged)
         else { return false }
-        if (old.quotaHistory != next.quotaHistory || minuteChanged),
-           let history = descendants(stack).compactMap({ $0 as? QuotaCycleHistoryView }).first {
+        if historyChanged, quotaHistoryExpanded, let card = renderedCards[.quotaHistory],
+           let history = descendants(card).compactMap({ $0 as? QuotaCycleHistoryView }).first {
             let historyNow = isPreviewMode ? PanelPreview.historyDate : now
             history.update(snapshot: next.quotaHistory, now: historyNow)
             // 首条记录到达时，单行空状态切换为完整图表，需要重新计算面板高度。
@@ -4091,8 +4108,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
         }
         let continuous = usesEmber && !showingCardSettings && updateConfirmation == nil
+        let visible = visibleCardIDs
+        let quotaFirst = continuous && visible.first == .quota
         let side: CGFloat = continuous && panelLayout.isVisible(.quota) ? 0 : 16
-        let top: CGFloat = continuous && visibleCardIDs.first == .quota ? 0 : 8
+        let top: CGFloat = quotaFirst ? 0 : 8
         stack.edgeInsets = NSEdgeInsets(top: top, left: side, bottom: continuous ? 0 : 8, right: side)
         stack.spacing = continuous ? 0 : 8
         buildChrome(model: model)
@@ -4102,7 +4121,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             row.removeFromSuperview()
         }
         // 暖光版的页头与额度连成一个区域，更新和失败提示紧跟额度，避免在深色区中间插入白条。
-        if continuous, visibleCardIDs.first == .quota {
+        if quotaFirst {
             let quota = makeQuotaCard(model)
             addContentRow(quota)
             renderedCards[.quota] = quota
@@ -4137,7 +4156,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 detail.identifier = .init("tibo.snapshot")
                 addContentRow(detail)
             }
-            let visible = visibleCardIDs
             let hiddenFailure = showingEmberSummary && displayedFailures.contains {
                 !visible.contains($0.card) || ($0.card == .tokens && ($0.title == "账号用量") != showingAccountTrend)
             }
@@ -4220,13 +4238,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             confirm.isEnabled = (NSApp.delegate as? AppDelegate)?.hasPendingTiboPreview == true
             menu.addItem(confirm)
         }
-        // 「开机自启」唯一入口（底部 checkbox 已移除）：model.loginItem 携带
-        // title/action/state（preview 基线 .on，不触真实 LaunchAgent），点击由 AppDelegate.onToggleLogin 处理
-        let login = NSMenuItem(title: "开机自启", action: nil, keyEquivalent: "")
-        login.action = model?.loginItem.action
-        login.target = model?.loginItem.target
-        login.state = model?.loginItem.state ?? (isPreviewMode ? .on : .off)
-        if !TiboPreview.demo && !PanelPreview.emberApp { menu.addItem(login) }
+        if !TiboPreview.demo && !PanelPreview.emberApp {
+            let login = NSMenuItem(title: "开机自启", action: model?.loginItem.action, keyEquivalent: "")
+            login.target = model?.loginItem.target
+            login.state = model?.loginItem.state ?? (isPreviewMode ? .on : .off)
+            menu.addItem(login)
+        }
         menu.addItem(.separator())
         let quitTitle = PanelPreview.emberApp ? "退出暖光预览" : (TiboPreview.demo ? "退出 Tibo 演示" : "退出 CodexUsage")
         let quit = NSMenuItem(title: quitTitle, action: #selector(AppDelegate.onQuit), keyEquivalent: "q")
@@ -4371,7 +4388,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let bothFull = "5H 100% · 7D 100%"
         update(model: full)
         guard EmberRegression.verifyTabs(in: stack, values: [bothFull, bothFull], plans: ["Plus", "Pro"]) else { return false }
-        full.quotaAccounts.append(.init(source: .managed("preview-extra"), title: "extra37@example.net",
+        full.quotaAccounts.append(.init(source: .managed("preview-extra"), title: "dev@example.net",
             isCurrent: false, cardsText: "重置卡 未知", statusText: nil, quotas: full.quotas, plan: "plus"))
         update(model: full)
         guard EmberRegression.verifyTabs(in: stack, values: Array(repeating: bothFull, count: 3),
@@ -4871,9 +4888,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         button.pointingHandCursor = true
         button.wantsLayer = true
         button.layer?.cornerRadius = 5
-        button.imagePosition = .imageLeading
+        button.imagePosition = usesEmber ? .imageTrailing : .imageLeading
         let symbol = usesEmber ? "chevron.up.chevron.down" : (showingAccountTrend ? "chevron.left" : "person.crop.circle")
-        if usesEmber { button.imagePosition = .imageTrailing }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
         let accountTitle = panelWidth <= 320 ? "账号 · 近 30 天" : "当前账号 · 近 30 天"
@@ -4892,24 +4908,27 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             button.alignment = .right
         }
         button.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        let width = ceil(button.attributedTitle.size().width) + 24
-        button.widthAnchor.constraint(equalToConstant: usesEmber ? width : 76).isActive = true
+        let width = usesEmber ? ceil(button.attributedTitle.size().width) + 24 : 76
+        button.widthAnchor.constraint(equalToConstant: width).isActive = true
         return button
     }
 
     private func makeUsageCard(_ model: UsagePanelModel, reusing chart: DailyUsageChart?) -> PanelCardView {
         let root = PanelUI.stack(spacing: 8)
         let account = showingAccountTrend && codexExpanded
+        func addLocalTable(accessory: NSView? = nil) {
+            let table = TokenSectionView(model: model.codexTokens, expanded: codexExpanded,
+                expandedBuckets: expandedCodexBuckets, target: self, action: #selector(toggleCodex),
+                bucketAction: #selector(toggleCodexBucket(_:)), accessory: accessory)
+            PanelUI.addFullWidth(table, to: root)
+        }
         if usesEmber {
             if codexExpanded {
                 PanelUI.addFullWidth(makeUsageTrend(model, account: account, reusing: chart), to: root)
             }
             if !showingEmberSummary {
                 if codexExpanded { PanelUI.addFullWidth(PanelUI.separator(), to: root) }
-                let table = TokenSectionView(model: model.codexTokens, expanded: codexExpanded,
-                    expandedBuckets: expandedCodexBuckets, target: self, action: #selector(toggleCodex),
-                    bucketAction: #selector(toggleCodexBucket(_:)))
-                PanelUI.addFullWidth(table, to: root)
+                addLocalTable()
             }
             return makeCardSection(root)
         }
@@ -4919,10 +4938,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 toolTip: "仅查看当前账号。累计和历史来自官方，空心柱表示今日估算。")
             PanelUI.addFullWidth(heading, to: root)
         } else {
-            let table = TokenSectionView(model: model.codexTokens, expanded: codexExpanded,
-                expandedBuckets: expandedCodexBuckets, target: self, action: #selector(toggleCodex),
-                bucketAction: #selector(toggleCodexBucket(_:)), accessory: codexExpanded ? makeUsageScopeButton() : nil)
-            PanelUI.addFullWidth(table, to: root)
+            addLocalTable(accessory: codexExpanded ? makeUsageScopeButton() : nil)
             guard codexExpanded, model.localTrend != nil else { return makeCardSection(root) }
             PanelUI.addFullWidth(PanelUI.separator(), to: root)
         }
@@ -4931,33 +4947,33 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func makeUsageTrend(_ model: UsagePanelModel, account: Bool, reusing chart: DailyUsageChart?) -> NSView {
-        let root = PanelUI.stack(spacing: 6)
         let now = Date()
         let today = LocalScanDay.key(now)
         let estimate = account ? model.accountEstimate : nil
-        if !usesEmber, account, model.official?.lifetime == nil && (model.official?.days.isEmpty ?? true) && estimate?.day != today {
+        if !usesEmber, account, model.official?.lifetime == nil, model.official?.days.isEmpty ?? true, estimate?.day != today {
+            let root = PanelUI.stack(spacing: 6)
             let message = model.officialError.map { "暂无账号用量数据 · " + $0 } ?? "暂无账号用量数据"
             PanelUI.addFullWidth(PanelUI.label(message, size: 11, color: .secondaryLabelColor), to: root)
             return root
         }
-        let dailyChart: DailyUsageChart
-        let compared: (UsageComparison.Item, UsageComparison.Item)
+        let dailyChart = chart ?? DailyUsageChart(frame: .zero)
         if account {
-            dailyChart = chart ?? DailyUsageChart(snapshot: model.official, estimate: estimate)
-            chart?.update(snapshot: model.official, estimate: estimate)
-            compared = UsageComparison.evaluate(snapshot: model.official, now: now, estimate: estimate)
+            dailyChart.update(snapshot: model.official, estimate: estimate)
         } else {
-            dailyChart = chart ?? DailyUsageChart(local: model.localTrend, now: now)
-            chart?.update(local: model.localTrend, now: now)
-            compared = UsageComparison.evaluate(local: model.localTrend, now: now)
+            dailyChart.update(local: model.localTrend, now: now)
         }
         dailyChart.ember = usesEmber
         dailyChart.axisComparison = nil
-        if usesEmber {
-            return EmberTrendView(model: model, chart: dailyChart, account: account, summary: showingEmberSummary,
-                                  scope: makeUsageScopeButton(), comparison: compared, now: now,
-                                  width: panelWidth - 2 * EmberPalette.inset)
+        func comparisons() -> (UsageComparison.Item, UsageComparison.Item) {
+            account ? UsageComparison.evaluate(snapshot: model.official, now: now, estimate: estimate)
+                    : UsageComparison.evaluate(local: model.localTrend, now: now)
         }
+        if usesEmber {
+            return EmberTrendView(model: model, chart: dailyChart, account: account, scope: makeUsageScopeButton(),
+                                  comparison: showingEmberSummary ? nil : comparisons(),
+                                  now: now, width: panelWidth - 2 * EmberPalette.inset)
+        }
+        let root = PanelUI.stack(spacing: 6)
         let amount = account ? model.official?.lifetime : model.localTrend?.total(last: 30)
         let partial = !account && model.localTrend?.isPartial == true
         let displayedTotal = partial ? model.codexTokens.buckets.last?.total ?? "--" : Fmt.tokensAbbr(amount)
@@ -4988,6 +5004,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         totalRow.addArrangedSubview(reading)
         PanelUI.addFullWidth(totalRow, to: root)
         PanelUI.addFullWidth(dailyChart, to: root)
+        let compared = comparisons()
         let comparison: NSView
         if compared.0.value == .insufficient, compared.1.value == .insufficient,
            let reason = compared.0.unavailableReason, reason == compared.1.unavailableReason {
@@ -5058,24 +5075,29 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func makeToolSection(_ model: UsagePanelModel) -> NSView {
         let root = PanelUI.stack(spacing: 4)
+        let periodNames = ["今天", "近 7 天", "近 30 天"]
         let periods: NSStackView? = externalExpanded ? PanelPeriodSelector() : nil
-        if let periods = periods {
-            for (index, label) in ["今天", "近 7 天", "近 30 天"].enumerated() {
+        if let periods {
+            for (index, label) in periodNames.enumerated() {
                 periods.addArrangedSubview(ToolPeriodButton(title: label, index: index, selected: index == toolPeriod,
                                                            target: self, action: #selector(selectToolPeriod(_:))))
             }
         }
         let items = model.tools.indices.contains(toolPeriod) ? model.tools[toolPeriod] : (model.tools.first ?? [])
         let total = items.reduce(0.0) { $0 + ($1.total ?? 0) }
-        let positive = items.filter { ($0.total ?? 0) > 0 }.sorted { ($0.total ?? 0) > ($1.total ?? 0) }
-        var summary = ["今天", "近 7 天", "近 30 天"][toolPeriod]
-        if usesEmber, let first = positive.first, let amount = first.total, total.isFinite, total > 0 {
-            summary += " · \(first.name) \(Int((amount / total * 100).rounded()))%"
+        var summary = periodNames[toolPeriod]
+        var preview: EmberSummary?
+        if usesEmber && !externalExpanded {
+            let positive = items.filter { ($0.total ?? 0) > 0 }.sorted { ($0.total ?? 0) > ($1.total ?? 0) }
+            if let first = positive.first, let amount = first.total, total.isFinite, total > 0 {
+                summary += " · \(first.name) \(Int((amount / total * 100).rounded()))%"
+            }
+            preview = .tools(positive.compactMap(\.total))
         }
         let header = PanelSectionHeading.make(title: PanelCardID.tools.title, symbol: "list.bullet",
             expanded: externalExpanded, target: self,
             action: #selector(toggleExternal), accessory: periods, toolTip: "数据来源：本机",
-            summary: summary, preview: .tools(positive.compactMap(\.total)))
+            summary: summary, preview: preview)
         PanelUI.addFullWidth(header, to: root)
         guard externalExpanded else { return root }
         if !items.contains(where: { ($0.total ?? 0) > 0 }) {
@@ -5262,7 +5284,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let expected = PanelMaterial(style: effective, increasedContrast: workspace.accessibilityDisplayShouldIncreaseContrast)
             let selected = makePanelSettingsMenu().items.first { $0.title == "背景样式\t" + style.menuTitle }
             guard backgroundStyle == style, matches(expected),
-                  selected?.submenu?.items.filter({ $0.state == .on }).first?.representedObject as? String == style.rawValue
+                  selected?.submenu?.items.first(where: { $0.state == .on })?.representedObject as? String == style.rawValue
             else { return false }
             // 增量刷新会单独替换额度卡和页脚，不能退回默认纯色。
             var changed = initial
@@ -5333,9 +5355,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               quitMenuItem.action == #selector(AppDelegate.onQuit), quitMenuItem.keyEquivalent == "q",
               quitMenuItem.keyEquivalentModifierMask == .command else { return fail("menu structure") }
 
-        let choices = Array(menu.items[1...2])
-        var rightEdges: [CGFloat] = []
-        for item in choices {
+        var rightEdge: CGFloat?
+        for item in menu.items[1...2] {
             guard item.view == nil, item.isEnabled, let text = item.attributedTitle, text.length > 1,
                   let name = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
                   let value = text.attribute(.font, at: text.length - 1, effectiveRange: nil) as? NSFont,
@@ -5343,15 +5364,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                   let style = text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
                   let stop = style.tabStops.first, stop.alignment == .right, abs(text.size().width - stop.location) < 1
             else { return fail("style columns") }
-            rightEdges.append(stop.location)
+            if let rightEdge, rightEdge != stop.location { return fail("misaligned values") }
+            rightEdge = stop.location
             menu.delegate?.menu?(menu, willHighlight: item)
             guard let highlighted = item.attributedTitle, highlighted.string == text.string,
+                  highlighted.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .selectedMenuItemTextColor,
                   highlighted.attribute(.foregroundColor, at: highlighted.length - 1, effectiveRange: nil) as? NSColor == .selectedMenuItemTextColor
             else { return fail("style highlight") }
             menu.delegate?.menu?(menu, willHighlight: nil)
             guard item.attributedTitle == text else { return fail("style highlight restoration") }
         }
-        guard rightEdges[0] == rightEdges[1] else { return fail("misaligned values") }
         if showingEmberSummary { toggleEmberDetails() }
         // 打开设置页：焦点必须落在首行复选框上（焦点残留 ⚙ 设置按钮会让 Space 重弹菜单并关闭面板）
         showCardSettings()
@@ -7057,13 +7079,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func installMonitors() {
         removeMonitors()
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            let location = NSEvent.mouseLocation
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let button = self.anchorButton, let window = button.window,
-                   PanelHoverGeometry.containsInclusive(window.convertToScreen(button.convert(button.bounds, to: nil)), location) { return }
-                self.close()
+        if !PanelPreview.simulatesPanelEvents {
+            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                let location = NSEvent.mouseLocation
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let button = self.anchorButton, let window = button.window,
+                       PanelHoverGeometry.containsInclusive(window.convertToScreen(button.convert(button.bounds, to: nil)), location) { return }
+                    self.close()
+                }
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
@@ -7196,25 +7220,27 @@ private final class TokenDetailRow: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
+        let ember = PanelUI.ember
+        let secondary = header || modelDetail
+        let size: CGFloat = secondary ? (ember ? 11 : 10) : (ember ? 12 : 11)
         for (index, value) in values.enumerated() {
-            let size: CGFloat = PanelUI.ember ? (header || modelDetail ? 11 : (index == 1 ? 12.5 : 12))
-                : (header ? 10 : (modelDetail ? 10 : 11))
-            let label = PanelUI.label(value, size: size,
-                weight: !header && !modelDetail && index == 1 ? .semibold : .regular,
-                color: header || modelDetail || index > 1 ? .secondaryLabelColor : .labelColor,
+            let total = !secondary && index == 1
+            let label = PanelUI.label(value, size: ember && total ? 12.5 : size,
+                weight: total ? .semibold : .regular,
+                color: secondary || index > 1 ? .secondaryLabelColor : .labelColor,
                 wrapping: false, monospacedDigits: !header && index > 0)
             label.alignment = index == 0 ? .left : .right
             if index == 0 {
                 label.setContentHuggingPriority(.init(1), for: .horizontal)
                 label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             } else {
-                label.widthAnchor.constraint(equalToConstant: PanelUI.ember ? 60 : 54).isActive = true
+                label.widthAnchor.constraint(equalToConstant: ember ? 60 : 54).isActive = true
                 label.setContentCompressionResistancePriority(.required, for: .horizontal)
             }
             if modelDetail && index == 0 {
                 label.maximumNumberOfLines = 1
                 label.lineBreakMode = .byTruncatingMiddle
-                if PanelUI.ember { label.allowsExpansionToolTips = true } else { label.toolTip = value }
+                if ember { label.allowsExpansionToolTips = true } else { label.toolTip = value }
             }
             row.addArrangedSubview(label)
             columnLabels.append(label)
@@ -8767,6 +8793,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.prepareQuotaReopenForPreview()
         }
         panelController.prepareReopenStateForPreview()
+        // 模拟测试期间其他应用接过焦点。面板应保持到下面的本地 Esc 事件。
+        NSApp.deactivate()
         // 合成的连续点击在同一轮主循环内关闭又重开面板。等 AppKit 处理完窗口交接后再投递按键。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             self?.verifyPanelDismissalForPreview()
@@ -8781,6 +8809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard panelController.isOpen, let window = panelController.panelContentView.window else {
             return fail("panel disappeared before Escape")
         }
+        guard panelController.hasIsolatedPreviewMonitors else { return fail("preview event monitor isolation") }
         window.makeKey()
         guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
@@ -8808,8 +8837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.panelController.toggle(anchoredTo: button)
                 // footer 刷新 pill 的键等价接线（修饰键经 makeActionButton 从 menu item 透传）：
                 // 直调 responder 链入口断言 PanelRootView→按钮 ⌘R 转发；经窗口投递的键等价遍历
-                // 依赖 key window 状态，预览进程不激活 app 时不稳定（Escape 能过是走 popover
-                // 自身的 transient dismiss 监听，不构成对照），不作为断言依据
+                // 依赖 key window 状态，预览进程不激活 app 时不稳定，不作为断言依据
                 guard let refresh = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
                     timestamp: 0, windowNumber: self.panelController.previewWindowNumber, context: nil, characters: "r",
                     charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15) else {

@@ -33,17 +33,20 @@ enum EmberRegression {
         var window = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "—", remaining: 0, notices: [],
             pace: 0.6, resetPresentation: QuotaOverview.resetPresentation(now + 600, now: now),
             allowance: QuotaPace.fiveHour.allowance(usedPercent: 100), kind: .fiveHour)
-        try check(window.emberLiveValue == 0 && QuotaOverview.comparison(for: window)?.difference == -60,
+        try check(window.liveRemaining == 0 && QuotaOverview.comparison(for: window)?.difference == -60,
                   "true zero discarded")
+        window.notices = [.init(text: "说明", level: .info)]
+        try check(window.liveRemaining == 0 && QuotaOverview.comparison(for: window)?.remaining == 0,
+                  "informational notice hid a live reading")
         window.notices = [.init(text: "旧数据", level: .warning)]
-        try check(window.emberLiveValue == nil && window.emberValue == 0 &&
+        try check(window.liveRemaining == nil && window.displayableRemaining == 0 &&
                   QuotaOverview.comparison(for: window) == nil, "stale window scored")
         window.notices = []
         window.resetPresentation = QuotaOverview.resetPresentation(now, now: now)
-        try check(window.emberValue == nil && QuotaOverview.comparison(for: window) == nil, "elapsed window scored")
+        try check(window.displayableRemaining == nil && QuotaOverview.comparison(for: window) == nil, "elapsed window scored")
         window.resetPresentation = nil
         window.remaining = 101
-        try check(window.emberValue == nil, "invalid remaining")
+        try check(window.displayableRemaining == nil && QuotaOverview.comparison(for: window) == nil, "invalid remaining")
         window.remaining = 74
         var week = window
         week.title = "7 天窗口"
@@ -64,6 +67,10 @@ enum EmberRegression {
         let aliases = EmberAccountTab.make(Array(accounts[2...3]), plan: nil)
         try check(aliases.map(\.name) == ["应用内 1", "应用内 2"] &&
                   EmberAccountTab.make([accounts[0]], plan: nil).isEmpty, "aliases or single account")
+        var cli = accounts[2]
+        cli.source = .cli
+        let mixed = EmberAccountTab.make([accounts[0], cli, accounts[3]], plan: nil)
+        try check(mixed.map(\.name) == ["abc••99", "Codex", "应用内 2"], "mixed source alias rank")
         var pair = Array(accounts.prefix(2))
         pair[1].statusText = nil
         pair[0].title = "shared@example.org · 5CD1"
@@ -114,6 +121,15 @@ enum EmberRegression {
                 return false
             }
             let frames = [name, plan, detail].map { $0.convert($0.bounds, to: button) }
+            if bar.tabs.count == 3 {
+                let heading = frames[0].union(frames[1])
+                guard name.superview?.hasAmbiguousLayout == false,
+                      abs(heading.midX - button.bounds.midX) <= 1, abs(heading.midX - frames[2].midX) <= 1
+                else {
+                    print("Ember account heading is not centered: \(heading), detail \(frames[2]), button \(button.bounds)")
+                    return false
+                }
+            }
             guard frames[0].maxX <= frames[1].minX,
                   abs(frames[0].midY - frames[1].midY) <= 3,
                   !frames[2].intersects(frames[0]), !frames[2].intersects(frames[1]),
@@ -183,13 +199,17 @@ enum EmberRegression {
         guard panel.showChartHoverForPreview(index: 27), chart.axisComparison?.contains("→") == true else {
             return fail("inline date comparison")
         }
-        guard click(details), chart.selectedIndexForPreview == 27,
-              views(NSTextField.self).contains(where: { $0.identifier?.rawValue == "daily-comparison-message" &&
-                  !$0.isHidden && $0.stringValue.contains("→") }), chart.cancelComparison(), button(details)?.accessibilityLabel() == "收起明细",
+        guard click(details), chart.selectedIndexForPreview == 27, chart.axisComparison == nil,
+              let message = views(NSTextField.self).first(where: { $0.identifier?.rawValue == "daily-comparison-message" }),
+              !message.isHidden, message.stringValue.contains("→"), chart.cancelComparison(), message.isHidden,
+              button(details)?.accessibilityLabel() == "收起明细",
               views(DailyUsageChart.self).first === chart, abs(chartTop() - top) <= 1,
               views(TokenBucketRow.self).count == 3, views(EmberSummaryView.self).count >= 2,
               views(MaterialFace.self).isEmpty, views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 36%" })
         else { return fail("detail content or chart moved from \(top) to \(chartTop())") }
+        chart.keyDown(with: space)
+        guard !message.isHidden, message.stringValue.contains("已固定"), chart.cancelComparison(), message.isHidden
+        else { return fail("repeated detail comparison") }
         chart.clearSelectionForAccountChange()
         let local = panel.dailyReadingForPreview
         guard let expand = views(NSButton.self).first(where: { $0.accessibilityLabel() == "展开工具明细" }) else {
