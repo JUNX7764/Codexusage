@@ -53,14 +53,72 @@ extension UsagePanelModel.Quota {
     }
 }
 
-/// 不从额度数量推断套餐。缩写重复、缺邮箱、已脱敏时，使用完整列表里的编号。
+/// 暖光账号标签只使用传入的展示模型。悬停已隐去邮箱时，不回读账号存储。
 struct EmberAccountTab {
     let source: AccountSource
     let name: String
+    let plan: String?
     let subtitle: String
     let current: Bool
     let remaining: Int?
     let accessibility: String
+
+    private typealias Account = UsagePanelModel.QuotaAccount
+
+    /// 在完整账号列表中消歧，切换当前账号或改变可见的三个位置时，名称保持一致。
+    private static func names(for accounts: [Account]) -> [String] {
+        let candidates = accounts.map { account -> [String] in
+            let parts = account.title.components(separatedBy: " · ")
+            let email = parts[0].split(separator: "@")
+            guard email.count == 2 else { return [] }
+            let local = email[0], host = email[1].lowercased()
+            var short = ""
+            if local.count > 5 { short = local.prefix(3) + "••" + local.suffix(2) }
+            else if local.count > 2 { short = local.prefix(1) + "••" + local.suffix(1) }
+            // 同名不同邮箱先看域名。相同邮箱的不同工作区复用账号菜单已显示的尾号。
+            let workspace = parts.count == 2 ? "••" + parts[1].suffix(4) : ""
+            let alternate = local.count > 5 ? local.prefix(2) + "••" + local.suffix(3) : ""
+            // 三列先尝试短域名，只有末尾不同（例如 .org 和 .net）时仍保留后缀。
+            let provider = accounts.count >= 3 ? "@" + host.prefix { $0 != "." } : ""
+            return [short, provider, "@" + host, workspace, alternate]
+        }
+        // 每一轮只比较仍未区分的账号，避免其他账号占用可用的域名。
+        var resolved = [Int: String]()
+        for column in 0..<(candidates.map(\.count).max() ?? 0) {
+            let pending = candidates.indices.filter { resolved[$0] == nil && candidates[$0].indices.contains(column) }
+            let groups = Dictionary(grouping: pending) { candidates[$0][column].lowercased() }
+            for (key, indices) in groups where !key.isEmpty && indices.count == 1 {
+                let index = indices[0]
+                resolved[index] = candidates[index][column]
+            }
+        }
+        let managed = accounts.indices.filter { accounts[$0].source != .cli }
+        return accounts.indices.map { index in
+            if let name = resolved[index] { return name }
+            guard let rank = managed.firstIndex(of: index) else { return "Codex" }
+            return managed.count == 1 ? "应用内" : "应用内 \(rank + 1)"
+        }
+    }
+
+    private static func summary(_ account: Account) -> (text: String, ring: Int?) {
+        if let status = account.statusText { return (status, nil) }
+        // 只看窗口类型，不按数组下标或套餐猜测。旧值、缺失和真实的 0% 分开处理。
+        let live = account.quotas.filter { $0.notices.isEmpty && $0.emberValue != nil }
+        let five = live.first { $0.kind == .fiveHour }?.emberValue
+        let week = live.first { $0.kind == .sevenDay }?.emberValue
+        if five != nil || week != nil {
+            func percent(_ value: Int?) -> String { value.map { "\($0)%" } ?? "—" }
+            let low = [five, week].compactMap { $0 }.min()
+            let ring = RemainingColorTier(remaining: low) == .red ? low : five ?? week
+            return ("5H \(percent(five)) · 7D \(percent(week))", ring)
+        }
+        if let other = live.first(where: { $0.kind == nil }), let value = other.emberValue {
+            let period = other.emberTitle.replacingOccurrences(of: " 天", with: "D")
+                .replacingOccurrences(of: " 小时", with: "H")
+            return ("\(period) \(value)%", value)
+        }
+        return ("额度待更新", nil)
+    }
 
     static func make(_ accounts: [UsagePanelModel.QuotaAccount], plan: String?) -> [Self] {
         guard accounts.count > 1 else { return [] }
@@ -68,35 +126,18 @@ struct EmberAccountTab {
         if let active = accounts.firstIndex(where: \.isCurrent), active >= indices.count {
             indices[indices.count - 1] = active
         }
-        let names = accounts.map { item -> String in
-            guard let at = item.title.firstIndex(of: "@") else { return "" }
-            let text = item.title.prefix(upTo: at)
-            if text.count > 5 { return text.prefix(3) + "••" + text.suffix(2) }
-            if text.count > 2 { return text.prefix(1) + "••" + text.suffix(1) }
-            return ""
-        }
-        let counts = Dictionary(grouping: names, by: { $0.lowercased() })
+        let names = names(for: accounts)
         return indices.map { index in
             let account = accounts[index]
-            let short = names[index]
-            let name = short.isEmpty || counts[short.lowercased()]?.count != 1 ? "账号 \(index + 1)" : short
-            let quotas = account.quotas.filter { $0.emberLiveValue != nil }
-            let selected = quotas.filter { RemainingColorTier(remaining: $0.emberLiveValue) == .red }
-                .min { ($0.emberLiveValue ?? 100) < ($1.emberLiveValue ?? 100) } ?? quotas.first
-            let remaining = account.statusText == nil ? selected?.emberLiveValue : nil
-            let subtitle: String
-            if let selected, let remaining {
-                let period = selected.emberTitle.replacingOccurrences(of: " 小时", with: "h")
-                    .replacingOccurrences(of: " 天", with: "d")
-                let badge = SubscriptionBadge.resolve(account.isCurrent ? plan : account.plan).title
-                let prefix = badge == "Unknown" || badge.count > 7 ? "" : badge + " · "
-                subtitle = prefix + period + " \(remaining)%"
-            } else {
-                subtitle = account.statusText ?? "额度待更新"
-            }
+            let badge = SubscriptionBadge.resolve(account.isCurrent ? plan : account.plan).title
+            let subscription = badge == "Unknown" ? nil : badge
+            let usage = summary(account)
             let action = account.isCurrent ? "当前账号" : "切换账号"
-            return Self(source: account.source, name: name, subtitle: subtitle, current: account.isCurrent,
-                        remaining: remaining, accessibility: [account.title, action, subtitle, account.cardsText].joined(separator: "，"))
+            let identity = account.title.contains("@") ? account.title : names[index]
+            let spoken = [identity, action, subscription, usage.text, account.cardsText]
+                .compactMap { $0 }.joined(separator: "，")
+            return Self(source: account.source, name: names[index], plan: subscription, subtitle: usage.text,
+                        current: account.isCurrent, remaining: usage.ring, accessibility: spoken)
         }
     }
 }
@@ -216,9 +257,11 @@ final class EmberAccountBar: NSView {
         addSubview(row)
         PanelUI.pin(row, to: self)
         let dense = tabs.count == 3
-        let showRing = !dense || width >= 370
         let cellWidth = (width - EmberPalette.inset * 2) / CGFloat(tabs.count)
-        let availableText = floor(cellWidth - (showRing ? (dense ? 28 : 35) : 0) - 5)
+        let showRing = cellWidth >= 138
+        let ringSize: CGFloat = 24
+        let gap: CGFloat = 5
+        let availableText = floor(cellWidth - (showRing ? ringSize + gap : 0) - 5)
         for (index, tab) in tabs.enumerated() {
             let button = PanelActionButton(frame: .zero)
             button.translatesAutoresizingMaskIntoConstraints = false
@@ -237,31 +280,42 @@ final class EmberAccountBar: NSView {
             button.setAccessibilityValue(tab.current ? "已选择" : "未选择")
             button.target = self
             button.action = #selector(switchTab(_:))
-            let text = PanelUI.stack(spacing: 1)
-            // 名称和状态都显式设色，避免 AppKit 跟随系统浅色外观把账号画成黑色。
-            let name = PanelUI.label(tab.name, size: dense ? 12 : 13, weight: .semibold, color: .white, wrapping: false)
+            let text = PanelUI.stack(alignment: showRing ? .leading : .centerX, spacing: 1)
+            text.widthAnchor.constraint(equalToConstant: availableText).isActive = true
+            let heading = PanelUI.stack(orientation: .horizontal, alignment: .firstBaseline, spacing: 5)
+            let nameSize: CGFloat = dense ? 12 : 13
+            let name = PanelUI.label(tab.name, size: nameSize, weight: .semibold, color: .white, wrapping: false)
             name.identifier = .init("ember.account.name")
             name.cell?.lineBreakMode = .byTruncatingMiddle
-            let subtitle = PanelUI.label(tab.subtitle, size: dense ? 10.5 : 11, color: tab.current ? EmberPalette.gold : .white,
-                                         wrapping: false, monospacedDigits: true)
+            name.allowsExpansionToolTips = true
+            heading.addArrangedSubview(name)
+            if let plan = tab.plan {
+                let badge = PanelUI.label(plan.hasPrefix("Business ") ? "Business" : plan,
+                    size: dense ? 10 : 11, weight: .medium,
+                    color: tab.current ? EmberPalette.gold : EmberPalette.muted, wrapping: false)
+                badge.identifier = .init("ember.account.plan")
+                badge.setContentCompressionResistancePriority(.required, for: .horizontal)
+                heading.addArrangedSubview(badge)
+                if name.intrinsicContentSize.width + heading.spacing + badge.intrinsicContentSize.width > availableText - 1 {
+                    name.font = NSFont.systemFont(ofSize: dense ? 11 : 12, weight: .semibold, width: .condensed)
+                }
+            }
+            text.addArrangedSubview(heading)
+            heading.widthAnchor.constraint(lessThanOrEqualTo: text.widthAnchor).isActive = true
+            // 固定两行结构，三账号和两端都是 100% 时仍保留两个周期。
+            let size: CGFloat = !dense && availableText < 109 ? 10.5 : 11
+            let subtitle = PanelUI.label(tab.subtitle, size: size, weight: .medium,
+                                         color: tab.current ? EmberPalette.gold : .white, wrapping: false)
             subtitle.identifier = .init("ember.account.subtitle")
             subtitle.allowsExpansionToolTips = true
-            // 两行共用较长一行的宽度。窄屏优先完整显示窗口和余量，完整套餐仍可由旁白读出。
-            if subtitle.intrinsicContentSize.width > availableText, tab.remaining != nil,
-               let amount = tab.subtitle.components(separatedBy: " · ").last {
-                subtitle.stringValue = amount
+            if dense || subtitle.intrinsicContentSize.width > availableText {
+                subtitle.font = NSFont.systemFont(ofSize: size, weight: .medium, width: .condensed)
             }
-            let measured = max(name.intrinsicContentSize.width, subtitle.intrinsicContentSize.width)
-            let textWidth = showRing ? min(ceil(measured) + 4, availableText) : availableText
-            text.widthAnchor.constraint(equalToConstant: max(0, textWidth)).isActive = true
-            PanelUI.addFullWidth(name, to: text)
+            if !showRing { subtitle.alignment = .center }
             PanelUI.addFullWidth(subtitle, to: text)
-            let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: dense ? 5 : 8)
+            let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: gap)
             if showRing {
-                content.addArrangedSubview(EmberAccountRing(tab, size: dense ? 23 : 27))
-            } else {
-                name.alignment = .center
-                subtitle.alignment = .center
+                content.addArrangedSubview(EmberAccountRing(tab, size: ringSize))
             }
             content.addArrangedSubview(text)
             button.addSubview(content)

@@ -47,24 +47,84 @@ enum EmberRegression {
         window.remaining = 74
         var week = window
         week.title = "7 天窗口"
+        week.kind = .sevenDay
         week.remaining = 9
-        let names = ["abc_X99@example.org", "ABC_Y99@example.net", "", "账号 4", "alice04@example.org"]
+        let names = ["abc_X99@example.org", "ABC_X99@example.net", "", "账号 4", "alice04@example.org"]
         var accounts = names.enumerated().map { index, name in
             UsagePanelModel.QuotaAccount(source: .managed(String(index)), title: name, isCurrent: index == 4,
                 cardsText: "重置卡 未知", statusText: nil, quotas: [window, week], plan: "pro")
         }
         accounts[1].statusText = "额度已过期"
         let tabs = EmberAccountTab.make(accounts, plan: "plus")
-        try check(tabs.map(\.name) == ["账号 1", "账号 2", "ali••04"] && tabs.last?.current == true &&
+        try check(tabs.map(\.name) == ["@example.org", "@example.net", "ali••04"] && tabs.last?.current == true &&
                   tabs.last?.source == accounts.last?.source, "collision or active overflow")
-        try check(tabs.first?.subtitle == "Pro · 7d 9%" && tabs.last?.subtitle == "Plus · 7d 9%" &&
-                  tabs[1].remaining == nil && tabs[1].subtitle == "额度已过期", "plan or low window selection")
+        try check(tabs[0].plan == "Pro" && tabs[2].plan == "Plus" && tabs[0].remaining == 9 &&
+                  tabs[0].subtitle == "5H 74% · 7D 9%" && tabs[2].subtitle == tabs[0].subtitle &&
+                  tabs[1].remaining == nil && tabs[1].subtitle == "额度已过期", "plan, low window or stale reading")
         let aliases = EmberAccountTab.make(Array(accounts[2...3]), plan: nil)
-        try check(aliases.map(\.name) == ["账号 1", "账号 2"] &&
+        try check(aliases.map(\.name) == ["应用内 1", "应用内 2"] &&
                   EmberAccountTab.make([accounts[0]], plan: nil).isEmpty, "aliases or single account")
+        var pair = Array(accounts.prefix(2))
+        pair[1].statusText = nil
+        pair[0].title = "shared@example.org · 5CD1"
+        pair[1].title = "shared@example.org · 4EF2"
+        pair[0].quotas = [week]
+        pair[1].quotas = [week, window]
+        let workspace = EmberAccountTab.make(pair, plan: nil)
+        try check(workspace.map(\.name) == ["••5CD1", "••4EF2"] &&
+                  workspace.map(\.subtitle) == ["5H — · 7D 9%", "5H 74% · 7D 9%"],
+                  "workspace or single and reversed windows")
+        pair[0].quotas = [window, week]
+        pair[0].quotas[0].remaining = 0
+        pair[0].quotas[1].notices = [.init(text: "已过期", level: .warning)]
+        pair[1].quotas[0].notices = [.init(text: "暂不可用", level: .info)]
+        pair[1].quotas[1].remaining = 100
+        try check(EmberAccountTab.make(pair, plan: nil).map(\.subtitle) == ["5H 0% · 7D —", "5H 100% · 7D —"],
+                  "zero and missing windows must differ")
+        pair[0].quotas = [.init(title: "30 天窗口", resetText: "—", remaining: 98, notices: [])]
+        pair[1].quotas = []
+        pair[1].plan = nil
+        let other = EmberAccountTab.make(pair, plan: nil)
+        try check(other[0].subtitle == "30D 98%" && other[1].subtitle == "额度待更新" && other[1].plan == nil,
+                  "other quota period or missing data")
         try check(EmberSummary.cache(0).hasContent && !EmberSummary.cache(.nan).hasContent &&
                   !EmberSummary.tools([0, 0]).hasContent && !EmberSummary.cycles([1, -1]).hasContent,
                   "empty graphic")
+    }
+
+    @MainActor
+    static func verifyTabs(in root: NSView, values: [String], plans: [String]) -> Bool {
+        root.layoutSubtreeIfNeeded()
+        guard let bar = descendants(root).compactMap({ $0 as? EmberAccountBar }).first,
+              bar.tabs.map(\.subtitle) == values, bar.tabs.compactMap(\.plan) == plans else { return false }
+        for tab in bar.tabs {
+            guard let button = descendants(bar).first(where: {
+                $0.identifier?.rawValue == "quota-account-" + tab.source.encoded
+            }) else { return false }
+            let fields = descendants(button).compactMap { $0 as? NSTextField }
+            func label(_ role: String) -> NSTextField? {
+                fields.first { $0.identifier?.rawValue == "ember.account." + role }
+            }
+            guard let name = label("name"), let plan = label("plan"), let detail = label("subtitle"),
+                  name.stringValue == tab.name, plan.stringValue == tab.plan, detail.stringValue == tab.subtitle,
+                  let white = name.textColor?.usingColorSpace(.sRGB),
+                  min(white.redComponent, white.greenComponent, white.blueComponent, white.alphaComponent) > 0.99
+            else {
+                print("Ember account label verification failed for \(values.count) tabs")
+                return false
+            }
+            let frames = [name, plan, detail].map { $0.convert($0.bounds, to: button) }
+            guard frames[0].maxX <= frames[1].minX,
+                  abs(frames[0].midY - frames[1].midY) <= 3,
+                  !frames[2].intersects(frames[0]), !frames[2].intersects(frames[1]),
+                  frames.allSatisfy({ button.bounds.contains($0) }),
+                  [name, plan, detail].allSatisfy({ $0.frame.width >= $0.intrinsicContentSize.width && !$0.isHiddenOrHasHiddenAncestor })
+            else {
+                print("Ember account layout failed for \(values.count) tabs, frames \(frames), widths \([name, plan, detail].map { $0.intrinsicContentSize.width })")
+                return false
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -91,12 +151,8 @@ enum EmberRegression {
         func entries() -> [String] { views(EmberReading.self).map { $0.value.stringValue } }
         let details = "CodexRole.footer.details"
         let layout = panel.panelLayout
-        let names = views(NSTextField.self).filter { $0.identifier?.rawValue == "ember.account.name" }
-        guard names.count == 2, names.allSatisfy({ name in
-            guard let color = name.textColor?.usingColorSpace(.sRGB) else { return false }
-            return min(color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent) > 0.99 &&
-                name.frame.width >= name.intrinsicContentSize.width - 1
-        }), entries() == ["86%", "64%"], EmberMark.image(remaining: 86) != nil,
+        guard verifyTabs(in: root, values: ["5H 86% · 7D 64%", "5H — · 7D 72%"], plans: ["Plus", "Pro"]),
+              entries() == ["86%", "64%"], EmberMark.image(remaining: 86) != nil,
            let hero = views(EmberQuotaSection.self).first, let window = root.window, panel.accountMenuButton() != nil,
            button(PanelActionButton.refreshID.rawValue)?.keyEquivalent == "r",
            button(details)?.accessibilityLabel() == "查看明细", views(TokenBucketRow.self).isEmpty,
@@ -145,6 +201,7 @@ enum EmberRegression {
         }) else { return fail("tools did not open") }
         close.performClick(nil)
         guard click("quota-account-cli"), entries() == ["72%"], panel.dailyReadingForPreview == local,
+              verifyTabs(in: root, values: ["5H 86% · 7D 64%", "5H — · 7D 72%"], plans: ["Plus", "Pro"]),
               views(NSTextField.self).contains(where: { $0.stringValue == "1 张" }),
               views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 28%" }),
               panel.selectUsageScopeForPreview(account: true), let official = panel.dailyReadingForPreview,

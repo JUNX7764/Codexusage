@@ -4375,6 +4375,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard isPreviewMode, EmberRegression.verifyPanel(self, menu: makePanelSettingsMenu),
               var latest = model, latest.quotas.count == 2 else { return false }
         let chart = activeDailyChart
+        var full = latest
+        for index in full.quotas.indices { full.quotas[index].remaining = 100 }
+        for index in full.quotaAccounts.indices { full.quotaAccounts[index].quotas = full.quotas }
+        let bothFull = "5H 100% · 7D 100%"
+        update(model: full)
+        guard EmberRegression.verifyTabs(in: stack, values: [bothFull, bothFull], plans: ["Plus", "Pro"]) else { return false }
+        full.quotaAccounts.append(.init(source: .managed("preview-extra"), title: "extra37@example.net",
+            isCurrent: false, cardsText: "重置卡 未知", statusText: nil, quotas: full.quotas, plan: "plus"))
+        update(model: full)
+        guard EmberRegression.verifyTabs(in: stack, values: Array(repeating: bothFull, count: 3),
+                                        plans: ["Plus", "Pro", "Plus"]) else { return false }
         latest.quotas[0].remaining = 12
         latest.quotaAccounts[0].quotas = latest.quotas
         update(model: latest)
@@ -4386,7 +4397,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         pinPreview()
         refreshPanelLayout()
         let accounts = descendants(stack).compactMap { $0 as? EmberAccountBar }.first?.tabs
-        guard accounts?.map(\.name) == ["账号 1", "账号 2"],
+        guard accounts?.map(\.name) == ["应用内", "Codex"],
+              accounts?.map(\.subtitle) == ["5H 12% · 7D 64%", "5H — · 7D 72%"],
               accounts?.allSatisfy({ !$0.accessibility.contains("@") }) == true else { return false }
         showCardSettings()
         guard let editor = cardSettingsEditor, editor.layout == panelLayout else { return false }
@@ -4702,8 +4714,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let labels = descendants(contentController.view).compactMap { ($0 as? NSTextField)?.stringValue }
         if masked {
             let identifiers = [email] + model.quotaAccounts.map(\.title)
-            return !labels.contains(where: { label in identifiers.contains(where: { label.contains($0) }) })
-                && labels.contains(where: { $0.contains("账号") })
+            guard !labels.contains(where: { label in identifiers.contains(where: { label.contains($0) }) }) else { return false }
+            if let bar = descendants(stack).compactMap({ $0 as? EmberAccountBar }).first {
+                return bar.tabs.allSatisfy {
+                    ($0.name == "Codex" || $0.name.hasPrefix("应用内")) && !$0.accessibility.contains("@")
+                }
+            }
+            return labels.contains(where: { $0.contains("账号") })
         }
         return headerShowsAccountForPreview(email)
     }
@@ -8226,8 +8243,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 previewAccountRows = [fixture(.cli, "studio@example.com", nil, 57, 2),
                     fixture(team, "work@example.com", 100, 65, 0)]
             } else if emberSample {
+                let sameName = arguments.contains("--visual-preview-ember-domains")
                 previewAccountRows = [fixture(team, "junxiao64@example.com", 86, 64, 2),
-                                      fixture(.cli, "zhu0828@example.net", nil, 72, 1)]
+                                      fixture(.cli, sameName ? "junxiao64@mail.test" : "zhu0828@example.net", nil, 72, 1)]
             } else if overviewPreview {
                 previewAccountRows = [fixture(.cli, "preview@example.com", nil, 77, 0),
                     fixture(team, "team@example.com", 86, 54, 2),

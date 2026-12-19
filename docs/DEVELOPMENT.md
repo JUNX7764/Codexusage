@@ -44,6 +44,9 @@ open ./CodexUsage-Ember.app
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+# 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏、匿名悬停和账号切换
+"$app" --visual-preview-ember-test --visual-preview-ember-domains --visual-preview-narrow
+"$app" --visual-preview-ember-sample --visual-preview-ember-domains --visual-preview-hover-test
 "$app" --visual-preview-ember --visual-preview-card-settings-test
 "$app" --visual-preview-ember --visual-preview-account-switcher-test
 "$app" --visual-preview-ember --visual-preview-tibo-multi-test
