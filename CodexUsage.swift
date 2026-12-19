@@ -4171,24 +4171,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         panelLayout.save()
     }
 
-    /// ⚙ 设置菜单：外观与布局（卡片显示与排序 + 背景样式）与通用设置（悬停自动展开 +
-    /// 开机自启）两组，末项退出（⌘Q）。底栏退出按钮移除后的唯一退出入口之一。
+    /// 两种样式共用原生设置菜单，当前值由偏好读取，勾选和子菜单保持系统行为。
     private func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        // 分组标题：禁用、无 action，仅作视觉分组
-        func groupHeader(_ title: String) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            item.attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 11),
-                .foregroundColor: NSColor.secondaryLabelColor
-            ])
-            return item
-        }
-        menu.addItem(groupHeader("外观与布局"))
-        let styles = NSMenuItem(title: "面板样式（\(design.title)）", action: nil, keyEquivalent: "")
-        styles.isEnabled = !showingCardSettings && updateConfirmation == nil
+        menu.delegate = self
+        menu.addItem(PanelSettingsMenu.header("外观与布局"))
+        let canEditLayout = !showingCardSettings && updateConfirmation == nil
         let options = NSMenu()
         options.autoenablesItems = false
         for option in PanelDesign.allCases {
@@ -4198,24 +4187,24 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             item.state = design == option ? .on : .off
             options.addItem(item)
         }
-        styles.submenu = options
-        menu.addItem(styles)
+        menu.addItem(PanelSettingsMenu.choice(PanelSettingsMenu.designTitle, value: design.title,
+                                              submenu: options, enabled: canEditLayout))
+        menu.addItem(PanelSettingsMenu.choice(PanelSettingsMenu.backgroundTitle, value: backgroundStyle.menuTitle,
+                                              submenu: makeBackgroundStyleMenu()))
         let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
         cards.target = self
-        cards.isEnabled = !showingCardSettings && updateConfirmation == nil
+        cards.isEnabled = canEditLayout
         menu.addItem(cards)
-        // 父项标题携带当前态；submenu 项由 makeBackgroundStyleMenu 提供（含当前勾选）
-        let background = NSMenuItem(title: "背景样式（\(backgroundStyle.menuTitle)）", action: nil, keyEquivalent: "")
-        background.submenu = makeBackgroundStyleMenu()
-        menu.addItem(background)
         menu.addItem(.separator())
-        menu.addItem(groupHeader("通用设置"))
+        menu.addItem(PanelSettingsMenu.header("通用设置"))
         let hover = NSMenuItem(title: "悬停自动展开", action: #selector(toggleHoverPanel), keyEquivalent: "")
         hover.target = self
         hover.state = panelHoverEnabled ? .on : .off
         menu.addItem(hover)
         let privacy = NSMenuItem(title: "悬停时隐藏邮箱", action: #selector(toggleHoverPrivacy), keyEquivalent: "")
         privacy.target = self
+        // AppKit 的缩进包含勾选栏。两档使子项的勾选对齐父项文字，形成一层可见缩进。
+        privacy.indentationLevel = 2
         privacy.state = maskEmailOnHover ? .on : .off
         privacy.isEnabled = panelHoverEnabled
         menu.addItem(privacy)
@@ -4349,8 +4338,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 标准菜单项带自定义着色的标题时，系统高亮不会把它换成高亮文字色：这里在两份标题间替换
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
         for entry in menu.items {
-            guard let account = entry.representedObject as? AccountMenuEntry else { continue }
-            entry.attributedTitle = entry === item ? account.highlighted : account.normal
+            guard let titles = entry.representedObject as? NativeMenuTitles else { continue }
+            let title = entry === item ? titles.highlighted : titles.normal
+            if entry.attributedTitle != title { entry.attributedTitle = title }
         }
     }
 
@@ -4731,17 +4721,21 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               item.action == #selector(toggleHoverPanel), item.target === self else { return false }
         guard item.state == (panelHoverEnabled ? .on : .off) else { return false }
         guard let controller = hoverController else { return false }
-        guard let privacy = menu.items.first(where: { $0.action == #selector(toggleHoverPrivacy) }),
-              privacy.state == .on else { return false }
+        func privacyMatches(_ state: NSControl.StateValue) -> Bool {
+            guard let privacy = makePanelSettingsMenu().items.first(where: { $0.action == #selector(toggleHoverPrivacy) }) else { return false }
+            return privacy.state == state && privacy.isEnabled == controller.isEnabled &&
+                privacy.indentationLevel > item.indentationLevel && privacy.target === self
+        }
+        guard privacyMatches(.on) else { return false }
         toggleHoverPrivacy()
-        guard !maskEmailOnHover else { return false }
+        guard !maskEmailOnHover, privacyMatches(.off) else { return false }
         toggleHoverPrivacy()
         let persistedBefore = UserDefaults.standard.bool(forKey: PanelHoverPreference.defaultsKey)
         let wasEnabled = controller.isEnabled
         toggleHoverPanel()
-        guard controller.isEnabled == !wasEnabled else { return false }
+        guard controller.isEnabled == !wasEnabled, privacyMatches(.on) else { return false }
         toggleHoverPanel()
-        guard controller.isEnabled == wasEnabled else { return false }
+        guard controller.isEnabled == wasEnabled, privacyMatches(.on) else { return false }
         // preview 不落盘：布尔值前后不变（若存在既有生产值，同样必须保持原样）
         guard isPreviewMode,
               UserDefaults.standard.bool(forKey: PanelHoverPreference.defaultsKey) == persistedBefore else { return false }
@@ -5266,7 +5260,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let effective = style.effective(liquidSupported: Self.supportsLiquidGlass,
                 reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency)
             let expected = PanelMaterial(style: effective, increasedContrast: workspace.accessibilityDisplayShouldIncreaseContrast)
-            guard backgroundStyle == style, matches(expected) else { return false }
+            let selected = makePanelSettingsMenu().items.first { $0.title == "背景样式\t" + style.menuTitle }
+            guard backgroundStyle == style, matches(expected),
+                  selected?.submenu?.items.filter({ $0.state == .on }).first?.representedObject as? String == style.rawValue
+            else { return false }
             // 增量刷新会单独替换额度卡和页脚，不能退回默认纯色。
             var changed = initial
             changed.quotaLastOKText = "08:15"
@@ -5314,9 +5311,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
         // 未进入设置页时菜单入口可用。
         let menu = makePanelSettingsMenu()
-        guard menu.items.map(\.title) == ["外观与布局", "面板样式（\(design.title)）", "卡片显示与排序…", "背景样式（\(backgroundStyle.menuTitle)）", "", "通用设置", "悬停自动展开", "悬停时隐藏邮箱", "重置动态提醒", "开机自启", "", "退出 CodexUsage"],
-              !menu.items[0].isEnabled, !menu.items[5].isEnabled, menu.items[2].isEnabled,
+        guard menu.items.map(\.title) == ["外观与布局", "面板样式\t\(design.title)", "背景样式\t\(backgroundStyle.menuTitle)",
+              "卡片显示与排序…", "", "通用设置", "悬停自动展开", "悬停时隐藏邮箱", "重置动态提醒", "开机自启", "", "退出 CodexUsage"],
+              !menu.items[0].isEnabled, !menu.items[5].isEnabled, menu.items[3].isEnabled,
+              menu.items[3].action == #selector(showCardSettings), menu.items[3].target === self,
               menu.items[1].submenu?.items.map(\.title) == ["经典", "暖光 · 探索版"],
+              menu.items[1].submenu?.items.filter({ $0.state == .on }).map(\.title) == [design.title],
+              menu.items[7].indentationLevel > menu.items[6].indentationLevel,
+              menu.items[7].isEnabled == panelHoverEnabled, menu.items[7].state == (maskEmailOnHover ? .on : .off),
               let alerts = menu.items[8].submenu,
               alerts.items.map(\.title) == ["系统通知", "菜单栏未读提醒", "面板顶部提醒", "提前 1 小时提醒"],
               alerts.items.map(\.state) == [.on, .on, .on, .off],
@@ -5324,17 +5326,38 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
               hoverItem.action == #selector(toggleHoverPanel), hoverItem.target === self,
               let loginItem = menu.items.first(where: { $0.title == "开机自启" }),
               loginItem.state == .on, loginItem.action != nil, loginItem.target != nil,
-              let backgroundMenu = menu.items[3].submenu,
+              let backgroundMenu = menu.items[2].submenu,
               backgroundMenu.items.map(\.title).contains("纯色"),
               backgroundMenu.items.contains(where: { $0.title.hasPrefix("液态玻璃") }),
               let quitMenuItem = menu.items.last, quitMenuItem.title == "退出 CodexUsage",
               quitMenuItem.action == #selector(AppDelegate.onQuit), quitMenuItem.keyEquivalent == "q",
               quitMenuItem.keyEquivalentModifierMask == .command else { return fail("menu structure") }
 
+        let choices = Array(menu.items[1...2])
+        var rightEdges: [CGFloat] = []
+        for item in choices {
+            guard item.view == nil, item.isEnabled, let text = item.attributedTitle, text.length > 1,
+                  let name = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+                  let value = text.attribute(.font, at: text.length - 1, effectiveRange: nil) as? NSFont,
+                  value.pointSize < name.pointSize,
+                  let style = text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+                  let stop = style.tabStops.first, stop.alignment == .right, abs(text.size().width - stop.location) < 1
+            else { return fail("style columns") }
+            rightEdges.append(stop.location)
+            menu.delegate?.menu?(menu, willHighlight: item)
+            guard let highlighted = item.attributedTitle, highlighted.string == text.string,
+                  highlighted.attribute(.foregroundColor, at: highlighted.length - 1, effectiveRange: nil) as? NSColor == .selectedMenuItemTextColor
+            else { return fail("style highlight") }
+            menu.delegate?.menu?(menu, willHighlight: nil)
+            guard item.attributedTitle == text else { return fail("style highlight restoration") }
+        }
+        guard rightEdges[0] == rightEdges[1] else { return fail("misaligned values") }
         if showingEmberSummary { toggleEmberDetails() }
         // 打开设置页：焦点必须落在首行复选框上（焦点残留 ⚙ 设置按钮会让 Space 重弹菜单并关闭面板）
         showCardSettings()
         guard showingCardSettings, let settings = editor() else { return fail("settings page missing") }
+        let editing = makePanelSettingsMenu().items
+        guard !editing[1].isEnabled, editing[2].isEnabled, !editing[3].isEnabled else { return fail("editing locks") }
         guard let window = contentController.view.window, window.firstResponder === settings.initialKeyView else {
             return fail("focus handoff")
         }
