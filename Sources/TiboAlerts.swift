@@ -10,8 +10,12 @@ struct TiboAlert: Codable, Equatable {
     let eventID: String
     fileprivate let identity: String
     fileprivate let type: String
-    fileprivate let start: Date?
+    private let announcementPostID: String?
+    let evidence: TiboEvent.Evidence?
     let expires: Date
+
+    // 分级只影响持续占位。普通确认仍可从系统通知和卡片打开。
+    var isProminent: Bool { !confirmed || type == "reset_credit" }
 
     func matches(_ event: TiboEvent) -> Bool {
         guard type == event.type, confirmed == (event.status == "confirmed") else { return false }
@@ -24,16 +28,16 @@ struct TiboAlert: Codable, Equatable {
         return events.contains { event in
             guard event.type == type else { return false }
             if event.status == "confirmed" {
-                guard !confirmed, (event.occurredAt ?? now) <= now else { return false }
-                if event.alertIdentity == identity { return true }
-                // AIHOT 可能另发确认。不同 ID 只关联同类且确认帖时间在预告窗口内的记录。
-                guard let start, let at = event.occurredAt else { return false }
-                return at >= start && at <= expires
+                guard (event.occurredAt ?? now) <= now else { return false }
+                if confirmed {
+                    return evidence == .receiptReview && event.evidence == .sourcePost && event.alertIdentity == identity
+                }
+                return event.resolves(identity: identity, announcementPostID: announcementPostID)
             }
             guard event.alertIdentity == identity else { return false }
             if event.status == "cancelled" || event.status == "canceled" { return true }
             guard !confirmed, event.status == "announced" else { return false }
-            return event.presentationStatus == "likely_completed" || !matches(event)
+            return !event.canNotifyForecast || !matches(event)
         }
     }
 
@@ -43,11 +47,19 @@ struct TiboAlert: Codable, Equatable {
         identity = event.alertIdentity
         type = event.type
         confirmed = event.status == "confirmed"
-        start = event.estimateFrom
+        announcementPostID = event.announcementPostID
+        evidence = event.evidence
         self.expires = expires
         let credit = type == "reset_credit"
         if confirmed {
-            title = credit ? "Tibo 已确认发放重置卡" : "Tibo 已确认额度重置"
+            switch event.evidence {
+            case .receiptReview:
+                title = credit ? "重置卡 · 部分账号已到账" : "额度重置 · 部分账号已到账"
+            case .sourcePost where event.confirmedByTibo:
+                title = credit ? "Tibo 已确认发放重置卡" : "Tibo 已确认额度重置"
+            default:
+                title = credit ? "重置卡发放已确认" : "额度重置已确认"
+            }
             detail = credit ? "个人到账情况以「重置卡」为准" : "个人额度以「剩余额度」为准"
         } else {
             let subject = credit ? "重置卡发放" : "重置"
@@ -89,11 +101,28 @@ extension TiboEvent {
         return Self.digest(type + "|" + (trimmed.isEmpty ? fallback : "id:" + trimmed))
     }
 
+    var canNotifyForecast: Bool {
+        status == "announced" && (presentationStatus == nil || presentationStatus == "announced")
+    }
+
+    func resolves(_ forecast: TiboEvent) -> Bool {
+        type == forecast.type && resolves(identity: forecast.alertIdentity, announcementPostID: forecast.announcementPostID)
+    }
+
+    // 窗口重叠不能证明是同一次重置，尤其是没有确认帖时间的部分到账记录。
+    fileprivate func resolves(identity: String, announcementPostID: String?) -> Bool {
+        guard status == "confirmed" else { return false }
+        if alertIdentity == identity { return true }
+        return announcementPostID != nil && self.announcementPostID == announcementPostID
+    }
+
     fileprivate var forecastEnd: Date? {
         estimateThrough ?? estimateFrom ?? occurredAt.map { $0 + 86_400 }
     }
 
-    fileprivate var confirmationKey: String { Self.digest(alertIdentity + "|confirmed") }
+    fileprivate var sourceKey: String { Self.digest(alertIdentity + "|confirmed") }
+    fileprivate var receiptKey: String { Self.digest(alertIdentity + "|receipt") }
+    fileprivate var confirmationKey: String { evidence == .receiptReview ? receiptKey : sourceKey }
     var alertKey: String {
         if status == "confirmed" { return confirmationKey }
         // UI 的展示精度为分钟，勿将秒级误差或标签文案更新当作改期。
@@ -134,6 +163,10 @@ struct TiboAlertState: Codable, Equatable {
         let confirmations = known.filter { $0.status == "confirmed" && ($0.occurredAt ?? now) <= now }
             .sorted { ($0.occurredAt ?? .distantPast) < ($1.occurredAt ?? .distantPast) }
         for event in confirmations {
+            if event.evidence == .receiptReview && (seen[event.sourceKey] != nil ||
+                confirmations.contains(where: { $0.evidence == .sourcePost && $0.alertIdentity == event.alertIdentity })) {
+                continue
+            }
             // 首轮只记历史。给采集延迟留出一次轮询的余量，最长回看一天。
             // 已知预告翻为确认是独立信号，允许上游缺少 confirmedAt 而回退到创建时间。
             guard observe(event.confirmationKey, now: now), let firstFetch,
@@ -144,10 +177,11 @@ struct TiboAlertState: Codable, Equatable {
         }
 
         // 每条预告分别判断，改期和提前提醒只替换同一事件。列表排序不影响去重。
-        let announcements = known.filter { $0.status == "announced" && $0.presentationStatus != "likely_completed" }
+        let announcements = known.filter(\.canNotifyForecast)
             .sorted { ($0.occurredAt ?? .distantPast) < ($1.occurredAt ?? .distantPast) }
         for event in announcements {
-            guard seen[event.confirmationKey] == nil, let end = event.forecastEnd, end > now else { continue }
+            guard seen[event.sourceKey] == nil, seen[event.receiptKey] == nil,
+                  let end = event.forecastEnd, end > now else { continue }
             if let start = event.estimateFrom, let through = event.estimateThrough, through <= start { continue }
             let identity = event.alertIdentity
             let changed = !observe(identity, now: now)

@@ -2140,8 +2140,12 @@ enum CodexOfflineRegression {
                 if case .failure = runTiboMock({ _ in (304, [:], Data()) }) {} else {
                     throw Failure(description: "304 without prior ETag was treated as unchanged")
                 }
-                if case .fresh = runTiboMock({ _ in (200, ["ETag": "\"e1\""], Data("{\"events\":[]}".utf8)) }) {} else {
-                    throw Failure(description: "200 with ETag failed")
+                if case .fresh = runTiboMock({ req in
+                    guard req.value(forHTTPHeaderField: "Accept-Encoding")?.contains("gzip") == true,
+                          req.value(forHTTPHeaderField: "Authorization") == nil else { return (406, [:], Data()) }
+                    return (200, ["ETag": "\"e1\""], Data("{\"events\":[]}".utf8))
+                }) {} else {
+                    throw Failure(description: "anonymous Tibo request with gzip and ETag failed")
                 }
                 if case .fresh = runTiboMock(accept: false, { _ in (200, ["ETag": "\"sleep\""], Data("{\"events\":[]}".utf8)) }) {} else {
                     throw Failure(description: "discarded Tibo snapshot fixture failed")

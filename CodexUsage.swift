@@ -446,7 +446,16 @@ struct TiboEvent {
     var estimateThrough: Date?  // 预估窗口结束时间（用于「窗口已过，待确认」标注）
     var presentationStatus: String? // presentation.status（页面层状态）：窗口已过大概率生效为 likely_completed
     var occurredAt: Date?       // confirmedAt ?? createdAt（updatedAt 是 AIHOT 每轮批量刷新的重建时间戳，不代表事件时间）
-    var link: String            // 点击跳转：最新原帖 URL，缺省落 AIHOT 事件页
+    var link: String            // 点击跳转：确认帖或预告原帖，缺省落 AIHOT 事件页
+    enum Evidence: String, Codable {
+        case sourcePost = "source_post"
+        case receiptReview = "receipt_review"
+    }
+    var evidence: Evidence? = nil
+    var announcementPostID: String? = nil
+    var confirmedByTibo = false
+    var occurrenceDay: String? = nil
+    var audience: String? = nil
 }
 
 /// fetchTiboResets 的三态结果：200 新内容 / 304 内容未变（服务端自证数据仍有效）/ 失败
@@ -1111,6 +1120,8 @@ enum Fetcher {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.cachePolicy = .reloadIgnoringLocalCacheData   // ETag/304 语义自己管，不用 URLCache
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        // AIHOT 对未声明压缩支持的请求返回 406，URLSession 自动解压 gzip。
+        req.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")
         req.setValue("CodexUsage/1.0 (menubar; data source aihot.news)", forHTTPHeaderField: "User-Agent")
         if let etag = etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         perform(req, configuration: configuration) { data, http, err in
@@ -1137,7 +1148,7 @@ enum Fetcher {
 
     /// 解析（严格性对齐重置卡）：events 容器缺失/类型错 → 整体失败；单条缺 title/status
     /// → 跳过该条（新闻展示，单条脏数据不值得毁掉整个区块）。checkedAt 是 AIHOT 的
-    /// 核验水位（非请求时间），仅进 status.json；posts 最新在前，取首条原帖做点击链接。
+    /// 核验水位（非请求时间），仅进 status.json。确认原帖与部分账号到账核验分开处理。
     static func parseTiboResets(_ obj: [String: Any]) -> (events: [TiboEvent]?, checkedAt: Date?, error: String?) {
         guard let list = obj["events"] as? [[String: Any]] else {
             return (nil, nil, "missing or invalid events")
@@ -1152,8 +1163,21 @@ enum Fetcher {
                   let status = nonEmpty(e["status"] as? String) else { continue }
             let estimate = e["estimate"] as? [String: Any]
             let presentation = e["presentation"] as? [String: Any]
-            let rawPostLink = nonEmpty(((e["posts"] as? [[String: Any]])?.first)?["url"] as? String)
-            let postLink = rawPostLink.flatMap { Fmt.webURL($0) != nil ? $0 : nil }
+            let posts = e["posts"] as? [[String: Any]] ?? []
+            let evidence = (e["confirmationBasis"] as? String).flatMap(TiboEvent.Evidence.init(rawValue:))
+            let confirmedAt = Fmt.parseDateValue(e["confirmedAt"])
+            let original = posts.first { ["预告", "发卡预告"].contains($0["stage"] as? String ?? "") }
+            let confirmation = posts.first { post in
+                guard let confirmedAt else { return false }
+                return Fmt.parseDateValue(post["publishedAt"]) == confirmedAt
+            }
+            // 部分到账可能仅有原来的预告帖，不能把它当成确认帖。
+            let source = status == "confirmed" ? confirmation : (original ?? posts.first)
+            let postLink = nonEmpty(source?["url"] as? String).flatMap { Fmt.webURL($0) != nil ? $0 : nil }
+            let day = nonEmpty(e["occurredOn"] as? String).flatMap { value -> String? in
+                guard value.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return nil }
+                return String(value.suffix(5))
+            }
             events.append(TiboEvent(
                 id: (e["id"] as? String) ?? "",
                 type: (e["type"] as? String) ?? "",
@@ -1163,9 +1187,12 @@ enum Fetcher {
                 estimateFrom: estimate.flatMap { Fmt.parseDateValue($0["from"]) },
                 estimateThrough: estimate.flatMap { Fmt.parseDateValue($0["through"]) },
                 presentationStatus: nonEmpty(presentation?["status"] as? String),
-                occurredAt: Fmt.parseDateValue(e["confirmedAt"])
-                    ?? Fmt.parseDateValue(e["createdAt"]),
-                link: postLink ?? nonEmpty(e["url"] as? String) ?? ""
+                occurredAt: confirmedAt ?? Fmt.parseDateValue(e["createdAt"]),
+                link: postLink ?? nonEmpty(e["url"] as? String) ?? "",
+                evidence: evidence, announcementPostID: nonEmpty(original?["id"] as? String),
+                confirmedByTibo: evidence == .sourcePost && confirmation?["author"] as? String == "thsottiaux",
+                occurrenceDay: day,
+                audience: nonEmpty(presentation?["audienceZh"] as? String) ?? nonEmpty(e["scope"] as? String)
             ))
         }
         return (events, Fmt.parseDateValue(obj["checkedAt"]), nil)
@@ -1175,27 +1202,26 @@ enum Fetcher {
 // MARK: - Tibo 重置动态菜单区块（AIHOT codex-resets）
 
 enum TiboDisplay {
-    /// 区块行（纯函数，离线回归覆盖）：预告中（announced）按预估窗口开始时间倒序只
-    /// 展示最近 1 条（AIHOT 确认只发新事件、不翻旧 status，不能等它翻转；缺窗口回退
-    /// occurredAt；不能按 occurredAt 排——排序看窗口不看记录时间）——其中 presentation
-    /// 标记 likely_completed（窗口已过、大概率已生效，AIHOT 页面按「已生效」渲染）的
-    /// 预告不展示，与页面「当前没有等待生效的重置」口径一致；有预估窗口就只显示
-    /// 「预估 <窗口文案>」（无预估时回退事件标题）；预估窗口已过但未确认 → 追加
-    /// 「（窗口已过，待确认）」（时间到了也不会自动确认）；已确认记录按发生时间倒序。
-    /// 空列表 → 「暂无重置动态」；有事件但全部被过滤（如仅剩窗口已过的
-    /// likely_completed 预告）→ 「暂无等待生效的重置」，卡片不留空白。
+    /// 只摘要最近一个预告。确认可能沿用事件 ID，也可能带着同一个预告帖另发。
+    /// 过窗、推算和到账回执均不代表当前账号已恢复额度。
     typealias Row = (text: String, link: String, confirmed: Bool, event: TiboEvent?)
     static func rows(_ events: [TiboEvent], now: Date) -> [Row] {
         guard !events.isEmpty else { return [("暂无重置动态", "", false, nil)] }
         var out: [Row] = []
-        for e in events.filter({ $0.status == "announced" && $0.presentationStatus != "likely_completed" })
+        let confirmed = events.filter { $0.status == "confirmed" && ($0.occurredAt ?? now) <= now }
+        for e in events.filter({ e in
+            e.status == "announced" && e.presentationStatus != "likely_completed" &&
+            !confirmed.contains { $0.resolves(e) }
+        })
             .sorted(by: windowDesc).prefix(1) {
             var s = e.estimateLabel.map { "预估 \($0)" } ?? e.title
-            if let through = e.estimateThrough, through < now { s += "（窗口已过，待确认）" }
+            if e.presentationStatus == "expired_unconfirmed" || (e.estimateThrough.map { $0 < now } ?? false) {
+                s += "（窗口已过，待确认）"
+            }
             out.append((text: s, link: e.link, confirmed: false, event: e))
         }
-        for event in events.filter({ $0.status == "confirmed" }).sorted(by: timeDesc) {
-            let day = event.occurredAt.map { Fmt.day($0) } ?? ""
+        for event in confirmed.sorted(by: timeDesc) {
+            let day = event.occurrenceDay ?? event.occurredAt.map { Fmt.day($0) } ?? ""
             out.append((text: (day.isEmpty ? "" : day + " ") + event.title, link: event.link, confirmed: true, event: event))
         }
         // 有事件但不满足任何展示条件（如仅剩窗口已过的 likely_completed 预告）→ 占位行，
@@ -2015,6 +2041,7 @@ struct UsagePanelModel: Equatable {
         var unreadKey: String?
         var eventKey: String?
         var isCredit = false
+        var audience: String? = nil
         var viewID: NSUserInterfaceItemIdentifier? { eventKey.map { .init("tibo.item." + $0) } }
         var sourceTitle: String? {
             guard let url = item?.representedObject as? URL, let host = url.host?.lowercased() else { return nil }
@@ -2027,12 +2054,14 @@ struct UsagePanelModel: Equatable {
         // item 是每轮新建的 NSMenuItem，指针比较会导致永远不等；按展示与链接属性比较
         static func == (l: TiboRow, r: TiboRow) -> Bool {
             l.text == r.text && l.confirmed == r.confirmed && l.unreadKey == r.unreadKey
-                && l.eventKey == r.eventKey && l.isCredit == r.isCredit && UsagePanelModel.sameMenuItem(l.item, r.item)
+                && l.eventKey == r.eventKey && l.isCredit == r.isCredit && l.audience == r.audience
+                && UsagePanelModel.sameMenuItem(l.item, r.item)
         }
     }
     struct TiboSection: Equatable {
         var rows: [TiboRow]
         var notices: [Notice]
+        var confirmation: TiboAlert? = nil
     }
     struct TokenModel: Equatable {
         var name: String
@@ -4036,9 +4065,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         tibo.submenu = tiboAlerts.settingsMenu()
         menu.addItem(tibo)
         if TiboPreview.demo {
-            let replay = NSMenuItem(title: "重新模拟一条预告", action: #selector(AppDelegate.replayTiboPreview), keyEquivalent: "")
+            let replay = NSMenuItem(title: "重播预告 → 确认（12 秒）", action: #selector(AppDelegate.replayTiboPreview), keyEquivalent: "")
             replay.target = NSApp.delegate
             menu.addItem(replay)
+            let confirm = NSMenuItem(title: "立即模拟确认重置", action: #selector(AppDelegate.confirmTiboPreview), keyEquivalent: "")
+            confirm.target = NSApp.delegate
+            confirm.isEnabled = (NSApp.delegate as? AppDelegate)?.hasPendingTiboPreview == true
+            menu.addItem(confirm)
         }
         // 「开机自启」唯一入口（底部 checkbox 已移除）：model.loginItem 携带
         // title/action/state（preview 基线 .on，不触真实 LaunchAgent），点击由 AppDelegate.onToggleLogin 处理
@@ -5372,7 +5405,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             } else {
                 PanelUI.addFullWidth(makeTiboItem(preview, title: preview.text), to: card.contentStack)
             }
-        } else if preview == nil, !history.isEmpty, focus == nil {
+        }
+        if let confirmation = model.confirmation, !tiboSummaryExpanded || !history.contains(where: { $0.eventKey == confirmation.key }) {
+            PanelUI.addFullWidth(makeTiboConfirmation(confirmation), to: card.contentStack)
+        } else if preview == nil, !history.isEmpty, focus == nil, !tiboSummaryExpanded {
             PanelUI.addFullWidth(PanelUI.label("暂无重置预告", size: 11, color: .secondaryLabelColor), to: card.contentStack)
         }
         for notice in PanelUI.notices(model.notices) {
@@ -5398,6 +5434,36 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return card
     }
 
+    // 确认只在原卡片内留一行结果。查看详情仍走通知的同一条定位、已读路径。
+    private func makeTiboConfirmation(_ alert: TiboAlert) -> NSView {
+        let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
+        let green = RemainingColorTier.green.color()
+        row.addArrangedSubview(PanelUI.symbol("checkmark.circle.fill", size: 13, color: green))
+        row.addArrangedSubview(PanelUI.label(alert.title, size: 12, weight: .medium, wrapping: false))
+        row.addArrangedSubview(PanelUI.spacer())
+        let button = PanelActionButton(frame: .zero)
+        button.identifier = .init("tibo.confirmation")
+        button.title = "查看 ›"
+        button.target = self
+        button.action = #selector(viewTiboConfirmation(_:))
+        button.style = .plain
+        button.pointingHandCursor = true
+        button.isBordered = false
+        button.font = .systemFont(ofSize: 11, weight: .medium)
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = alert.detail
+        button.setAccessibilityLabel("查看\(alert.title)，\(alert.detail)")
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        button.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        row.addArrangedSubview(button)
+        return row
+    }
+
+    @objc private func viewTiboConfirmation(_ sender: NSButton) {
+        if let confirmation = model?.tibo?.confirmation { tiboAlerts.view(confirmation.key) }
+    }
+
     private func makeTiboDetail(_ focus: TiboFocus) -> NSView {
         let (alert, event) = focus
         let detail = PanelUI.stack(spacing: 3)
@@ -5405,12 +5471,24 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let title = alert.confirmed ? (event?.text ?? alert.title) : alert.detail
         let headline = PanelUI.label(title, weight: .medium)
         headline.identifier = event?.viewID
-        PanelUI.addFullWidth(headline, to: detail)
         if alert.confirmed {
+            let heading = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
+            heading.addArrangedSubview(PanelUI.symbol("checkmark.circle.fill", size: 12, color: RemainingColorTier.green.color()))
+            heading.addArrangedSubview(headline)
+            PanelUI.addFullWidth(heading, to: detail)
+            if let audience = event?.audience {
+                PanelUI.addFullWidth(PanelUI.label(audience, size: 11, color: .secondaryLabelColor), to: detail)
+            }
             PanelUI.addFullWidth(PanelUI.label(alert.detail, size: 11, color: .secondaryLabelColor), to: detail)
+        } else {
+            PanelUI.addFullWidth(headline, to: detail)
         }
         let source = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-        let state = alert.confirmed ? "已确认" : (event.map { $0.isCredit ? "预估发卡" : "预估重置" } ?? "预估")
+        let state: String
+        if !alert.confirmed { state = event.map { $0.isCredit ? "预估发卡" : "预估重置" } ?? "预估" }
+        else if alert.evidence == .receiptReview { state = "部分账号核验" }
+        else if alert.evidence == .sourcePost { state = "原帖确认" }
+        else { state = "已确认" }
         source.addArrangedSubview(PanelUI.label("来源 AIHOT · \(state)", size: 11, color: .secondaryLabelColor))
         source.addArrangedSubview(PanelUI.spacer())
         if let event, let item = event.item, let title = event.sourceTitle {
@@ -5511,6 +5589,26 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return true
     }
 
+    func resetTiboForReplay() {
+        guard isPreviewMode else { return }
+        focusedTibo = nil
+        tiboSummaryExpanded = false
+        if isOpen { scroll(to: 0) }
+    }
+
+    func verifyTiboConfirmationForPreview() -> Bool {
+        guard isPreviewMode, isOpen, tiboAlerts.unread.count == 1, let alert = tiboAlerts.unread.first,
+              alert.confirmed, !alert.isProminent, alert.evidence == .sourcePost,
+              tiboAlerts.bell == nil, tiboAlerts.banner == nil,
+              !descendants(headerContainer).contains(where: { $0 is TiboBanner }),
+              let card = renderedCards[.tibo],
+              let button = descendants(card).first(where: { $0.identifier?.rawValue == "tibo.confirmation" }) as? NSButton,
+              !button.visibleRect.isEmpty, model?.tibo?.rows.allSatisfy(\.confirmed) == true else { return false }
+        button.performClick(nil)
+        return tiboAlerts.unread.isEmpty && focusedTibo?.alert.key == alert.key &&
+            descendants(stack).contains { $0.identifier?.rawValue == "tibo.detail" && !$0.visibleRect.isEmpty }
+    }
+
     func verifyTiboForPreview(status: NSStatusBarButton) -> Bool {
         func fail(_ step: String) -> Bool { print("TIBO_CHECK \(step)"); return false }
         func button(_ name: String) -> NSButton? {
@@ -5604,15 +5702,21 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         confirmed.status = "confirmed"
         confirmed.occurredAt = now
         tiboAlerts.ingest([other, confirmed], now: now)
-        guard tiboAlerts.unread.count == 2, tiboAlerts.banner?.matches(confirmed) == true,
+        guard tiboAlerts.unread.count == 2, tiboAlerts.banner?.matches(other) == true,
+              tiboAlerts.bell?.matches(other) == true,
               var fixture = model else { return fail("multiple notices") }
         let source = NSMenuItem()
         source.representedObject = URL(string: "https://x.com/demo/status/1")
         fixture.tibo?.rows.append(.init(text: "额度重置已完成", confirmed: true, item: source,
             unreadKey: confirmed.alertKey, eventKey: confirmed.alertKey))
         update(model: fixture)
-        guard let open = button("tibo.view") else { return fail("confirmation action") }
-        open.performClick(nil)
+        if panelLayout.isVisible(.tibo) {
+            guard let open = cardViews().first(where: { $0.identifier?.rawValue == "tibo.confirmation" }) as? NSButton
+            else { return fail("confirmation action") }
+            open.performClick(nil)
+        } else {
+            tiboAlerts.view(confirmed.alertKey)
+        }
         guard tiboAlerts.unread.count == 1, tiboAlerts.banner?.matches(other) == true,
               let confirmation = detail(),
               descendants(confirmation).contains(where: { ($0 as? NSTextField)?.stringValue == "来源 AIHOT · 已确认" }),
@@ -7077,6 +7181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var manualRefreshInFlight = false
     private var manualRefreshReset: DispatchWorkItem?
     private var authUsesAPIKey = false
+    private var pendingTiboPreview: TiboPreview.Sequence?
+    fileprivate var hasPendingTiboPreview: Bool { pendingTiboPreview != nil }
     private let visualPreview = TiboPreview.demo || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠
     // （与 GlmUsage 的静默保留旧数据不同，这是刻意改进：过期数据必须可见）
@@ -7645,7 +7751,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 usage.sevenDay = QuotaWindow(usedPercent: 43, reset: now + 230_400)
             }
             applyTibo(.fresh(history, checkedAt: now))
-            applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))
+            if TiboPreview.flow {
+                startTiboSequence(credit: arguments.contains("--visual-preview-tibo-flow-credit"))
+                if !TiboPreview.demo && arguments.contains(where: {
+                    ["--visual-preview-tibo-flow-confirmed", "--visual-preview-tibo-flow-receipt", "--visual-preview-tibo-flow-credit"].contains($0)
+                }) {
+                    finishTiboSequence(receipt: arguments.contains("--visual-preview-tibo-flow-receipt"))
+                }
+            } else {
+                applyTibo(.fresh([TiboPreview.announcement(now: now)] + history, checkedAt: now))
+            }
         }
         if arguments.contains("--visual-preview-tools") { panelController.expandToolsForPreview() }
         if arguments.contains("--visual-preview-daily-collapsed") { panelController.collapseDailyForPreview() }
@@ -7666,6 +7781,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         withAnchoredPreview { [weak self] in
             guard let self else { return }
+            if arguments.contains("--visual-preview-tibo-flow-test") {
+                let alerts = self.panelController.tiboAlerts
+                guard let status = self.statusItem.button, let width = status.image?.size.width,
+                      alerts.banner != nil, alerts.banner == alerts.bell, self.ensurePreviewPanelOpen()
+                else { print("TIBO_FLOW missing forecast"); exit(1) }
+                self.finishTiboSequence()
+                guard (status.image?.size.width ?? width) < width,
+                      self.panelController.verifyTiboConfirmationForPreview()
+                else { print("TIBO_FLOW failed transition"); exit(1) }
+                self.startTiboSequence(credit: true)
+                self.finishTiboSequence()
+                guard let alert = alerts.banner, alert.confirmed, alert.isProminent, alerts.bell == alert
+                else { print("TIBO_FLOW missing credit"); exit(1) }
+                print("CodexUsage Tibo forecast → confirmation: PASS"); exit(0)
+            }
             if arguments.contains("--visual-preview-tibo-multi-test") {
                 guard self.ensurePreviewPanelOpen(), self.panelController.verifyMultiAccountAlertForPreview() else {
                     fputs("CodexUsage multi-account alerts: FAIL\n", stderr); exit(1)
@@ -7794,13 +7924,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func replayTiboPreview() {
         guard TiboPreview.demo else { return }
+        startTiboSequence(credit: false)
+    }
+
+    @objc func confirmTiboPreview() {
+        guard TiboPreview.demo else { return }
+        finishTiboSequence()
+    }
+
+    private func startTiboSequence(credit: Bool) {
+        guard visualPreview, TiboPreview.flow else { return }
+        let sequence = TiboPreview.Sequence(credit: credit)
+        pendingTiboPreview = sequence
+        panelController.resetTiboForReplay()
         let alerts = panelController.tiboAlerts
         for alert in alerts.unread { alerts.dismiss(alert.key) }
-        let now = Date()
-        var forecast = TiboPreview.announcement(now: now)
-        forecast.id = UUID().uuidString
-        let history = (usage.tiboEvents ?? []).filter { $0.status == "confirmed" }
-        applyTibo(.fresh([forecast] + history, checkedAt: now))
+        applyPreviewSequence(sequence.response(confirmed: false))
+        guard TiboPreview.demo else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard self?.pendingTiboPreview?.id == sequence.id else { return }
+            self?.finishTiboSequence()
+        }
+    }
+
+    private func finishTiboSequence(receipt: Bool = false) {
+        guard visualPreview, let sequence = pendingTiboPreview else { return }
+        pendingTiboPreview = nil
+        applyPreviewSequence(sequence.response(confirmed: true, receipt: receipt))
+    }
+
+    private func applyPreviewSequence(_ snapshot: TiboFetchOutcome) {
+        // 保持同一份模拟历史，重复播放不会堆积旧的模拟确认。
+        if case .fresh(let events, let checked, _) = snapshot {
+            let history = usage.tiboEvents?.filter { $0.id == "preview-confirmed" } ?? []
+            applyTibo(.fresh(events + history, checkedAt: checked))
+        } else {
+            applyTibo(snapshot)
+        }
+        rebuildMenu(force: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -9192,7 +9353,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return link
                 }
                 return UsagePanelModel.TiboRow(text: row.text, confirmed: row.confirmed, item: item, unreadKey: key,
-                                               eventKey: row.event?.alertKey, isCredit: row.event?.type == "reset_credit")
+                                               eventKey: row.event?.alertKey, isCredit: row.event?.type == "reset_credit",
+                                               audience: row.event?.audience)
             }
             tiboSection = UsagePanelModel.TiboSection(rows: rows, notices: [])
         } else if let error = usage.tiboError {
@@ -9201,6 +9363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notices: [notice("Tibo 重置动态获取失败：\(short)", .error)])
         }
         if tiboSection != nil {
+            tiboSection?.confirmation = panelController.tiboAlerts.unread.first { !$0.isProminent }
             if tiboStale {
                 tiboSection?.notices.append(notice(
                     "⚠ 已过期 · 最后成功 \(tiboLastOK.map { Fmt.dayTime($0) } ?? "--")", .warning))

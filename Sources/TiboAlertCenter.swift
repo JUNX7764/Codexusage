@@ -26,8 +26,9 @@ final class TiboAlertCenter: NSObject {
     var onView: ((TiboAlert) -> Void)?
     var onOpenExpiringCards: (() -> Void)?
     var unread: [TiboAlert] { state.unread }
-    var banner: TiboAlert? { options.contains(.banner) ? unread.first : nil }
-    var bell: TiboAlert? { options.contains(.bell) ? unread.first : nil }
+    private var prominent: TiboAlert? { unread.first(where: \.isProminent) }
+    var banner: TiboAlert? { options.contains(.banner) ? prominent : nil }
+    var bell: TiboAlert? { options.contains(.bell) ? prominent : nil }
 
     init(defaults: UserDefaults?, demo: Bool = false) {
         self.defaults = defaults
@@ -43,6 +44,10 @@ final class TiboAlertCenter: NSObject {
 
     func connectNotifications() {
         notifications = TiboNotifications { [weak self] key in self?.view(key) }
+        notifications?.isCurrentTibo = { [weak self] key in
+            guard let self, self.options.contains(.system) else { return false }
+            return self.unread.contains { $0.key == key && $0.expires > Date() }
+        }
         if let defaults, !demo, let notifications {
             let expiry = ResetExpiryNotifications(defaults: defaults, delivery: notifications)
             expiry.onOpen = { [weak self] in self?.onOpenExpiringCards?() }
@@ -113,7 +118,7 @@ final class TiboAlertCenter: NSObject {
             menu.addItem(item)
         }
         // Keep an in-app way to read the alert even with both the banner and card hidden.
-        if let alert = unread.first {
+        if let alert = prominent ?? unread.first {
             menu.addItem(.separator())
             let item = NSMenuItem(title: "查看未读动态（\(unread.count)）", action: #selector(viewFromMenu(_:)), keyEquivalent: "")
             item.target = self

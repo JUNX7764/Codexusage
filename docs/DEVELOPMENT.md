@@ -166,11 +166,26 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 卡片排序支持把手、标题、留白拖动，位移达到 4 pt 才进入拖动态。放手后按插入线位置一次保存。按 Esc 或拖出列表放手取消，保持显隐与折叠偏好。设置页回归还验证原生鼠标事件、拖动取消以及点击文字切换显隐。
 
-Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和阶段去重。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
+Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和确认依据去重，部分到账升级为原帖确认可再提醒一次。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
+
+依据 [AIHOT OpenAPI](https://aihot.news/openapi-v1.json) 的 `CodexResetEvent`，应用匿名访问 [recent](https://aihot.news/api/v1/codex-resets/recent)，请求声明 gzip。2026-12-19 实测近期 3 条和[完整历史](https://aihot.news/api/v1/codex-resets) 71 条，后者包括 54 条确认、16 条过窗推算和 1 条预告。完整历史仅供核验，应用不轮询它。
+
+| 上游字段 | 处理 |
+| --- | --- |
+| `announced` 且有有效预告、改期 | 系统通知、铃铛和顶部横幅。时间来自 AIHOT 的 `estimate`，不承诺个人到账时间 |
+| `direct_reset` + `confirmed` | 一次系统通知，卡片内绿色勾选。查看可读确认依据，默认不显示铃铛或横幅 |
+| `reset_credit` + `confirmed` | 保留系统通知、铃铛和横幅 |
+| `confirmationBasis=source_post` | 用 `confirmedAt` 匹配原帖发布时间，只有匹配到 Tibo 的帖子才标为 Tibo 确认 |
+| `confirmationBasis=receipt_review` | 只标为部分账号核实到账。优先展示 `occurredOn` 的北京时间日期，不拿收录时间推断到账时间 |
+| `presentation.status=likely_completed` 或 `expired_unconfirmed` | 不推断为确认，不发临近提醒 |
+
+预告与确认按同类型的事件 ID 或相同预告帖 ID 关联。确认时撤销旧通知，仍保留无关预告。首次载入不补发历史。公开动态不改写个人额度和重置卡。
 
 菜单栏按实际窗口数排版。单窗口（例如 7D、30D）在 21 pt 高的图像内绘制 2.5 pt 余量条，长度按同一行的剩余百分比计算，左侧铃铛单独占位。过期或无数据时居中显示原有文字，0% 保留底槽。双窗口保留两行。演示包默认选中 Pro 单窗口账号，命令行单账号预览可用 `--visual-preview-tibo --visual-preview-pro` 复现，去掉 `--visual-preview-pro` 可对照双窗口。
 
 `--visual-preview-tibo` 依次注入历史和一条次日 02:00–08:00（北京时间）的预告，普通预览不访问系统通知或生产偏好。与 `--visual-preview-output` 合用时还会生成同名 `.bar.png` 菜单栏图。加 `-test` 的交互用例检查开关、悬停未读、查看定位、隐藏卡片、改期和关闭。测试真实通知仅使用独立演示包，复制新构建的 app，改 Bundle ID 为 `com.local.codex-usage.tibo-preview` 后重新签名。该包从 Finder 或通知启动也始终使用演示数据，系统通知带「模拟」标记。授权状态与正式应用分开，成功提交通知不代表横幅一定可见。
+
+演示包启动时自动模拟预告，12 秒后确认，齿轮菜单可重播或立即确认。命令行用 `--visual-preview-tibo-flow-test` 验证切换、轻提示、查看和发卡确认。截图参数 `--visual-preview-tibo-flow`、`--visual-preview-tibo-flow-confirmed`、`--visual-preview-tibo-flow-receipt`、`--visual-preview-tibo-flow-credit` 分别展示预告、原帖确认、部分到账和发卡确认，均通过正式解析器读取合成数据。
 
 多账号模拟与独立演示包使用同一份夹具。Pro 账号有一张约 6 小时后到期、一张 14 天后到期的卡，Plus 账号无卡。切换时菜单栏、卡片与账号用量联动，Tibo 未读保持不变。以下命令仅使用模拟数据，在 GUI 会话下逐条运行。
 

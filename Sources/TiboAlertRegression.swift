@@ -92,24 +92,65 @@ enum TiboAlertRegression {
         try expect(late.ingest([preview], now: end, oneHour: true).isEmpty &&
             late.unread.isEmpty, "expired window cannot auto-confirm")
 
-        var alerts = TiboAlertState()
-        _ = alerts.ingest([preview], now: now, oneHour: false)
-        var confirmation = history
-        confirmation.id = "separate"
-        confirmation.occurredAt = now + 300
-        let other = alerts.ingest([confirmation, preview], now: now + 300, oneHour: false)
-        try expect(other.count == 1 && other[0].confirmed && alerts.unread.count == 2,
-                   "unrelated confirmation must not hide a future forecast")
-        alerts.markRead(other[0].key)
-        confirmation.id = "within"
-        confirmation.occurredAt = start + 10
-        let current = alerts.ingest([confirmation, preview], now: start + 300, oneHour: false)
-        try expect(current.count == 1 && current[0].confirmed && alerts.unread == current,
-                   "new confirmation ID must resolve a matching time window")
-        confirmation.type = "reset_credit"
-        let credit = alerts.ingest([confirmation], now: start + 600, oneHour: false)
-        try expect(credit.count == 1 && credit[0].title.contains("重置卡") && alerts.unread.first == credit.first,
-                   "credit notice must be distinct from direct reset")
+        // 按公开接口结构构造三个阶段，不依赖网络或真实帖子。
+        let original = ["id": "post-a", "stage": "预告", "url": "https://example.invalid/announcement"]
+        let stamp = "2026-12-20T02:05:00.000+08:00"
+        let post = ["id": "post-b", "stage": "确认完成", "author": "fixture",
+                    "publishedAt": stamp, "url": "https://example.invalid/confirmation"]
+        let feed: [[String: Any]] = [
+            ["id": "a", "type": "direct_reset", "title": "预告", "status": "announced",
+             "presentation": ["status": "announced"], "posts": [original],
+             "estimate": ["from": "2026-12-20T02:00:00.000+08:00", "through": "2026-12-20T08:00:00.000+08:00"]],
+            ["id": "b", "type": "direct_reset", "title": "部分到账", "status": "confirmed",
+             "confirmationBasis": "receipt_review", "confirmedAt": NSNull(), "createdAt": stamp,
+             "occurredOn": "2026-12-20", "presentation": ["audienceZh": "部分账号"],
+             "posts": [], "url": "https://example.invalid/review"],
+            ["id": "b", "type": "direct_reset", "title": "确认", "status": "confirmed",
+             "confirmationBasis": "source_post", "confirmedAt": stamp, "posts": [post, original]]
+        ]
+        guard let parsed = Fetcher.parseTiboResets(["events": feed]).events, parsed.count == 3
+        else { throw Failure(description: "Tibo evidence payload") }
+        let (forecast, receipt, source) = (parsed[0], parsed[1], parsed[2])
+        let checked = start + 600
+        try expect(receipt.evidence == .receiptReview && receipt.occurrenceDay == "12-20" &&
+            receipt.audience == "部分账号" && receipt.link.hasSuffix("/review") && !receipt.resolves(forecast) &&
+            source.evidence == .sourcePost && !source.confirmedByTibo && source.link.hasSuffix("/confirmation") &&
+            source.resolves(forecast), "confirmation must link by announcement post, never just by time")
+        let store = MemoryDefaults(suiteName: "TiboEvidence.\(UUID().uuidString)")!
+        let mixed = TiboAlertCenter(defaults: store)
+        mixed.ingest([forecast], now: now)
+        mixed.ingest([forecast, receipt], now: checked)
+        try expect(mixed.unread.count == 2 && mixed.unread.first?.isProminent == false &&
+            mixed.unread.first?.title.contains("部分账号") == true && mixed.banner?.matches(forecast) == true &&
+            mixed.bell == mixed.banner, "partial receipt must not consume or displace unrelated forecast")
+        let resumed = TiboAlertCenter(defaults: store)
+        resumed.ingest([receipt, forecast], now: checked)
+        try expect(resumed.unread == mixed.unread && resumed.banner == mixed.banner, "mixed alert restore")
+        resumed.ingest([forecast, receipt, source], now: checked)
+        try expect(resumed.unread.count == 1 && resumed.unread[0].matches(source) &&
+            !resumed.unread[0].matches(receipt) && !resumed.unread[0].title.contains("Tibo") &&
+            resumed.banner == nil && resumed.bell == nil, "source upgrade is distinct, quiet and resolves forecast")
+        resumed.dismiss(source.alertKey)
+        let replay = TiboAlertCenter(defaults: store)
+        replay.ingest([source, receipt, forecast], now: checked)
+        try expect(replay.unread.isEmpty, "read confirmations or earlier receipts resurfaced")
+        var credit = source
+        credit.type = "reset_credit"
+        replay.ingest([credit], now: checked)
+        try expect(replay.banner?.matches(credit) == true && replay.bell == replay.banner,
+                   "credit confirmation must be prominent")
+        for status in ["expired_unconfirmed", "likely_completed"] {
+            var pending = TiboAlertState()
+            _ = pending.ingest([forecast], now: now, oneHour: true)
+            var expired = feed[0]
+            expired["presentation"] = ["status": status]
+            expired["confirmationBasis"] = "source_post"
+            let rows = Fetcher.parseTiboResets(["events": [expired]]).events ?? []
+            try expect(rows.count == 1 && pending.ingest(rows, now: start - 1800, oneHour: true).isEmpty &&
+                pending.unread.isEmpty && !TiboDisplay.rows(rows, now: checked).contains(where: { $0.confirmed }),
+                "presentation state and evidence alone cannot confirm or trigger advance")
+        }
+
         var alternate = TiboAlertState()
         _ = alternate.ingest([preview], now: now, oneHour: false)
         var same = preview
