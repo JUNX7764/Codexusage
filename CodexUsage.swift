@@ -3843,7 +3843,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let previous = self.model
         self.model = model
         let finished = updateRefreshFeedback(previous: previous, next: model)
-        quotaHistoryUI.browser.update(model.quotaHistory.state.closed + (model.quotaHistory.state.current.map { [$0] } ?? []))
+        quotaHistoryUI.browser.update(model.quotaHistory.records)
         // 阅读版本说明期间保留滚动位置；数据更新仍写入模型，关闭说明后刷新显示。
         if isOpen && (showingCardSettings || updateConfirmation != nil) {
             let visible = presentation(model)

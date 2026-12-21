@@ -26,7 +26,7 @@ enum EmberSummary {
             return (model.otherWindowOnly ? "无 7 天窗口" : "暂无记录", nil)
         }
         if current.expectedResetAt <= now { return ("等待重置确认", nil) }
-        let values = (state.closed.suffix(5) + [current]).map(\.lastObservedUsedPercent)
+        let values = snapshot.records.suffix(6).map(\.lastObservedUsedPercent)
         let percentage = QuotaCycleChart.usedPercentage(current.lastObservedUsedPercent)
         return ("本轮已用 " + percentage, .cycles(values))
     }

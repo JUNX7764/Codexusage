@@ -388,6 +388,84 @@ case "slidingNaturalRegression":
         state.current?.lastObservedAt == t.addingTimeInterval(605041) &&
         state.current?.lastObservedUsedPercent == 0 && state.current?.evidence.count == 1, "new cycle anchored at sliding sample")
     check(state.anomalies.isEmpty && state.pendingTransition == nil, "no anomaly inflation on natural path")
+case "gapResetWhileSliding":
+    for interval in [10.0, 130.0, 180.0] {
+        var live = QuotaCycleState()
+        reducer.ingest(sample(0, 25), into: &live)
+        for (at, used) in [(5000.0, 93.0), (50000.0, 8.0)] {
+            let old = live.current!
+            reducer.ingest(sample(at, 0, at + 604800), into: &live)
+            check(live.current == old && live.pendingTransition?.reason == .gap, "one zero is insufficient")
+            for i in 1...6 {
+                let time = at + interval * Double(i)
+                reducer.ingest(sample(time, 0, time + 604800), into: &live)
+            }
+            check(live.closed.last?.id == old.id && live.closed.last?.end == .gap, "old usage survives moving deadline")
+            check(live.current?.firstObservedAt == sample(at, 0).observedAt, "preserve first new observation")
+            reducer.ingest(sample(at + 6 * interval + 60, used, at + 6 * interval + 604800), into: &live)
+        }
+        check(live.closed.map(\.lastObservedUsedPercent) == [25, 93] && live.current?.lastObservedUsedPercent == 8,
+              "two real resets, no idle fragments")
+        let snapshot = QuotaCycleSnapshot(state: live, isLoading: false, isSaved: true)
+        check(snapshot.records.count == 3, "no double recovery")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = QuotaCycleStore(root: root) { data, url in try data.write(to: url, options: .atomic) }
+        let key = String(repeating: "c", count: 64)
+        try! store.save(live, accountKey: key)
+        let reloaded = try! store.load(accountKey: key)
+        check(reloaded == live, "moving reset remains valid after restart")
+    }
+    reducer.ingest(sample(0, 42), into: &state)
+    reducer.ingest(sample(10000, 0, 614800), into: &state)
+    reducer.ingest(sample(10005, 0, 614805), into: &state)
+    check(state.closed.isEmpty && state.current?.lastObservedUsedPercent == 42, "minimum delay still enforced")
+    reducer.ingest(sample(10020, 43), into: &state)
+    check(state.closed.isEmpty && state.current?.lastObservedUsedPercent == 43, "false reset rolls back")
+case "recoveredRecords":
+    func merged(_ samples: [QuotaObservation]) -> QuotaCycleState {
+        var value = QuotaCycleState()
+        reducer.ingest(samples.first!, into: &value)
+        let last = samples.last!
+        value.current!.evidence = samples
+        value.current!.lastObservedAt = last.observedAt
+        value.current!.lastObservedUsedPercent = last.usedPercent
+        value.current!.expectedResetAt = last.resetAt
+        value.previous = last
+        value.lastRequestStartedAt = last.requestStartedAt
+        return value
+    }
+    func display(_ value: QuotaCycleState) -> [QuotaCycleRecord] {
+        QuotaCycleSnapshot(state: value, isLoading: false, isSaved: true).records
+    }
+    let samples = [sample(0, 0), sample(1000, 25), sample(10000, 0, 614800),
+                   sample(12000, 1, 614800), sample(15000, 93, 614800), sample(50000, 0, 654800),
+                   sample(52000, 0, 656800), sample(58000, 1, 656800), sample(60000, 8, 656800)]
+    var legacy = merged(samples)
+    let snapshot = QuotaCycleSnapshot(state: legacy, isLoading: false, isSaved: true)
+    let rows = snapshot.records
+    check(rows.map(\.lastObservedUsedPercent) == [25, 93, 8] && rows.map(\.end) == [.gap, .gap, nil], "recover both missing cycles")
+    check(rows.flatMap(\.evidence) == samples && snapshot.state == legacy, "preserve storage evidence")
+    check(rows[0].boundaryLower == samples[1].observedAt && rows[0].boundaryUpper == samples[2].observedAt &&
+          rows[1].firstObservedAt == samples[2].observedAt && rows[2].firstObservedAt == samples[5].observedAt &&
+          rows[2].inferredStartAt == nil, "use observed bounds and avoid invented dates")
+    check(rows.last?.id == legacy.current?.id && Set(rows.map(\.id)).count == 3, "retain current marker and unique IDs")
+    reducer.ingest(sample(61000, 9, 656800), into: &legacy)
+    check(display(legacy).map(\.id) == rows.map(\.id), "selection survives refresh")
+    reducer.ingest(sample(80000, 1, 684800), into: &legacy)
+    reducer.ingest(sample(80020, 2, 684800), into: &legacy)
+    let closedRows = display(legacy)
+    check(closedRows.map(\.lastObservedUsedPercent) == [25, 93, 9, 2] &&
+          closedRows.prefix(3).map(\.id) == rows.map(\.id) && closedRows[2].boundaryUpper == legacy.closed[0].boundaryUpper,
+          "recover already closed records without disturbing their original ending")
+    for pair in [[sample(2000, 0), sample(2200, 1)], [sample(2000, 0, 614800)],
+                 [sample(2000, 0, 614800), sample(2200, 0, 614800)],
+                 [sample(2000, 0, 614800), sample(2200, 1, 624800)],
+                 [sample(2000, 0, 614800), sample(2200, 1, 614800, plan: "pro")],
+                 [sample(2000, 0, 600000), sample(2200, 1, 600000)],
+                 [sample(100, 0, 614800), sample(120, 1, 614800)]] {
+        check(display(merged([sample(0, 25)] + pair)).count == 1, "weak or contradictory evidence must not split")
+    }
 case "gapWithUsage":
     // 非零用量周期经缺口关闭仍正常入史：零用量丢弃规则不误伤有实际用量的窗口。
     reducer.ingest(sample(0, 40), into: &state)

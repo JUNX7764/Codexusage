@@ -127,7 +127,10 @@ struct QuotaCycleReducer {
         let sliding = elapsed > 0 && elapsed <= policy.maximumContinuousGap &&
             abs(resetDrift - elapsed) <= 3 && previous.planType == sample.planType &&
             previous.usedPercent == sample.usedPercent && resetDrift > 0
-        if sliding && (state.pendingTransition == nil || state.pendingTransition?.reason == .anomaly || state.pendingTransition?.reason == .gap) {
+        // 两个相邻的 0% 可能都是重置后的读数。旧轮仍有用量时，不得用它们覆盖旧轮或清除缺口候选。
+        if sliding && current.lastObservedUsedPercent == sample.usedPercent &&
+            current.evidence.last?.planType == sample.planType &&
+            (state.pendingTransition == nil || state.pendingTransition?.reason == .anomaly || state.pendingTransition?.reason == .gap) {
             current.expectedResetAt = sample.resetAt
             current.lastObservedAt = sample.observedAt
             current.lastObservedUsedPercent = sample.usedPercent
@@ -152,8 +155,7 @@ struct QuotaCycleReducer {
             return
         }
         // .gap 二段确认：观测缺口候选须下一个稳定采样证实（resetAt 稳定、确认窗口 10~180s）才真正关闭。
-        // 滑动 resetAt 期间每个新采样的 reset 都在漂移，候选被逐轮替换，永不关闭——与 GLM 的
-        // pending 替换语义一致，修复「每 15 分钟关闭一轮伪周期」的缺陷。
+        // 仅截止时间随时钟滑动不能分轮。旧轮有实际用量且缺口后连续归零时，仍保留旧轮。
         // 注意：delay 上限（confirmationMaxDelay）与轮询节奏（~120-130s）硬耦合——reset 已稳定但
         // 轮询持续 >180s 时，候选在「清除→重武装」中循环、gap 永不关闭（无伪周期，仅关闭延迟）；
         // 若未来调整轮询间隔，需同步评估确认窗口上下限。
@@ -161,7 +163,13 @@ struct QuotaCycleReducer {
             let stable = abs(sample.resetAt.timeIntervalSince(pending.first.resetAt)) <= policy.resetJitter
                 && sample.planType == pending.first.planType
             let delay = sample.observedAt.timeIntervalSince(pending.first.observedAt)
-            if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationMaxDelay && samePlan {
+            // 长缺口后连续两次归零且截止时间随时钟前移，足以确认旧轮已结束。
+            // 即使轮询间隔大于 120 秒也不反复重置候选。新轮后续的零用量滑动仍走上方分支。
+            let movingAfterReset = sliding && current.lastObservedUsedPercent >= policy.meaningfulDrop &&
+                pending.first.usedPercent == 0 && sample.usedPercent == 0 &&
+                pending.first.resetAt.timeIntervalSince(current.expectedResetAt) > policy.resetJitter &&
+                abs(sample.resetAt.timeIntervalSince(pending.first.resetAt) - delay) <= 3
+            if (stable || movingAfterReset) && delay >= policy.confirmationMinDelay && delay <= policy.confirmationMaxDelay && samePlan {
                 if current.evidence.allSatisfy({ $0.usedPercent == 0 }) {
                     // 口径：全程 0% 的窗口不产生历史柱——真实重置边界已由前一周期的自然到期保留，
                     // 锚定即「缺口后首次观测」；与迁移剔除签名同一取舍。丢弃旧 current（不压入 closed），
@@ -181,6 +189,7 @@ struct QuotaCycleReducer {
                 }
                 close(&state, first: pending.first, reason: .gap, kind: .afterGap)
                 current = state.current!
+                if movingAfterReset { current.expectedResetAt = sample.resetAt }
                 current.lastObservedAt = sample.observedAt
                 current.lastObservedUsedPercent = sample.usedPercent
                 if sample.usedPercent != pending.first.usedPercent || sample.planType != pending.first.planType {

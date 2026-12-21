@@ -11,7 +11,61 @@ struct QuotaCycleSnapshot: Equatable {
     let state: QuotaCycleState
     let isLoading: Bool
     let isSaved: Bool
-    var isEmpty: Bool { state.current == nil && state.closed.isEmpty }
+    // 两种面板共用同一份展示记录。修复旧版合并的轮次只影响展示，不改存档或用卡归属。
+    let records: [QuotaCycleRecord]
+    var isEmpty: Bool { records.isEmpty }
+
+    init(state: QuotaCycleState, isLoading: Bool, isSaved: Bool) {
+        self.state = state
+        self.isLoading = isLoading
+        self.isSaved = isSaved
+        let policy = QuotaCyclePolicy()
+        var rows: [QuotaCycleRecord] = []
+        for cycle in state.closed { cycle.appendDisplayRecords(to: &rows, policy: policy) }
+        state.current?.appendDisplayRecords(to: &rows, policy: policy)
+        records = rows
+    }
+}
+
+private extension QuotaCycleRecord {
+    // 存档去重后没有连续心跳，不能直接重放。只认长缺口后的归零、截止时间明显前移，
+    // 且新截止时间下又有独立正用量。连续空闲读数只形成一个边界。
+    func appendDisplayRecords(to rows: inout [QuotaCycleRecord], policy: QuotaCyclePolicy) {
+        guard evidence.count >= 3 else { rows.append(self); return }
+        var start = 0
+        var lastPositive: Int?
+        for i in evidence.indices where evidence[i].usedPercent > 0 {
+            defer { lastPositive = i }
+            guard let prior = lastPositive, i > prior + 1 else { continue }
+            let old = evidence[prior], first = evidence[prior + 1]
+            let anchor = evidence[i - 1], next = evidence[i]
+            guard old.usedPercent >= policy.meaningfulDrop, old.planType != nil,
+                  first.observedAt.timeIntervalSince(old.observedAt) > policy.maximumContinuousGap,
+                  next.observedAt.timeIntervalSince(anchor.observedAt) >= policy.confirmationMinDelay,
+                  abs(next.resetAt.timeIntervalSince(anchor.resetAt)) <= policy.resetJitter,
+                  next.resetAt.timeIntervalSince(old.resetAt) > policy.resetJitter,
+                  evidence[(prior + 1)...i].allSatisfy({ $0.planType == old.planType &&
+                      $0.resetAt.timeIntervalSince(old.resetAt) > policy.resetJitter }) else { continue }
+            // ID 必须跨刷新稳定，末段沿用原 ID，保证选中状态和当前轮标记一致。
+            let digest = SHA256.hash(data: Data("quota-gap|\(id)|\(prior)".utf8))
+            let segmentID = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+            rows.append(QuotaCycleRecord(id: segmentID, startKind: start == 0 ? startKind : .afterGap,
+                inferredStartAt: start == 0 ? inferredStartAt : nil, firstObservedAt: evidence[start].observedAt,
+                expectedResetAt: old.resetAt, lastObservedAt: old.observedAt,
+                lastObservedUsedPercent: old.usedPercent, boundaryLower: old.observedAt,
+                boundaryUpper: first.observedAt, end: .gap, incomplete: true,
+                evidence: Array(evidence[start...prior])))
+            start = prior + 1
+        }
+        guard start > 0 else { rows.append(self); return }
+        var tail = self
+        tail.startKind = .afterGap
+        tail.inferredStartAt = nil
+        tail.firstObservedAt = evidence[start].observedAt
+        tail.incomplete = true
+        tail.evidence = Array(evidence[start...])
+        rows.append(tail)
+    }
 }
 
 // All state and I/O belong to queue. The lock guards activation synchronously, including

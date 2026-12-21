@@ -78,6 +78,12 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def test_sliding_natural_regression(self):
         self.run_case('slidingNaturalRegression')
 
+    def test_gap_reset_while_sliding(self):
+        self.run_case('gapResetWhileSliding')
+
+    def test_recovered_records(self):
+        self.run_case('recoveredRecords')
+
     def test_gap_with_usage(self):
         self.run_case('gapWithUsage')
 
