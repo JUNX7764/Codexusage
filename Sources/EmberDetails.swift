@@ -101,7 +101,9 @@ final class EmberTrendView: NSView {
 
     init(model: UsagePanelModel, chart: DailyUsageChart, account: Bool, scope: NSButton,
          comparison: (UsageComparison.Item, UsageComparison.Item)?, now: Date, width: CGFloat) {
-        readingWidth = width - scope.fittingSize.width - 16
+        // 明细与经典面板由本机用量表头承载，概览仅在本机趋势上显示。
+        let indicator = !account && comparison == nil ? PanelUI.scanIndicator(model.codexTokens) : nil
+        readingWidth = width - scope.fittingSize.width - 16 - (indicator.map { $0.fittingSize.width + 4 } ?? 0)
         self.account = account
         value = PanelUI.label("", size: account ? 16.5 : 18, weight: .semibold, wrapping: false, monospacedDigits: true)
         super.init(frame: .zero)
@@ -119,6 +121,7 @@ final class EmberTrendView: NSView {
         unit.setAccessibilityElement(false)
         for field in [title, value, unit] { reading.addArrangedSubview(field) }
         row.addArrangedSubview(reading)
+        if let indicator { row.addArrangedSubview(indicator) }
         row.addArrangedSubview(PanelUI.spacer())
         row.addArrangedSubview(scope)
         row.heightAnchor.constraint(equalToConstant: 29).isActive = true

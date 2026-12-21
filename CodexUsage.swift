@@ -2096,6 +2096,8 @@ struct UsagePanelModel: Equatable {
         var accent: PanelAccent
         var buckets: [TokenBucket]
         var notices: [Notice]
+        // 本机扫描状态合并为一个图标，原始错误仍参与刷新结果和详情。
+        var scanNotices: [Notice] = []
         // 列标题通道：nil = 既有默认 ["周期","总量","输入","输出"]（既有卡零视觉变化）；
         // 模型响应卡 ["周期","tok/s","耗时","请求"]、缓存命中卡 ["周期","命中","输入","请求"]
         var columnTitles: [String]? = nil
@@ -2323,6 +2325,20 @@ enum PanelUI {
         line.translatesAutoresizingMaskIntoConstraints = false
         line.heightAnchor.constraint(equalToConstant: separatorHeight).isActive = true
         return line
+    }
+
+    static func scanIndicator(_ section: UsagePanelModel.TokenSection) -> NSImageView? {
+        guard !section.scanNotices.isEmpty else { return nil }
+        let detail = section.scanNotices.map(\.text).joined(separator: "\n")
+        let icon = symbol("exclamationmark.circle", size: 11)
+        icon.identifier = .init("usage.scanIndicator")
+        icon.alphaValue = material.increasedContrast ? 1 : 0.68
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        icon.toolTip = detail
+        icon.setAccessibilityElement(true)
+        icon.setAccessibilityLabel("本机用量可能不完整")
+        icon.setAccessibilityHelp(detail)
+        return icon
     }
 
     static func notices(_ notices: [UsagePanelModel.Notice]) -> [NSView] {
@@ -4387,6 +4403,27 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard isPreviewMode, EmberRegression.verifyPanel(self, menu: makePanelSettingsMenu),
               var latest = model, latest.quotas.count == 2 else { return false }
         let chart = activeDailyChart
+        if CommandLine.arguments.contains("--visual-preview-scan-error") {
+            let notices = latest.codexTokens.scanNotices
+            let views = descendants(stack)
+            let icons = views.filter { $0.identifier?.rawValue == "usage.scanIndicator" }
+            guard notices.map(\.level) == [.warning, .error],
+                  icons.count == 1, let icon = icons.first, !icon.visibleRect.isEmpty,
+                  icon.toolTip == notices.map(\.text).joined(separator: "\n"),
+                  icon.accessibilityHelp() == icon.toolTip,
+                  !views.compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue.contains("sessions") || $0.stringValue.contains("本机用量已过期") }),
+                  latest.refreshFailures.first?.reasons == [notices[1].text] else {
+                print("Ember scan indicator or failure details missing")
+                return false
+            }
+            let height = renderedCards[.tokens]?.frame.height
+            var recovered = latest
+            recovered.codexTokens.scanNotices = []
+            update(model: recovered)
+            guard !descendants(stack).contains(where: { $0.identifier?.rawValue == "usage.scanIndicator" }),
+                  renderedCards[.tokens]?.frame.height == height, activeDailyChart === chart else { return false }
+            update(model: latest)
+        }
         var full = latest
         for index in full.quotas.indices { full.quotas[index].remaining = 100 }
         for index in full.quotaAccounts.indices { full.quotaAccounts[index].quotas = full.quotas }
@@ -7377,7 +7414,8 @@ private final class TokenSectionView: NSView {
         }
         let header = PanelSectionHeading.make(title: model.title, symbol: model.accent.symbol,
             expanded: expanded, target: target, action: action,
-            accessory: accessory, inlineAccessory: noteAccessory, toolTip: "本机所有账号和工具的用量，按本地日历统计", summary: PanelUI.ember && expanded ? "Token" : model.buckets.first.flatMap {
+            accessory: accessory, inlineAccessory: PanelUI.scanIndicator(model) ?? noteAccessory,
+            toolTip: "本机所有账号和工具的用量，按本地日历统计", summary: PanelUI.ember && expanded ? "Token" : model.buckets.first.flatMap {
                 $0.hasData ? "今天 " + $0.total : nil
             })
         PanelUI.addFullWidth(header, to: root)
@@ -8287,6 +8325,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 otherWindowLastOK = now - 3600
                 applyQuota(QuotaData(error: "网络请求超时"))
             }
+        }
+        if arguments.contains("--visual-preview-scan-error") {
+            usage.tokensError = "无法完整读取 ~/.codex/sessions"
+            tokensLastOK = nil
         }
         if arguments.contains("--visual-preview-empty-failure") {
             usage.tokensError = "会话目录读取失败"
@@ -10120,16 +10162,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let codexBuckets = [todayBucket,
             merged("近 7 天", usage.tokens7d, usage.ext7d), merged("近 30 天", usage.tokens30d, usage.ext30d)]
         var codexNotices: [UsagePanelModel.Notice] = []
+        var scanNotices: [UsagePanelModel.Notice] = []
         let hasUsage = codexBuckets.contains(where: { $0.hasData })
         if !hasUsage && usage.tokensError == nil && usage.extError == nil {
             codexNotices.append(notice("暂无数据"))
         }
         if tokensStale {
-            codexNotices.append(notice(
-                "⚠ 本机用量已过期 · 最后成功 \(tokensLastOK.map { Fmt.dayTime($0) } ?? "--")", .warning))
+            let last = tokensLastOK.map { " · 最后成功 \(Fmt.dayTime($0))" } ?? ""
+            scanNotices.append(notice("本机用量已过期" + last, .warning))
         }
         if let error = usage.tokensError {
-            codexNotices.append(notice("Codex用量统计失败：\(error)", .error))
+            scanNotices.append(notice("Codex 用量统计失败：\(error)", .error))
         }
         if let error = usage.extError { codexNotices.append(notice("部分数据 · 外部统计失败：\(error)", .error)) }
         else if usage.sourceStatus.values.contains(.failed) {
@@ -10142,7 +10185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             codexNotices.append(notice("部分数据 · 有来源尚未读取", .warning))
         }
         let codexSection = UsagePanelModel.TokenSection(title: PanelCardID.tokens.title, accent: .codex,
-            buckets: codexBuckets, notices: codexNotices)
+            buckets: codexBuckets, notices: codexNotices, scanNotices: scanNotices)
         // 两卡数据与用量情况同源同窗（token_usage_record 管线），不叠加独立刷新提示
         let responseSection = UsagePanelModel.TokenSection(
             title: PanelCardID.response.title, accent: .response,

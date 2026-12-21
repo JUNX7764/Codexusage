@@ -44,7 +44,7 @@ extension UsagePanelModel {
             RefreshFailure(card: .quota, reasons: rows),
             RefreshFailure(card: .resetCards, reasons: errors(resetCards?.notices ?? [])),
             RefreshFailure(card: .tibo, reasons: errors(tibo?.notices ?? [])),
-            RefreshFailure(card: .tokens, reasons: errors(codexTokens.notices) + (officialError.map { ["账号用量 · " + $0] } ?? []))
+            RefreshFailure(card: .tokens, reasons: errors(codexTokens.scanNotices + codexTokens.notices) + (officialError.map { ["账号用量 · " + $0] } ?? []))
         ].filter { !$0.reasons.isEmpty }
     }
 

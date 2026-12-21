@@ -44,6 +44,7 @@ open ./CodexUsage-Ember.app
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+"$app" --visual-preview-ember-test --visual-preview-scan-error  # 本机扫描过期和失败共用一个图标，恢复后消失
 "$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-daily-collapsed
 "$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-details
 # 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏下长短标题居中、匿名悬停和账号切换
