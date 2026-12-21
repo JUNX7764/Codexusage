@@ -13,7 +13,48 @@ struct QuotaCycleSnapshot: Equatable {
     let isSaved: Bool
     // 两种面板共用同一份展示记录。修复旧版合并的轮次只影响展示，不改存档或用卡归属。
     let records: [QuotaCycleRecord]
+    var confirmedResetPosts: [Date] = []
     var isEmpty: Bool { records.isEmpty }
+
+    // 公共消息只能辅助说明已经观测到的提前重置，不能产生新周期、推断用卡或改写额度。
+    enum Reason: Equatable {
+        case natural, redeemed, early, possibleOfficial(Date), unknown, planChange
+        case running, expired, pending, pendingPlan
+    }
+
+    func reason(for cycle: QuotaCycleRecord, now: Date) -> Reason {
+        switch cycle.end {
+        case .natural: return .natural
+        case .redeemed: return .redeemed
+        case .unconfirmed: return .planChange
+        case nil:
+            if cycle.id == state.current?.id, let pending = state.pendingTransition {
+                return pending.reason == .planChange ? .pendingPlan : .pending
+            }
+            return cycle.expectedResetAt <= now ? .expired : .running
+        case .gap, .earlyUnknown: break
+        }
+        guard let lower = cycle.boundaryLower, let upper = cycle.boundaryUpper else {
+            return cycle.end == .earlyUnknown ? .early : .unknown
+        }
+        if cycle.end == .gap {
+            let policy = QuotaCyclePolicy()
+            guard cycle.expectedResetAt.timeIntervalSince(upper) > policy.resetJitter,
+                  let index = records.firstIndex(where: { $0.id == cycle.id }),
+                  index + 1 < records.count, let next = records[index + 1].evidence.first,
+                  next.observedAt == upper, let plan = cycle.evidence.last?.planType, next.planType == plan,
+                  next.resetAt.timeIntervalSince(cycle.expectedResetAt) > policy.resetJitter,
+                  cycle.lastObservedUsedPercent - next.usedPercent >= policy.meaningfulDrop else { return .unknown }
+        }
+        // 跨日长缺口或有用卡证据时，不能单凭公开帖时间判断来源。
+        guard upper.timeIntervalSince(lower) <= 86400, upper < cycle.expectedResetAt,
+              !state.redemptions.contains(where: {
+                  ($0.status == .reset || $0.status == .alreadyRedeemed) &&
+                  $0.responseAt >= lower && $0.responseAt <= upper
+              }), let post = confirmedResetPosts.first(where: { $0 > lower && $0 <= upper && $0 <= now })
+        else { return .early }
+        return .possibleOfficial(post)
+    }
 
     init(state: QuotaCycleState, isLoading: Bool, isSaved: Bool) {
         self.state = state

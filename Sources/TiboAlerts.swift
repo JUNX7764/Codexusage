@@ -139,6 +139,22 @@ struct TiboAlertState: Codable, Equatable {
     private(set) var unread: [TiboAlert] = []
     private var seen: [String: Date] = [:]
     private var firstFetch: Date?
+    // 近期列表会滚动。仅缓存公开的确认帖时间，旧版收件箱没有这个可选字段。
+    private var resetPosts: [String: Date]?
+    var confirmedResetPosts: [Date] { (resetPosts ?? [:]).values.sorted() }
+
+    private mutating func rememberResetPosts(_ events: [TiboEvent], now: Date) {
+        var posts = resetPosts ?? [:]
+        for event in events where event.type == "direct_reset" {
+            if event.status == "cancelled" || event.status == "canceled" {
+                posts.removeValue(forKey: event.alertIdentity)
+            } else if event.status == "confirmed", event.evidence == .sourcePost,
+                      event.confirmedByTibo, let time = event.occurredAt, time <= now {
+                posts[event.alertIdentity] = time
+            }
+        }
+        resetPosts = posts.isEmpty ? nil : posts
+    }
     private static let day: TimeInterval = 86_400
 
     mutating func markRead(_ key: String) {
@@ -157,6 +173,7 @@ struct TiboAlertState: Codable, Equatable {
 
     mutating func ingest(_ events: [TiboEvent], now: Date, oneHour: Bool) -> [TiboAlert] {
         let known = events.filter { $0.type == "direct_reset" || $0.type == "reset_credit" }
+        rememberResetPosts(known, now: now)
         unread.removeAll { $0.isSuperseded(by: known, now: now) }
         let previous = Set(unread.map(\.key))
 

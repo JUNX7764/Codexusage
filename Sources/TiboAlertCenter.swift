@@ -26,6 +26,7 @@ final class TiboAlertCenter: NSObject {
     var onView: ((TiboAlert) -> Void)?
     var onOpenExpiringCards: (() -> Void)?
     var unread: [TiboAlert] { state.unread }
+    var confirmedResetPosts: [Date] { state.confirmedResetPosts }
     private var prominent: TiboAlert? { unread.first(where: \.isProminent) }
     var banner: TiboAlert? { options.contains(.banner) ? prominent : nil }
     var bell: TiboAlert? { options.contains(.bell) ? prominent : nil }

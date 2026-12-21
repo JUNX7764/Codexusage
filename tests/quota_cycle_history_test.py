@@ -84,6 +84,9 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def test_recovered_records(self):
         self.run_case('recoveredRecords')
 
+    def test_cycle_reasons(self):
+        self.run_case('cycleReasons')
+
     def test_gap_with_usage(self):
         self.run_case('gapWithUsage')
 

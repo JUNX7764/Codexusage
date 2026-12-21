@@ -7,7 +7,24 @@ final class QuotaCycleUIState {
     func reset() { browser = QuotaCycleBrowser(); hover = nil }
 }
 
+extension QuotaCycleSnapshot.Reason {
+    // 窄面板一列约 40pt，悬停提示和辅助功能保留完整归因。
+    var columnLabel: String {
+        switch self {
+        case .natural: return "正常到期"
+        case .redeemed: return "重置卡"
+        case .early: return "提前重置"
+        case .possibleOfficial: return "疑似官方"
+        case .unknown: return "原因未知"
+        case .planChange: return "额度变更"
+        case .running: return "进行中"
+        case .expired, .pending, .pendingPlan: return "待确认"
+        }
+    }
+}
+
 final class QuotaCycleHistoryView: NSView {
+    static let expandedHeight: CGFloat = 129
     private var snapshot: QuotaCycleSnapshot
     private let available: Bool
     private let otherWindowOnly: Bool
@@ -17,9 +34,9 @@ final class QuotaCycleHistoryView: NSView {
     private let newer = NSButton(title: "›", target: nil, action: nil)
     private let more = NSButton(title: "更早记录", target: nil, action: nil)
     private let legend = NSTextField(labelWithString: "")
-    private let detail1 = NSTextField(labelWithString: "")
+    private let message = NSTextField(labelWithString: "")
     private let chart: QuotaCycleChart
-    private lazy var contentHeight = heightAnchor.constraint(equalToConstant: 132)
+    private lazy var contentHeight = heightAnchor.constraint(equalToConstant: Self.expandedHeight)
     override var isFlipped: Bool { true }
 
     init(snapshot: QuotaCycleSnapshot, available: Bool, state: QuotaCycleUIState,
@@ -30,7 +47,7 @@ final class QuotaCycleHistoryView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         contentHeight.isActive = true
-        for view in [earlier, newer, more, legend, detail1, chart] { addSubview(view) }
+        for view in [earlier, newer, more, legend, message, chart] { addSubview(view) }
         for button in [earlier, newer, more] { button.bezelStyle = .inline; button.target = self; button.font = .systemFont(ofSize: 11) }
         earlier.action = #selector(showEarlier); newer.action = #selector(showNewer); more.action = #selector(showMore)
         earlier.setAccessibilityLabel("更早的额度周期"); newer.setAccessibilityLabel("更新的额度周期")
@@ -39,10 +56,10 @@ final class QuotaCycleHistoryView: NSView {
         legendText.append(NSAttributedString(string: "■ 距上限   ", attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]))
         legendText.append(NSAttributedString(string: "● 当前", attributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: PanelAccent.codex.color]))
         legend.attributedStringValue = legendText
-        detail1.font = .systemFont(ofSize: 10)
-        detail1.lineBreakMode = .byTruncatingTail
-        detail1.maximumNumberOfLines = 1
-        detail1.textColor = .labelColor
+        message.font = .systemFont(ofSize: 10)
+        message.lineBreakMode = .byTruncatingTail
+        message.maximumNumberOfLines = 1
+        message.textColor = .labelColor
         chart.changed = { [weak self] in self?.refresh() }
         refresh()
     }
@@ -51,15 +68,15 @@ final class QuotaCycleHistoryView: NSView {
         super.layout()
         let width = bounds.width
         if chart.isHidden {
-            detail1.frame = NSRect(x: 0, y: 2, width: width, height: 15)
+            message.frame = NSRect(x: 0, y: 2, width: width, height: 15)
             return
         }
         legend.frame = NSRect(x: 0, y: 0, width: max(50, width - 132), height: 19)
         more.frame = NSRect(x: max(0, width - 132), y: 0, width: 78, height: 19)
         earlier.frame = NSRect(x: width - 51, y: 0, width: 24, height: 19)
         newer.frame = NSRect(x: width - 26, y: 0, width: 24, height: 19)
-        chart.frame = NSRect(x: 0, y: 21, width: width, height: 94)
-        detail1.frame = NSRect(x: 0, y: 117, width: width, height: 15)
+        message.frame = legend.frame
+        chart.frame = NSRect(x: 0, y: 21, width: width, height: Self.expandedHeight - 21)
     }
     func update(snapshot: QuotaCycleSnapshot, now: Date) {
         self.snapshot = snapshot
@@ -67,18 +84,19 @@ final class QuotaCycleHistoryView: NSView {
         chart.update(snapshot: snapshot, now: now)
         refresh()
     }
-    var previewText: String { detail1.stringValue }
-    var previewTooltip: String { detail1.toolTip ?? "" }
+    var previewText: String { message.isHidden ? "" : message.stringValue }
+    var previewTooltip: String { chart.toolTip ?? "" }
     var previewPercentageLabels: [String] { chart.percentageLabelsForPreview }
+    var previewReasonLabels: [String] { chart.reasonLabelsForPreview }
     var previewLayoutFits: Bool {
-        chart.frame.maxY <= detail1.frame.minY && detail1.frame.maxY <= bounds.maxY
+        chart.frame.maxY == bounds.maxY && legend.frame.maxY <= chart.frame.minY
             && chart.frame.width <= bounds.width
     }
     private func refresh() {
         let records = state.browser.records
         if chart.isHidden != records.isEmpty {
-            for view in [chart, legend, earlier, newer] as [NSView] { view.isHidden = records.isEmpty }
-            contentHeight.constant = records.isEmpty ? 19 : 132
+            for view in [chart, earlier, newer] as [NSView] { view.isHidden = records.isEmpty }
+            contentHeight.constant = records.isEmpty ? 19 : Self.expandedHeight
             needsLayout = true
         }
         let visible = state.browser.visible
@@ -86,26 +104,24 @@ final class QuotaCycleHistoryView: NSView {
         earlier.isEnabled = first > max(0, records.count - state.browser.visibleLimit)
         newer.isEnabled = state.browser.olderPage > 0
         more.isHidden = state.browser.visibleLimit >= records.count
+        // 有数据时只显示图例和柱子。加载与保存异常复用图例位置，不占用图表下方空间。
+        let status: String
+        if !snapshot.isSaved { status = "历史未保存" }
+        else if snapshot.isLoading { status = "正在读取历史" }
+        else if !records.isEmpty { status = "" }
+        else if !available { status = "无法确认稳定账户，暂不记录" }
+        else if otherWindowOnly { status = "当前套餐没有 7 天额度窗口，暂无周期记录" }
+        else { status = "首次读取到 7 天额度和重置时间后开始记录" }
+        message.isHidden = status.isEmpty
+        legend.isHidden = !status.isEmpty
+        message.stringValue = status
+        message.toolTip = status.isEmpty ? nil : status
         let selected = state.hover ?? state.browser.selectedCycleID
-        if let cycle = records.first(where: { $0.id == selected }) {
-            let pending = snapshot.state.current?.id == cycle.id ? snapshot.state.pendingTransition : nil
-            let lines = Self.detail(cycle, pending: pending, now: now)
-            let status = !snapshot.isSaved ? "历史未保存 · " : (snapshot.isLoading ? "正在读取历史 · " : "")
-            detail1.stringValue = status + lines.0
-            let fullDescription = status + Self.fullDescription(cycle, pending: pending, now: now)
-            detail1.toolTip = fullDescription
-            detail1.setAccessibilityHelp(fullDescription)
-            chart.setAccessibilityValue(fullDescription)
-        } else {
-            if snapshot.isLoading { detail1.stringValue = "正在读取历史" }
-            else if !available { detail1.stringValue = "无法确认稳定账户，暂不记录" }
-            else if otherWindowOnly { detail1.stringValue = "当前套餐没有 7 天额度窗口，暂无周期记录" }
-            else { detail1.stringValue = "首次读取到 7 天额度和重置时间后开始记录" }
-            if !snapshot.isSaved { detail1.stringValue = "历史未保存 · " + detail1.stringValue }
-            detail1.toolTip = detail1.stringValue
-            detail1.setAccessibilityHelp(detail1.stringValue)
-            chart.setAccessibilityValue(nil)
+        let description = records.first(where: { $0.id == selected }).map { cycle in
+            Self.fullDescription(cycle, reason: snapshot.reason(for: cycle, now: now))
         }
+        chart.toolTip = state.hover == nil ? nil : description
+        chart.setAccessibilityValue(description)
         chart.needsDisplay = true
     }
     @objc private func showEarlier() {
@@ -134,48 +150,38 @@ final class QuotaCycleHistoryView: NSView {
     static func date(_ date: Date, format: String = "MM/dd HH:mm") -> String {
         formatter(format).string(from: date)
     }
-    static func detail(_ cycle: QuotaCycleRecord, pending: QuotaPendingTransition?, now: Date = Date()) -> (String, String) {
+    static func fullDescription(_ cycle: QuotaCycleRecord, reason: QuotaCycleSnapshot.Reason) -> String {
         let used = QuotaCycleChart.usedPercentage(cycle.lastObservedUsedPercent)
         let remaining = QuotaCycleChart.usedPercentage(cycle.remainingAtLastObservation)
-        let start = cycle.startKind == .afterPlanChange ? "开始未知(首观" + date(cycle.firstObservedAt, format: "MM/dd") + ")" : (cycle.inferredStartAt.map { "推算" + date($0, format: "MM/dd") } ?? "首次观测" + date(cycle.firstObservedAt, format: "MM/dd"))
-        let ending: String
-        if cycle.end == nil {
-            ending = "至今(" + (cycle.expectedResetAt < now ? "原定" : "预计") + date(cycle.expectedResetAt, format: "MM/dd") + ")"
-        } else if let lower = cycle.boundaryLower, let upper = cycle.boundaryUpper {
-            let lowDate = date(lower, format: "MM/dd"), highDate = date(upper, format: "MM/dd")
-            ending = lowDate == highDate ? "约" + highDate : lowDate + "~" + highDate + "间"
-        } else {
-            ending = "结束未知"
+        let title: String
+        switch reason {
+        case .natural: title = "正常到期 · 到期未用约 \(remaining)"
+        case .redeemed: title = "主动用卡 · 重置前剩余约 \(remaining)"
+        case .early: title = cycle.end == .gap ? "提前重置（来源未知）" : "提前重置（来源未知）· 重置前剩余约 \(remaining)"
+        case .possibleOfficial(let time):
+            title = "疑似官方重置\nTibo 于 " + date(time) + " 发帖确认重置，无法确认是否覆盖本账号"
+        case .unknown: title = "结束原因未知"
+        case .planChange: title = "套餐/额度变更"
+        case .pendingPlan: title = "套餐/额度变更待确认"
+        case .pending: title = "重置待确认"
+        case .expired: title = "等待重置确认 · 剩余 \(remaining)"
+        case .running: title = "进行中 · 当前剩余 \(remaining)"
         }
-        let span = start + "–" + ending
-        if let pending = pending { return (span + " · " + (pending.reason == .planChange ? "套餐/额度变更待确认" : "重置待确认"), "最后观测已用 \(used)") }
-        switch cycle.end {
-        case .natural: return (span + " · 正常到期", "最后观测已用 \(used) · 到期未用约 \(remaining)")
-        case .redeemed: return (span + " · 主动用卡", "最后观测已用 \(used) · 重置前剩余约 \(remaining)")
-        case .earlyUnknown: return (span + " · 提前重置（来源未知）", "最后观测已用 \(used) · 重置前剩余约 \(remaining)")
-        case .gap: return (span + " · 观测缺口", "最后观测已用 \(used)")
-        case .unconfirmed: return (span + " · 套餐/额度变更", "最后观测已用 \(used)")
-        case nil:
-            let origin = cycle.startKind == .afterPlanChange ? "套餐/额度变更后，开始未知" : (cycle.startKind == .afterGap ? "缺口后首次观测" : "进行中")
-            let expired = cycle.expectedResetAt < now
-            let status = expired ? (cycle.startKind == .afterPlanChange ? "套餐变更后 · 等待重置确认" : "等待重置确认") : origin
-            return (span + " · " + status, expired ? "最后观测已用 \(used) · 剩余 \(remaining)" : "已用 \(used) · 当前剩余 \(remaining)")
-        }
-    }
-    static func fullDescription(_ cycle: QuotaCycleRecord, pending: QuotaPendingTransition?, now: Date) -> String {
-        let lines = detail(cycle, pending: pending, now: now)
         let format = "yyyy/MM/dd HH:mm"
         let start: String
         if let inferred = cycle.inferredStartAt { start = "开始时间推算 " + date(inferred, format: format) }
+        else if cycle.startKind == .afterGap { start = "观测缺口后首次观测 " + date(cycle.firstObservedAt, format: format) }
         else if cycle.startKind == .afterPlanChange { start = "开始时间未知，首次观测 " + date(cycle.firstObservedAt, format: format) }
         else { start = "首次观测 " + date(cycle.firstObservedAt, format: format) }
         let end: String
         if let lower = cycle.boundaryLower, let upper = cycle.boundaryUpper {
-            end = "结束边界在 " + date(lower, format: format) + " 至 " + date(upper, format: format) + " 之间"
+            end = (cycle.end == .gap ? "观测缺口，结束时间在 " : "结束边界在 ") + date(lower, format: format) + " 至 " + date(upper, format: format) + " 之间"
         } else if cycle.end == nil {
-            end = "至今，" + (cycle.expectedResetAt < now ? "原定" : "预计") + "重置 " + date(cycle.expectedResetAt, format: format)
+            end = "至今，" + (reason == .expired ? "原定" : "预计") + "重置 " + date(cycle.expectedResetAt, format: format)
         } else { end = "结束时间未知" }
-        return [lines.0, start, end, lines.1, "最后观测 " + date(cycle.lastObservedAt, format: format)].joined(separator: "，")
+        let last = "最后观测已用 \(used)" + (cycle.lastObservedAt == cycle.boundaryLower
+            ? "" : " · " + date(cycle.lastObservedAt, format: format))
+        return [title, last, start, end].joined(separator: "\n")
     }
 }
 
@@ -195,6 +201,7 @@ final class QuotaCycleChart: NSView {
     static func usedPercentage(_ value: Double) -> String {
         String(format: "%.1f", value).replacingOccurrences(of: ".0", with: "") + "%"
     }
+    var reasonLabelsForPreview: [String] { state.browser.visible.map { snapshot.reason(for: $0, now: now).columnLabel } }
     var percentageLabelsForPreview: [String] { state.browser.visible.map { Self.usedPercentage($0.lastObservedUsedPercent) } }
     init(state: QuotaCycleUIState, snapshot: QuotaCycleSnapshot, now: Date) {
         self.state = state; self.snapshot = snapshot; self.now = now; super.init(frame: .zero)
@@ -256,7 +263,7 @@ final class QuotaCycleChart: NSView {
             item.setAccessibilityFrame(window.convertToScreen(frameInWindow))
             item.setAccessibilityParent(self)
             item.setAccessibilityRole(.button)
-            let full = QuotaCycleHistoryView.fullDescription(cycle, pending: snapshot.state.current?.id == cycle.id ? snapshot.state.pendingTransition : nil, now: now)
+            let full = QuotaCycleHistoryView.fullDescription(cycle, reason: snapshot.reason(for: cycle, now: now))
             item.setAccessibilityLabel((Self.isCurrent(cycle, snapshot: snapshot) ? "当前轮次，" : "") + full)
             item.onPress = { [weak self] in self?.state.browser.select(cycle.id); self?.state.hover = nil; self?.changed?() }
             return item
@@ -305,6 +312,14 @@ final class QuotaCycleChart: NSView {
             let percentageSize = percentage.size(withAttributes: percentageAttrs)
             percentage.draw(at: NSPoint(x: x + max(0, (width - percentageSize.width) / 2), y: 78),
                             withAttributes: percentageAttrs)
+            let reason = snapshot.reason(for: cycle, now: now)
+            let labelText = reason.columnLabel as NSString
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 9),
+                .foregroundColor: isCurrent ? PanelAccent.codex.color : NSColor.secondaryLabelColor
+            ]
+            let labelWidth = labelText.size(withAttributes: labelAttrs).width
+            labelText.draw(at: NSPoint(x: x + (width - labelWidth) / 2, y: 93), withAttributes: labelAttrs)
         }
     }
 }

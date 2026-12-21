@@ -116,6 +116,31 @@ enum TiboAlertRegression {
             receipt.audience == "部分账号" && receipt.link.hasSuffix("/review") && !receipt.resolves(forecast) &&
             source.evidence == .sourcePost && !source.confirmedByTibo && source.link.hasSuffix("/confirmation") &&
             source.resolves(forecast), "confirmation must link by announcement post, never just by time")
+        // 只有 Tibo 确认的直接重置进入周期回顾。旧收件箱、重启和预告状态独立。
+        let postDefaults = MemoryDefaults(suiteName: "QuotaPosts.\(UUID().uuidString)")!
+        let postCenter = TiboAlertCenter(defaults: postDefaults)
+        var tiboPost = post
+        tiboPost["author"] = "thsottiaux"
+        var officialFeed = feed[2]
+        officialFeed["posts"] = [tiboPost, original]
+        guard let official = Fetcher.parseTiboResets(["events": [officialFeed]]).events?.first,
+              let published = official.occurredAt, official.confirmedByTibo
+        else { throw Failure(description: "Tibo confirmation time") }
+        var cardsOnly = official
+        cardsOnly.type = "reset_credit"
+        postCenter.ingest([cardsOnly, receipt, source, forecast], now: checked)
+        try expect(postCenter.confirmedResetPosts.isEmpty, "excluded receipt, credit, other author and announcement")
+        postCenter.ingest([official], now: published - 1)
+        try expect(postCenter.confirmedResetPosts.isEmpty, "future confirmation")
+        postCenter.ingest([official, receipt], now: checked)
+        postCenter.ingest([official], now: checked)
+        let persistedPosts = TiboAlertCenter(defaults: postDefaults)
+        persistedPosts.ingest([], now: checked + 60)
+        try expect(persistedPosts.confirmedResetPosts == [published], "deduplicated public evidence after restart")
+        var cancelled = official
+        cancelled.status = "cancelled"
+        persistedPosts.ingest([cancelled], now: checked + 120)
+        try expect(persistedPosts.confirmedResetPosts.isEmpty, "withdrawn public evidence")
         let store = MemoryDefaults(suiteName: "TiboEvidence.\(UUID().uuidString)")!
         let mixed = TiboAlertCenter(defaults: store)
         mixed.ingest([forecast], now: now)

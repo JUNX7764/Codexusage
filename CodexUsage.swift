@@ -6635,7 +6635,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 return false
             }
         }
-        let expectedHistoryHeight: CGFloat = model.quotaHistory.isEmpty ? 65 : 178
+        let expectedHistoryHeight: CGFloat = model.quotaHistory.isEmpty ? 65 : 46 + QuotaCycleHistoryView.expandedHeight
         if quotaHistoryExpanded, let height = historyCardHeight, abs(height - expectedHistoryHeight) > 0.01 {
             print("CODEX_CARD_LAYOUT quota height=\(height) expected=\(expectedHistoryHeight)"); return false
         }
@@ -10224,6 +10224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       let owner = QuotaCycleCoordinator.accountKey(self.accountIdentity) else { return [] }
                 return self.accountWindowOwners.windows(for: owner, current: window, now: quotaNow)
             }
+        var history = quotaHistorySnapshot
+        history.confirmedResetPosts = panelController.tiboAlerts.confirmedResetPosts
         let codexPeriods = [today.local, usage.tokens7d, usage.tokens30d]
         let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
         let model = UsagePanelModel(
@@ -10239,7 +10241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             responseSection: responseSection,
             cacheSection: cacheSection,
             official: usage.official, officialError: usage.officialError,
-            quotaHistory: quotaHistorySnapshot,
+            quotaHistory: history,
             quotaHistoryAvailable: (visualPreview && !CommandLine.arguments.contains("--visual-preview-quota-history-unstable")) || QuotaCycleCoordinator.accountKey(accountIdentity) != nil,
             otherWindowOnly: showsOnlyOtherWindow,
             accountEstimate: accountEstimate,

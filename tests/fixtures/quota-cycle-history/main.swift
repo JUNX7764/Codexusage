@@ -445,6 +445,10 @@ case "recoveredRecords":
     let snapshot = QuotaCycleSnapshot(state: legacy, isLoading: false, isSaved: true)
     let rows = snapshot.records
     check(rows.map(\.lastObservedUsedPercent) == [25, 93, 8] && rows.map(\.end) == [.gap, .gap, nil], "recover both missing cycles")
+    var withPost = snapshot
+    withPost.confirmedResetPosts = [t + 40000]
+    check(rows.map { withPost.reason(for: $0, now: t + 60010) } == [.early, .possibleOfficial(t + 40000), .running],
+          "recovered cycles use only their own reset interval")
     check(rows.flatMap(\.evidence) == samples && snapshot.state == legacy, "preserve storage evidence")
     check(rows[0].boundaryLower == samples[1].observedAt && rows[0].boundaryUpper == samples[2].observedAt &&
           rows[1].firstObservedAt == samples[2].observedAt && rows[2].firstObservedAt == samples[5].observedAt &&
@@ -466,6 +470,49 @@ case "recoveredRecords":
                  [sample(100, 0, 614800), sample(120, 1, 614800)]] {
         check(display(merged([sample(0, 25)] + pair)).count == 1, "weak or contradictory evidence must not split")
     }
+case "cycleReasons":
+    func reason(_ history: QuotaCycleState, _ posts: [Double], now: Double = 910000) -> QuotaCycleSnapshot.Reason {
+        var snapshot = QuotaCycleSnapshot(state: history, isLoading: false, isSaved: true)
+        snapshot.confirmedResetPosts = posts.map { t + $0 }
+        return snapshot.reason(for: snapshot.records[0], now: t + now)
+    }
+    for point in [sample(0, 93), sample(40000, 0, 644800), sample(40020, 0, 644800)] {
+        reducer.ingest(point, into: &state)
+    }
+    check(reason(state, []) == .early, "early reset survives missing observations")
+    check(reason(state, [20000]) == .possibleOfficial(t + 20000), "public post inside an early reset interval")
+    check(reason(state, [0, 40001]) == .early && reason(state, [40000]) == .possibleOfficial(t + 40000),
+          "match only after last old and through first new sample")
+    check(reason(state, [20000], now: 10000) == .early, "ignore future posts")
+    var other = state
+    other.closed[0].end = .natural
+    check(reason(other, [20000]) == .natural, "natural expiry takes priority")
+    other.closed[0].end = .redeemed
+    check(reason(other, [20000]) == .redeemed, "redemption takes priority")
+    other.closed[0].end = .unconfirmed
+    check(reason(other, [20000]) == .planChange, "plan change takes priority")
+    other = state
+    other.closed[0].expectedResetAt = t + 39000
+    check(reason(other, [20000]) == .unknown, "gap across deadline cannot establish an early reset")
+    other = state
+    other.closed[0].lastObservedUsedPercent = 0
+    check(reason(other, [20000]) == .unknown, "no personal usage drop")
+    other = state
+    other.redemptions = [QuotaRedemptionEvidence(operationHash: "op", originalRequestedAt: t + 4900,
+        responseAt: t + 5000, status: .reset, baselineCycleID: state.closed[0].id)]
+    check(reason(other, [20000]) == .early, "conflicting card evidence prevents public attribution")
+    other = QuotaCycleState()
+    for point in [sample(0, 93), sample(90000, 0, 694800), sample(90020, 0, 694800)] {
+        reducer.ingest(point, into: &other)
+    }
+    check(reason(other, [500]) == .early, "no public attribution across a gap over 24h")
+    var current = QuotaCycleSnapshot(state: state, isLoading: false, isSaved: true)
+    current.confirmedResetPosts = [t + 20000]
+    check(current.reason(for: state.current!, now: t + 40040) == .running &&
+          current.reason(for: state.current!, now: t + 644800) == .expired, "live and expired current cycle")
+    reducer.ingest(sample(80000, 0, 684800), into: &state)
+    let pending = QuotaCycleSnapshot(state: state, isLoading: false, isSaved: true)
+    check(pending.reason(for: state.current!, now: t + 80010) == .pending, "pending is not running")
 case "gapWithUsage":
     // 非零用量周期经缺口关闭仍正常入史：零用量丢弃规则不误伤有实际用量的窗口。
     reducer.ingest(sample(0, 40), into: &state)

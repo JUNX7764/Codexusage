@@ -471,18 +471,38 @@ enum CodexOfflineRegression {
             try expect(unsavedView.previewText.contains("历史未保存"), "history save failure was not exposed")
             let compactView = QuotaCycleHistoryView(snapshot: fixtureSnapshot, available: true, state: previewState)
             let selectedCycle = fixtureSnapshot.state.current!
-            try expect(compactView.previewText == QuotaCycleHistoryView.detail(selectedCycle, pending: nil).0 &&
-                       !compactView.previewText.contains("最后观测"), "history should show only its first detail line")
+            try expect(compactView.previewText.isEmpty && compactView.previewTooltip.isEmpty,
+                       "history should not show a detail row or an idle tooltip")
+            previewState.hover = selectedCycle.id
+            compactView.update(snapshot: fixtureSnapshot, now: QuotaCyclePreviewFixture.now)
             try expect(compactView.previewTooltip.contains("最后观测") && compactView.previewTooltip.contains("已用"),
                        "compact history lost complete hover details")
+            previewState.hover = nil
             try expect(QuotaCycleChart.usedPercentage(81) == "81%" &&
                        QuotaCycleChart.usedPercentage(0) == "0%" &&
                        QuotaCycleChart.usedPercentage(99.6) == "99.6%" &&
                        QuotaCycleChart.usedPercentage(100) == "100%", "cycle percentage labels incorrect")
-            compactView.setFrameSize(NSSize(width: 282, height: 132))
+            compactView.setFrameSize(NSSize(width: 282, height: QuotaCycleHistoryView.expandedHeight))
             compactView.layoutSubtreeIfNeeded()
             try expect(compactView.previewPercentageLabels.count == 6 && compactView.previewLayoutFits,
-                       "compact percentage row or single detail line does not fit")
+                       "percentage and reason rows do not fit")
+            compactView.update(snapshot: fixtureSnapshot, now: QuotaCyclePreviewFixture.now)
+            try expect(compactView.previewReasonLabels == ["提前重置", "原因未知", "额度变更", "正常到期", "重置卡", "进行中"],
+                       "six history columns should have independent visible reasons")
+            var publicMatch = fixtureSnapshot
+            let early = publicMatch.records[7]
+            publicMatch.confirmedResetPosts = [early.boundaryLower! + 30]
+            previewState.hover = early.id
+            compactView.update(snapshot: publicMatch, now: QuotaCyclePreviewFixture.now)
+            try expect(compactView.previewReasonLabels.first == "疑似官方" &&
+                       compactView.previewTooltip.contains("疑似官方重置") && compactView.previewTooltip.contains("Tibo") &&
+                       compactView.previewTooltip.contains("无法确认是否覆盖本账号"), "post match must remain a hint")
+            compactView.update(snapshot: fixtureSnapshot, now: QuotaCyclePreviewFixture.now)
+            try expect(compactView.previewReasonLabels.first == "提前重置" && !compactView.previewTooltip.contains("Tibo"),
+                       "retracted evidence must update an open view")
+            previewState.hover = nil
+            compactView.update(snapshot: fixtureSnapshot, now: QuotaCyclePreviewFixture.now)
+            try expect(compactView.previewTooltip.isEmpty && compactView.previewText.isEmpty, "hover text remained on exit")
             let emptyState = QuotaCycleUIState()
             let loadingView = QuotaCycleHistoryView(snapshot: QuotaCycleSnapshot(state: QuotaCycleState(), isLoading: true, isSaved: true), available: true, state: emptyState)
             try expect(loadingView.previewText.contains("正在读取历史"), "history loading state missing")
@@ -494,36 +514,37 @@ enum CodexOfflineRegression {
                        "empty history should show a single status line")
             emptyState.browser.update([selectedCycle])
             history.update(snapshot: fixtureSnapshot, now: now)
-            try expect(history.fittingSize.height == 132 && history.previewPercentageLabels.count == 1,
+            try expect(history.fittingSize.height == QuotaCycleHistoryView.expandedHeight && history.previewPercentageLabels.count == 1,
                        "first observation failed to restore history chart height")
             let waiting = fixtureSnapshot.state.current!
-            let waitingDetail = QuotaCycleHistoryView.detail(waiting, pending: nil, now: waiting.expectedResetAt.addingTimeInterval(1))
-            try expect(waitingDetail.0.contains("等待重置确认"), "expired reset was shown as active")
+            func cycleHelp(_ cycle: QuotaCycleRecord, at time: Date) -> String {
+                QuotaCycleHistoryView.fullDescription(cycle, reason: fixtureSnapshot.reason(for: cycle, now: time))
+            }
+            try expect(cycleHelp(waiting, at: waiting.expectedResetAt + 1).contains("等待重置确认"),
+                       "expired reset was shown as active")
+            let currentText = cycleHelp(waiting, at: waiting.firstObservedAt)
+            try expect(currentText.contains("至今") && currentText.contains(QuotaCycleHistoryView.date(waiting.expectedResetAt)),
+                       "current cycle did not show expected end")
             let redeemedFixture = fixtureSnapshot.state.closed.first { $0.end == .redeemed }!
-            let redeemedText = QuotaCycleHistoryView.detail(redeemedFixture, pending: nil, now: now)
-            let endLabel = QuotaCycleHistoryView.date(redeemedFixture.boundaryUpper!, format: "MM/dd")
-            try expect(redeemedText.0.contains(endLabel) && redeemedText.0.contains("主动用卡") && redeemedText.0.contains("–"),
-                       "historical cycle did not show start and ending boundary")
-            let currentText = QuotaCycleHistoryView.detail(waiting, pending: nil, now: waiting.firstObservedAt)
-            try expect(currentText.0.contains("至今") && currentText.0.contains(QuotaCycleHistoryView.date(waiting.expectedResetAt, format: "MM/dd")),
-                       "current cycle did not show start and expected end")
-            let fullDetail = QuotaCycleHistoryView.fullDescription(redeemedFixture, pending: nil, now: now)
+            let fullDetail = cycleHelp(redeemedFixture, at: now)
             let preciseFormat = "yyyy/MM/dd HH:mm"
-            try expect(fullDetail.contains(QuotaCycleHistoryView.date(redeemedFixture.boundaryLower!, format: preciseFormat)) &&
+            try expect(fullDetail.contains("主动用卡") &&
+                       fullDetail.contains(QuotaCycleHistoryView.date(redeemedFixture.firstObservedAt, format: preciseFormat)) &&
+                       fullDetail.contains(QuotaCycleHistoryView.date(redeemedFixture.boundaryLower!, format: preciseFormat)) &&
                        fullDetail.contains(QuotaCycleHistoryView.date(redeemedFixture.boundaryUpper!, format: preciseFormat)),
-                       "cycle tooltip and accessibility omitted boundary interval")
+                       "cycle tooltip and accessibility omitted redemption or boundary interval")
             try expect(QuotaCycleChart.isCurrent(waiting, snapshot: fixtureSnapshot) &&
                        !QuotaCycleChart.isCurrent(redeemedFixture, snapshot: fixtureSnapshot),
                        "current marker was tied to selection instead of current cycle")
             var wideBoundary = redeemedFixture
             wideBoundary.boundaryUpper = wideBoundary.boundaryLower!.addingTimeInterval(2 * 86400)
-            let wideText = QuotaCycleHistoryView.detail(wideBoundary, pending: nil, now: now)
-            try expect(wideText.0.contains(QuotaCycleHistoryView.date(wideBoundary.boundaryLower!, format: "MM/dd")) &&
-                       wideText.0.contains(QuotaCycleHistoryView.date(wideBoundary.boundaryUpper!, format: "MM/dd")) &&
-                       wideText.0.contains("间"), "multi-day boundary falsely collapsed to a point")
+            let wideText = cycleHelp(wideBoundary, at: now)
+            try expect(wideText.contains(QuotaCycleHistoryView.date(wideBoundary.boundaryLower!, format: "MM/dd")) &&
+                       wideText.contains(QuotaCycleHistoryView.date(wideBoundary.boundaryUpper!, format: "MM/dd")) &&
+                       wideText.contains("间"), "multi-day boundary falsely collapsed to a point")
             let planChange = fixtureSnapshot.state.closed.first { $0.end == .unconfirmed }!
-            let planDetail = QuotaCycleHistoryView.detail(planChange, pending: nil)
-            try expect(planDetail.0.contains("套餐/额度变更") && !planDetail.1.contains("到期未用"), "plan change mislabeled as waste")
+            let planDetail = cycleHelp(planChange, at: now)
+            try expect(planDetail.contains("套餐/额度变更") && !planDetail.contains("到期未用"), "plan change mislabeled as waste")
             var historyFixture = QuotaData()
             historyFixture.sevenDay = QuotaWindow(usedPercent: 35, reset: now.addingTimeInterval(1000))
             try expect(QuotaHistoryAdapter.observation(historyFixture, requestStartedAt: now, observedAt: now) != nil,
