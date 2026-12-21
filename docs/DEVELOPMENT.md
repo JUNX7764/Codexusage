@@ -50,6 +50,9 @@ app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-ember-domains --visual-preview-narrow
 "$app" --visual-preview-ember-sample --visual-preview-ember-domains --visual-preview-hover-test
 "$app" --visual-preview-ember --visual-preview-card-settings-test
+# 暖光页头的升级按钮和进度固定在标题下方。覆盖滚动、取消确认、下载转安装及失败后恢复入口。
+"$app" --visual-preview-ember-sample --visual-preview-update --visual-preview-confirm-test
+"$app" --visual-preview-ember --visual-preview-tibo-multi --visual-preview-update --visual-preview-confirm-test --visual-preview-dark --visual-preview-narrow
 "$app" --visual-preview-ember --visual-preview-account-switcher-test
 "$app" --visual-preview-ember --visual-preview-tibo-multi-test
 "$app" --visual-preview-ember --visual-preview-tibo-flow-test

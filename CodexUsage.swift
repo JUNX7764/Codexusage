@@ -3830,6 +3830,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         quotaHistoryUI.browser.update(model.quotaHistory.state.closed + (model.quotaHistory.state.current.map { [$0] } ?? []))
         // 阅读版本说明期间保留滚动位置；数据更新仍写入模型，关闭说明后刷新显示。
         if isOpen && (showingCardSettings || updateConfirmation != nil) {
+            if usesEmber, updateConfirmation == nil,
+               renderedUpdateProgressActive != UpdateProgressController.shared.isActive ||
+               !UsagePanelModel.sameMenuItem(previous?.updateItem, model.updateItem) {
+                refreshPanelLayout()
+                return
+            }
             let visible = presentation(model)
             if renderedModel?.email != visible.email || previous?.plan != model.plan ||
                previous?.refreshInFlight != model.refreshInFlight || previous?.email != model.email ||
@@ -4013,19 +4019,24 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             headerLine.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: edge),
             headerLine.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -edge)
         ])
-        if let alert = model.tiboBanner, !showingCardSettings, updateConfirmation == nil {
-            let banner = TiboBanner(alert: alert, center: tiboAlerts)
-            if usesEmber { banner.appearance = NSAppearance(named: .darkAqua) }
-            headerContainer.addSubview(banner)
+        // 暖光标题栏下方固定更新入口和进度。重置提醒排在其后，二者都不随明细滚动。
+        var lastHeaderRow: NSView = headerLine
+        func appendHeaderRow(_ row: NSView) {
+            if usesEmber { row.appearance = NSAppearance(named: .darkAqua) }
+            headerContainer.addSubview(row)
             NSLayoutConstraint.activate([
-                banner.topAnchor.constraint(equalTo: headerLine.bottomAnchor, constant: 8),
-                banner.leadingAnchor.constraint(equalTo: headerLine.leadingAnchor),
-                banner.trailingAnchor.constraint(equalTo: headerLine.trailingAnchor),
-                banner.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: usesEmber ? -7 : 0)
+                row.topAnchor.constraint(equalTo: lastHeaderRow.bottomAnchor, constant: 8),
+                row.leadingAnchor.constraint(equalTo: headerLine.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: headerLine.trailingAnchor)
             ])
-        } else {
-            headerLine.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor).isActive = true
+            lastHeaderRow = row
         }
+        if usesEmber, let update = makeUpdateRow(model) { appendHeaderRow(update) }
+        if let alert = model.tiboBanner, !showingCardSettings, updateConfirmation == nil {
+            appendHeaderRow(TiboBanner(alert: alert, center: tiboAlerts))
+        }
+        let bottomGap: CGFloat = usesEmber && lastHeaderRow !== headerLine ? 7 : 0
+        lastHeaderRow.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -bottomGap).isActive = true
 
         let footerLine = PanelUI.separator()
         let footer = PanelFooterView(model: model, updateMessage: updateMessage, target: self,
@@ -4084,6 +4095,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         buildWithStyle { buildContent() }
     }
 
+    private func makeUpdateRow(_ model: UsagePanelModel) -> NSView? {
+        guard updateConfirmation == nil else { return nil }
+        if UpdateProgressController.shared.isActive {
+            let row = UpdateProgressRowView()
+            row.onHeightMayChange = { [weak self] in
+                guard let self, self.isOpen, let button = self.anchorButton, let window = button.window else { return }
+                self.layoutPanel(anchoredTo: button, buttonWindow: window)
+            }
+            return row
+        }
+        guard let item = model.updateItem else { return nil }
+        let button = makeActionButton(item, .prominent)
+        button.identifier = .init("CodexRole.update")
+        button.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        return button
+    }
+
     private func buildContent() {
         guard let raw = model else { return }
         let model = presentation(raw)
@@ -4125,29 +4153,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             stack.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
-        // 暖光版的页头与额度连成一个区域，更新和失败提示紧跟额度，避免在深色区中间插入白条。
+        // 暖光页头与额度连成一个区域，失败提示紧跟额度。
         if quotaFirst {
             let quota = makeQuotaCard(model)
             addContentRow(quota)
             renderedCards[.quota] = quota
         }
-        // 更新进行中：原按钮位置换成进度行（重开面板也在此恢复）；空闲时才显示更新按钮
-        if UpdateProgressController.shared.isActive {
-            let progressRow = UpdateProgressRowView()
-            progressRow.onHeightMayChange = { [weak self] in
-                guard let self = self, self.isOpen,
-                      let button = self.anchorButton, let window = button.window else { return }
-                self.layoutPanel(anchoredTo: button, buttonWindow: window)
-            }
-            addContentRow(progressRow)
-        } else if let confirmation = updateConfirmation {
+        if let confirmation = updateConfirmation {
             addContentRow(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes))
             stack.needsLayout = true
             return
-        } else if let update = model.updateItem {
-            let button = makeActionButton(update, .prominent)
-            button.heightAnchor.constraint(equalToConstant: 30).isActive = true
-            addContentRow(button)
+        } else if !usesEmber, let update = makeUpdateRow(model) {
+            addContentRow(update)
         }
         if showingCardSettings {
             addContentRow(makeCardSettingsSection())
@@ -5319,7 +5336,56 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return true
     }
 
+    /// 使用演示更新入口及进度通知，验证滚动、安装提示增高和返回更新按钮。全程不运行更新脚本。
+    private func verifyEmberUpdateForPreview(_ fixture: UsagePanelModel) -> Bool {
+        guard isPreviewMode, isOpen else { return false }
+        let controller = UpdateProgressController.shared
+        let oldHeight = previewMaxHeight
+        let oldDetails = emberDetails
+        defer {
+            controller.simulateForPreview(phase: .idle, fraction: 0)
+            previewMaxHeight = oldHeight
+            emberDetails = oldDetails
+            refreshPanelLayout()
+        }
+        func rows() -> [NSView] {
+            descendants(panelContentView).filter { $0 is UpdateProgressRowView || $0.identifier?.rawValue == "CodexRole.update" }
+        }
+        func pinned(_ row: NSView) -> Bool {
+            panelContentView.layoutSubtreeIfNeeded()
+            let frame = row.convert(row.bounds, to: panelContentView)
+            guard rows().count == 1, row.superview === headerContainer,
+                  frame.minY >= scrollView.frame.maxY, frame.maxY <= headerContainer.frame.maxY,
+                  scrollToEndForPreview() else { return false }
+            return row.convert(row.bounds, to: panelContentView) == frame
+        }
+        previewMaxHeight = 460
+        emberDetails = true
+        refreshPanelLayout()
+        guard let button = rows().first as? PanelActionButton, pinned(button),
+              let item = button.menuItem, let action = item.action,
+              NSApp.sendAction(action, to: item.target, from: item),
+              updateConfirmation != nil, rows().isEmpty else { return false }
+        cancelUpdateConfirmation()
+        controller.simulateForPreview(phase: .downloading, fraction: 62)
+        update(model: fixture)
+        guard let progress = rows().first as? UpdateProgressRowView, pinned(progress),
+              descendants(progress).contains(where: { ($0 as? NSProgressIndicator)?.doubleValue == 62 }) else { return false }
+        let height = headerContainer.frame.height
+        controller.simulateForPreview(phase: .installing, fraction: 100)
+        NotificationCenter.default.post(name: UpdateProgressController.didChangeNotification, object: controller)
+        guard pinned(progress), headerContainer.frame.height > height else { return false }
+        controller.simulateForPreview(phase: .failed, fraction: 0)
+        update(model: fixture)
+        guard let retry = rows().first as? PanelActionButton, pinned(retry) else { return false }
+        return true
+    }
+
     func verifyConfirmationForPreview() -> Bool {
+        if usesEmber, let model, model.updateItem != nil, !verifyEmberUpdateForPreview(model) {
+            print("Ember update header regression failed")
+            return false
+        }
         var calls: [String] = []
         onConfirmUpdate = { tag, _ in calls.append(tag) }
         showUpdateConfirmation(tag: "v99.0.0", notes: "测试说明")
