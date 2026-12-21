@@ -63,6 +63,21 @@ case "cardDisclosure":
     let suiteName = "card-disclosure-\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suiteName)!
     defer { store.removePersistentDomain(forName: suiteName) }
+    func savedDesign() -> PanelDesign { PanelDesign.parse(store.string(forKey: PanelDesign.defaultsKey)) }
+    check(savedDesign() == .ember, "new installs start in Ember")
+    let folded = Data(#"{"order":["tools","quota","tokens","daily"],"collapsed":["tokens"]}"#.utf8)
+    store.set(folded, forKey: PanelCardLayout.defaultsKey)
+    let upgraded = PanelCardLayout.load(store: store)
+    check(savedDesign() == .ember && upgraded.visibleOrder(for: savedDesign(), summary: true) == [.quota, .tokens, .resetCards],
+          "upgrades with a folded local card start with the complete summary")
+    for style in [PanelDesign.classic, .ember] {
+        store.set(style.rawValue, forKey: PanelDesign.defaultsKey)
+        check(savedDesign() == style, "explicit design survives restart")
+        check(upgraded.visibleOrder(for: style, summary: false).first == .tools && !upgraded.isExpanded(.tokens),
+              "summary preserves custom order and folded details")
+    }
+    check(store.data(forKey: PanelCardLayout.defaultsKey) == folded, "changing design must not rewrite legacy layout")
+    store.removeObject(forKey: PanelCardLayout.defaultsKey)
     var layout = PanelCardLayout.load(store: store)
     check(layout.collapsed == [.tools, .response, .cache], "default details collapsed")
     check(layout.visibleOrder == PanelCardID.allCases, "disclosure must not hide cards")
@@ -83,6 +98,8 @@ case "cardDisclosure":
               "merging must retain the local card position and other card ordering")
         check(migrated.isVisible(.tokens) == (hidden.count < 2) && !migrated.isVisible(.response),
               "only hiding both old cards should hide the merged card")
+        check(migrated.visibleOrder(for: .ember, summary: true) == [.quota, .tokens, .resetCards],
+              "legacy visibility and custom order never remove or move the summary chart")
         check(migrated.collapsed == [.tools], "local disclosure takes precedence over trend disclosure")
         let saved = migrated.encoded()!
         check(!String(decoding: saved, as: UTF8.self).contains("daily") && PanelCardLayout.decoded(from: saved) == migrated,

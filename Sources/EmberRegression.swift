@@ -6,7 +6,8 @@ enum EmberRegression {
         func check(_ condition: Bool, _ message: String) throws {
             if !condition { throw CodexOfflineRegression.Failure(description: "Ember: " + message) }
         }
-        try check(PanelDesign.parse("ember") == .ember && PanelDesign.parse(nil) == .classic &&
+        try check(PanelDesign.parse(nil) == .ember && PanelDesign.parse("classic") == .classic &&
+                  PanelDesign.parse("ember") == .ember &&
                   PanelDesign.parse("unknown") == .classic, "style fallback")
         var layout = PanelCardLayout.default
         let summary: [PanelCardID] = [.quota, .tokens, .resetCards]
@@ -15,10 +16,14 @@ enum EmberRegression {
                   layout.order(for: .ember).starts(with: summary) && layout.useEmberHistoryDefault, "default projection")
         layout.setExpanded(false, for: .tokens)
         layout.setVisible(false, for: .resetCards)
-        try check(layout.visibleOrder(for: .ember, summary: true) == [.quota], "hidden or collapsed section revived")
+        try check(layout.visibleOrder(for: .ember, summary: true) == [.quota, .tokens] &&
+                  !layout.isExpanded(.tokens), "summary inherited disclosure or revived hidden reset cards")
         layout.setVisible(false, for: .quota)
-        try check(layout.visibleOrder(for: .ember, summary: true) == layout.visibleOrder(for: .ember, summary: false),
-                  "hidden quota made details inaccessible")
+        layout.setVisible(false, for: .tokens)
+        try check(layout.visibleOrder(for: .ember, summary: true) == [.quota, .tokens] &&
+                  layout.visibleOrder(for: .ember, summary: false) == layout.visibleOrder &&
+                  layout.visibleOrder(for: .classic, summary: false) == layout.visibleOrder,
+                  "summary visibility leaked into details or classic")
         layout.setExpanded(true, for: .quotaHistory)
         layout.move(.tokens, direction: .down, design: .ember)
         layout.move(.tokens, direction: .down, design: .ember)
@@ -28,6 +33,12 @@ enum EmberRegression {
         let legacy = PanelCardLayout.decoded(from: old)
         try check(legacy?.order(for: .ember).first == .tools && legacy?.isVisible(.response) == false &&
                   legacy?.useEmberHistoryDefault == false, "legacy order or expansion lost")
+        let oldHidden = Data(#"{"order":["tools","daily","tokens","quota"],"hidden":["daily","tokens"],"collapsed":["tokens"]}"#.utf8)
+        let migrated = PanelCardLayout.decoded(from: oldHidden)
+        try check(migrated?.visibleOrder(for: .ember, summary: true) == summary &&
+                  migrated?.isExpanded(.tokens) == false && migrated?.isVisible(.tokens) == false &&
+                  migrated?.visibleOrder(for: .ember, summary: false).first == .tools,
+                  "legacy layout changed summary or lost detail preferences")
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var window = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "—", remaining: 0, notices: [],
@@ -236,6 +247,20 @@ enum EmberRegression {
               button("CodexRole.footer.version") != nil, panel.panelLayout == layout,
               select(.ember), button(details) != nil, views(EmberHeader.self).count == 1,
               panel.panelLayout == layout else { return fail("style menu round trip") }
+        guard click(details), let fold = views(NSButton.self).first(where: {
+            $0.accessibilityLabel() == "收起本机用量"
+        }) else { return fail("local usage disclosure") }
+        fold.performClick(nil)
+        guard views(DailyUsageChart.self).isEmpty, click(details), views(DailyUsageChart.self).count == 1,
+              panel.selectUsageScopeForPreview(account: true), panel.dailyReadingForPreview != local,
+              panel.selectUsageScopeForPreview(account: false), panel.dailyReadingForPreview == local,
+              select(.classic), views(DailyUsageChart.self).isEmpty, select(.ember),
+              views(DailyUsageChart.self).count == 1, !panel.panelLayout.isExpanded(.tokens),
+              click(details), views(DailyUsageChart.self).isEmpty,
+              let unfold = views(NSButton.self).first(where: { $0.accessibilityLabel() == "展开本机用量" })
+        else { return fail("folded details hid the summary trend or lost disclosure") }
+        unfold.performClick(nil)
+        guard click(details), panel.panelLayout == layout else { return fail("restore usage disclosure") }
         return true
     }
 }

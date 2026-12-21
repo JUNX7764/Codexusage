@@ -1,7 +1,7 @@
 # CodexUsage 开发说明
 
 > **当前工程事实源**。构建、测试、发布或权限行为发生变化时，应在同一个提交中更新本文。
-> 暖光面板与构建流程于 2026-12-19 核对。
+> 暖光面板与构建流程于 2026-12-21 核对。
 
 ## 文档入口与效力
 
@@ -44,6 +44,8 @@ open ./CodexUsage-Ember.app
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+"$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-daily-collapsed
+"$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-details
 # 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏下长短标题居中、匿名悬停和账号切换
 "$app" --visual-preview-ember-test --visual-preview-ember-domains --visual-preview-narrow
 "$app" --visual-preview-ember-sample --visual-preview-ember-domains --visual-preview-hover-test
@@ -191,7 +193,9 @@ bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 
 额度周期历史只消费现有 7d 请求中本次有效的数据，以稳定账户身份派生哈希分区；缺少稳定身份时不落盘。首次周期开始时间是推算，提前重置来源未确认，跨观测缺口不补造轮次；窗口变化须下一样本确认，缺口确认关闭的全程零用量窗口不入史、以锚定样本重启。待核对请求从 `pendingResetRedemptionV1` 迁移到按账号隔离的 `pendingResetRedemptionsV2`。网络请求前先保存操作标识，明确结果先写回待处理记录，周期历史确认保存后才清除。恢复已确认结果仅写历史。重置卡 `already_redeemed` 仅确认原请求，单独出现时即使携带原请求时间也不独立生成边界；已有同操作的 `reset` 证据不会被覆盖。无记录时仅显示状态说明，首条记录到达后恢复完整图表。面板内每屏显示 6 轮，初始浏览最近 12 轮，可继续加载更早轮次；预览不创建真实历史仓库。
 
-八张卡片的显隐与纵向顺序、五张可折叠卡片的开合状态共用本机偏好 `panelCardLayoutV1`。旧布局的账号趋势卡并入本机用量，以本机卡的位置和折叠偏好为准，只有两卡都隐藏时才继续隐藏。旧布局缺少 `collapsed` 时保留原有显隐与排序，默认收起工具明细、模型响应和缓存命中。空数组表示全部展开。「隐藏」不同于折叠，隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归使用默认布局基线，不读取也不写入生产偏好（截图可用 `--visual-preview-hide-cards=` 注入）。
+正式启动时，未保存 `panel.design.v1` 的用户默认进入暖光概览。已保存的经典或暖光选择继续生效，未知字符串回退经典。暖光概览固定显示剩余额度、今日用量和近 30 天趋势，重置卡沿用显隐选择。切换样式和查看概览都不会改写明细布局。
+
+经典版和暖光明细共用本机偏好 `panelCardLayoutV1`，记录八张卡片的显隐与纵向顺序、五张可折叠卡片的开合状态。旧布局的账号趋势卡并入本机用量，以本机卡的位置和折叠偏好为准，只有两卡都隐藏时才继续隐藏。旧布局缺少 `collapsed` 时保留原有显隐与排序，默认收起工具明细、模型响应和缓存命中。空数组表示全部展开。隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归不读写生产偏好，普通预览仍以经典版为基线，暖光预览使用 `--visual-preview-ember`。
 
 悬停显示状态面板默认开启：驻留 0.2s 自动打开、离开图标+面板组 0.30s 延迟收起、图标-面板间 8pt 桥区计入保持区、边界判定含 maxX/maxY；悬停打开的面板首次点击（含面板内点击）转固定常开（pin），普通常开点击关闭。开关在面板 ⚙ 设置菜单（「悬停自动展开」），切换即时生效；生产写偏好 `panel.hoverOpen.enabled`，预览不读生产偏好也不落盘（基线默认开，开关只翻运行时状态）。悬停打开与点击打开共用 `AppDelegate.openPanel(byHover:)` 的「打开即最新」全路径；面板关闭时 `popoverDidClose` 幂等复位呈现标记并丢弃未决 hover 转换。
 

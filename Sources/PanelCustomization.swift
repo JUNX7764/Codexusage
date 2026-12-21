@@ -1,11 +1,14 @@
 import AppKit
 
-/// 布局风格与背景材质独立保存。旧版本和未知值始终回到经典。
+/// 无样式记录时使用暖光。保留显式选择，遇到无法识别的旧值仍回退经典。
 enum PanelDesign: String, CaseIterable {
     case classic, ember
     static let defaultsKey = "panel.design.v1"
     var title: String { self == .ember ? "暖光 · 探索版" : "经典" }
-    static func parse(_ raw: String?) -> Self { raw.flatMap(Self.init(rawValue:)) ?? .classic }
+    static func parse(_ raw: String?) -> Self {
+        guard let raw else { return .ember }
+        return Self(rawValue: raw) ?? .classic
+    }
 }
 
 // 卡片顺序、显隐和折叠状态共用稳定 ID。隐藏和折叠均不影响数据刷新。
@@ -69,8 +72,9 @@ struct PanelCardLayout: Equatable {
     var visibleOrder: [PanelCardID] { order.filter { !hidden.contains($0) } }
 
     func visibleOrder(for design: PanelDesign, summary: Bool) -> [PanelCardID] {
-        if design == .ember && summary && isVisible(.quota) {
-            return [.quota, .tokens, .resetCards].filter { isVisible($0) && isExpanded($0) }
+        if design == .ember && summary {
+            // 概览的额度和趋势固定展示，明细和经典版仍读取用户原有布局。
+            return isVisible(.resetCards) ? [.quota, .tokens, .resetCards] : [.quota, .tokens]
         }
         return order(for: design).filter(isVisible)
     }
@@ -327,7 +331,9 @@ final class PanelCardSettingsView: NSView {
         title.font = .systemFont(ofSize: 12, weight: .semibold)
         Self.pinFullWidth(title, to: root)
 
-        let hint = NSTextField(wrappingLabelWithString: "拖动调整顺序。改动自动保存，隐藏后仍会更新。")
+        let hint = NSTextField(wrappingLabelWithString: design == .ember
+            ? "拖动排序，自动保存。概览固定显示额度和用量趋势。"
+            : "拖动调整顺序。改动自动保存，隐藏后仍会更新。")
         hint.font = .systemFont(ofSize: 10)
         hint.textColor = .secondaryLabelColor
         PanelCardSettingsView.pinFullWidth(hint, to: root)

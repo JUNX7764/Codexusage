@@ -32,7 +32,7 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `UsageAttribution`、`LocalUsageTrend` | 按唯一路径归属汇总本机用量，同一轮本地扫描提供周期表和逐日图表 |
 | `AccountUsageScanner`、`AccountWindowOwners`、`AccountTodayEstimate` | 为二级账号趋势匹配可确认的当日本机记录，不改动设备统计 |
 | `PanelCardView` / `PanelComparisonStack` 等卡片组件 | 经典卡片和暖光连续分区共用的原生容器、比较条与徽标 |
-| `PanelDesign` / `PanelCardLayout` | 面板样式使用 `panel.design.v1`，默认经典。明细投影复用已有布局，切换样式不会覆写卡片设置 |
+| `PanelDesign` / `PanelCardLayout` | 未保存 `panel.design.v1` 时默认暖光。概览固定显示剩余额度和用量趋势，重置卡沿用显隐设置。明细和经典版共用原有布局，切换样式不会覆写卡片设置 |
 | `EmberPanel` / `EmberQuota` / `EmberMark` | 页头、白色账号简称、额度和匀速差值。根据主窗口余量绘制 `Resources/QuotaMark.png` 的透明轮廓，不加载网页 |
 | `EmberDetails` | 复用本机和账号的图表与选日状态，给折叠的周期、工具和缓存分区绘制摘要。明细表始终使用本机口径 |
 | `TiboDisplay` 与相关模型 | AIHOT 重置动态的解析、排序和展示 |

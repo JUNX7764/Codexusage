@@ -3499,15 +3499,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var pinnedQuota: String?
     private var classicPosition: PanelReadingPosition?
     fileprivate var usesEmber: Bool { design == .ember }
-    private var showsEmberQuota: Bool {
-        usesEmber && panelLayout.isVisible(.quota) && !showingCardSettings && updateConfirmation == nil
+    private var showingEmberContent: Bool {
+        usesEmber && !showingCardSettings && updateConfirmation == nil
     }
-    fileprivate var canShowEmberSummary: Bool {
-        showsEmberQuota && panelLayout.order.contains { id in
+    fileprivate var showingEmberSummary: Bool { showingEmberContent && (!emberDetails || presentedByHover) }
+    private var showsEmberQuota: Bool {
+        showingEmberContent && (showingEmberSummary || panelLayout.isVisible(.quota))
+    }
+    fileprivate var canToggleEmberDetails: Bool {
+        // 隐藏全部明细时仍能看概览。在明细中隐藏最后一项时仍能返回。
+        guard showingEmberContent else { return false }
+        return !showingEmberSummary || panelLayout.order.contains { id in
             id != .quota && id != .resetCards && panelLayout.isVisible(id) && (id != .tibo || model?.tibo != nil)
         }
     }
-    fileprivate var showingEmberSummary: Bool { canShowEmberSummary && (!emberDetails || presentedByHover) }
     private var visibleCardIDs: [PanelCardID] {
         let summary = showingEmberSummary
         var ids = panelLayout.visibleOrder(for: design, summary: summary)
@@ -3527,7 +3532,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     lazy var tiboAlerts = TiboAlertCenter(defaults: isPreviewMode ? nil : .standard, demo: TiboPreview.demo)
     private typealias TiboFocus = (alert: TiboAlert, row: UsagePanelModel.TiboRow?)
     private var focusedTibo: TiboFocus?
-    private var codexExpanded: Bool { panelLayout.isExpanded(.tokens) }
+    private var codexExpanded: Bool { showingEmberSummary || panelLayout.isExpanded(.tokens) }
     private var externalExpanded: Bool { panelLayout.isExpanded(.tools) }
     private var showingAccountTrend = false
     private var responseExpanded: Bool { panelLayout.isExpanded(.response) }
@@ -4107,10 +4112,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 current = view.superview
             }
         }
-        let continuous = usesEmber && !showingCardSettings && updateConfirmation == nil
+        let continuous = showingEmberContent
         let visible = visibleCardIDs
         let quotaFirst = continuous && visible.first == .quota
-        let side: CGFloat = continuous && panelLayout.isVisible(.quota) ? 0 : 16
+        let side: CGFloat = showsEmberQuota ? 0 : 16
         let top: CGFloat = quotaFirst ? 0 : 8
         stack.edgeInsets = NSEdgeInsets(top: top, left: side, bottom: continuous ? 0 : 8, right: side)
         stack.spacing = continuous ? 0 : 8
@@ -4268,7 +4273,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     @objc fileprivate func toggleEmberDetails() {
-        guard canShowEmberSummary else { return }
+        guard canToggleEmberDetails else { return }
         pinPreview()
         emberDetails.toggle()
         refreshPanelLayout()
@@ -4411,9 +4416,26 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         guard let editor = cardSettingsEditor, editor.layout == panelLayout else { return false }
         finishCardSettings()
         panelLayout.setVisible(false, for: .quota)
+        panelLayout.setVisible(false, for: .tokens)
         refreshPanelLayout()
-        return !canShowEmberSummary && renderedCards[.quota] == nil && renderedCards[.tools] != nil &&
-            descendants(stack).contains { $0 is TokenBucketRow } && isOpen
+        guard showingEmberSummary, renderedCards[.quota] != nil, activeDailyChart != nil,
+              descendants(stack).contains(where: { $0 is EmberAccountBar }) else { return false }
+        toggleEmberDetails()
+        guard !showingEmberSummary, renderedCards[.quota] == nil, renderedCards[.tokens] == nil,
+              renderedCards[.tools] != nil else { return false }
+        for id in PanelCardID.allCases { panelLayout.setVisible(false, for: id) }
+        refreshPanelLayout()
+        toggleEmberDetails()
+        guard showingEmberSummary, !canToggleEmberDetails, Set(renderedCards.keys) == [.quota, .tokens],
+              let trend = activeDailyChart else { return false }
+        var empty = latest
+        empty.localTrend = nil
+        update(model: empty)
+        guard activeDailyChart === trend, descendants(stack).contains(where: {
+            $0.identifier?.rawValue == "ember.amount" && ($0 as? NSTextField)?.stringValue == "—"
+        }) else { return false }
+        update(model: latest)
+        return activeDailyChart === trend && panelLayout.visibleOrder.isEmpty && isOpen
     }
 
     /// 通过原生按钮验证概览折叠、选中账号与重置卡详情联动。
@@ -7542,7 +7564,7 @@ private final class PanelFooterView: NSView {
         // 单行 meta：版本胶囊（左）+ 更新圆点 + 弹性空隙 + 更新时间 + 刷新 pill（右）
         let meta = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
 
-        if target.canShowEmberSummary {
+        if target.canToggleEmberDetails {
             let more = PanelActionButton(frame: .zero)
             let summary = target.showingEmberSummary
             let title = summary ? "查看明细" : "收起明细"
