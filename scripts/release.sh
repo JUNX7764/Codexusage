@@ -41,18 +41,66 @@ if [ ! -f "$NOTES" ] || ! LC_ALL=C grep -q '[^[:space:]]' "$NOTES"; then
     echo "!! 缺少或为空的版本说明：${NOTES}"
     exit 1
 fi
-check_existing_notes() {
-    local remote_notes
-    remote_notes="$(gh release view "$TAG" --repo "$REPO" --json body --jq .body)" || { echo "!! 无法读取已有 Release 说明"; return 1; }
-    if [ "$remote_notes" != "$(cat "$NOTES")" ]; then
-        echo "!! 已有 Release 说明与本地文件不一致，请先核对"
+# 重试前只读检查当前 Release。只有“release not found”才代表可以新建；
+# 鉴权、网络错误或不完整的公开版本一律停止，不尝试覆盖下载中的资产。
+plan_release() {
+    if ! LC_ALL=C gh release view "$TAG" --repo "$REPO" --json body,isDraft,isPrerelease,tagName,assets \
+        > "$TMP/view.json" 2> "$TMP/view.err"; then
+        if [ "$(cat "$TMP/view.err")" = "release not found" ]; then echo absent; return; fi
+        cat "$TMP/view.err" >&2
         return 1
     fi
+    python3 - "$TMP/view.json" "$NOTES" "$TAG" "$EXECUTABLE" "${1:-}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+metadata, notes, tag, exe, local = sys.argv[1:]
+release = json.loads(Path(metadata).read_text())
+if release["tagName"] != tag or release["isPrerelease"] or type(release["isDraft"]) is not bool:
+    sys.exit("!! Release 标签或发布类型不匹配")
+if release["body"].rstrip("\n") != Path(notes).read_text().rstrip("\n"):
+    sys.exit("!! 已有 Release 说明与本地文件不一致，请先核对")
+required = [exe + suffix for suffix in (".dmg", ".zip", ".zip.sha256")]
+existing = {a["name"]: a for a in release["assets"] if a["name"] in required}
+if any(a["state"] != "uploaded" or a["size"] <= 0 for a in existing.values()):
+    sys.exit("!! 已有附件未上传完整，请人工核对；不会覆盖")
+missing = [name for name in required if name not in existing]
+if not missing:
+    print("complete-draft" if release["isDraft"] else "complete")
+elif not release["isDraft"]:
+    sys.exit("!! 公开 Release 缺少附件：" + ", ".join(missing) + "。请人工核对原始产物，或另发新版本；不会覆盖")
+else:
+    # 补单个文件也会改变一整组可下载产物。已有文件必须与本轮构建字节一致，
+    # 包括 zip 校验文件；无摘要或无法重现原始资产时拒绝混用。
+    if local:
+        for name, asset in existing.items():
+            digest = hashlib.sha256((Path(local) / name).read_bytes()).hexdigest()
+            if asset.get("digest") != "sha256:" + digest:
+                sys.exit("!! 草稿附件与本次产物不一致或缺少摘要：" + name + "；未上传")
+    print("draft")
+    print(*missing, sep="\n")
+PY
 }
-if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-    check_existing_notes
+
+read_plan() {
+    plan_release "$@" > "$TMP/plan"
+    IFS= read -r STATE < "$TMP/plan"
+    case "$STATE" in
+        complete) echo "==> ${TAG} 已发布且附件齐全，未更改"; exit 0 ;;
+        complete-draft) echo "==> ${TAG} 草稿附件齐全，未更改，请人工核对并发布"; exit 0 ;;
+    esac
+}
+
+# git diff 忽略未跟踪文件；不能让未提交的源码或版本说明进入带标签的产物。
+DIRTY="$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
+# 编译器按文件系统枚举 Swift 文件，因此也检查被本地 ignore 的 Swift 草稿。
+EXTRA_SWIFT="$(git ls-files --others -- ':(top,glob)Sources/*.swift')"
+if [ -n "$DIRTY" ] || [ -n "$EXTRA_SWIFT" ]; then
+    echo "!! 工作区有未提交的发布输入，请从干净检出发布" >&2
+    exit 1
 fi
-git diff --quiet && git diff --cached --quiet || { echo "!! 工作区有未提交改动，先提交"; exit 1; }
 git fetch origin main --quiet
 if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     echo "!! 本地 HEAD 与 origin/main 不一致，先 push"
@@ -88,6 +136,10 @@ for expected in "api.github.com/repos/${REPO}/releases" "launchAgentLabel = \"${
     fi
 done
 
+TMP="$(mktemp -d)"
+read_plan
+INITIAL_STATE="$STATE"
+
 if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
     if [ "$(git rev-parse "refs/tags/${TAG}^{commit}")" != "$(git rev-parse HEAD)" ]; then
         echo "!! tag ${TAG} 已存在且指向其他 commit"
@@ -112,7 +164,6 @@ echo "==> 离线回归与签名校验"
 codesign --verify --deep --strict "$APP"
 
 echo "==> 打包并校验发布资产（DMG 人工安装，zip 自动更新）"
-TMP="$(mktemp -d)"
 STAGING="$(mktemp -d)"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
@@ -123,16 +174,22 @@ ditto -c -k --sequesterRsrc --keepParent "$APP" "$TMP/$EXECUTABLE.zip"
 hdiutil verify "$TMP/$EXECUTABLE.dmg" >/dev/null
 unzip -t "$TMP/$EXECUTABLE.zip" >/dev/null
 
+# 上传前再读一次，使用最新状态。绝不删除现有附件。
+read_plan "$TMP"
+if [ "$INITIAL_STATE" = draft ] && [ "$STATE" = absent ]; then
+    echo "!! 草稿在构建期间被删除，停止发布" >&2
+    exit 1
+fi
 echo "==> 推送 tag 并创建/补全 GitHub Release"
 git push origin "$TAG"
 TAG_PUSHED=1
-ASSETS=("$TMP/$EXECUTABLE.dmg" "$TMP/$EXECUTABLE.zip" "$TMP/$EXECUTABLE.zip.sha256")
-if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-    # Release 可能已由人工创建，或上次上传中断；补齐附件而不是留下会导致更新 404 的空 Release。
-    check_existing_notes
-    gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+if [ "$STATE" = draft ]; then
+    ASSETS=()
+    while IFS= read -r name; do ASSETS+=("$TMP/$name"); done < <(tail -n +2 "$TMP/plan")
+    gh release upload "$TAG" --repo "$REPO" "${ASSETS[@]}"
+    echo "==> 已补齐草稿缺失附件，未发布；请人工核对"
 else
-    gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$NOTES" "${ASSETS[@]}"
+    gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --notes-file "$NOTES" \
+        "$TMP/$EXECUTABLE.dmg" "$TMP/$EXECUTABLE.zip" "$TMP/$EXECUTABLE.zip.sha256"
+    echo "✅ 已发布 ${TAG}"
 fi
-
-echo "✅ 已发布 ${TAG}；已装旧版本将在下轮检查（≤30 分钟，打开菜单也会触发）提示更新"
