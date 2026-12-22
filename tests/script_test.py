@@ -133,13 +133,25 @@ exit 0
         self._mock("launchctl", r'''
 echo "launchctl $*" >> "$MOCK_LOG"
 case "$1" in
-    print) [ "${MOCK_AGENT_ACTIVE:-0}" = 1 ] || exit 1; printf "\tprogram = %s\n" "${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}" ;;
+    print)
+        if [ -f "$MOCK_STATE.job" ]; then
+            program="$(cat "$MOCK_STATE.job")"
+            [ -n "$program" ] || exit 1
+        else
+            [ "${MOCK_AGENT_ACTIVE:-0}" = 1 ] || exit 1
+            program="${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}"
+        fi
+        printf "\tprogram = %s\n" "$program"
+        ;;
     bootout)
         if [ "${MOCK_BOOTOUT_FAIL:-0}" = 1 ]; then exit 42; fi
+        : > "$MOCK_STATE.job"
         rm -f "$MOCK_STATE"
         ;;
     bootstrap)
+        if [ "${MOCK_FOREIGN_JOB:-0}" = 1 ]; then echo "/other/CodexUsage" > "$MOCK_STATE.job"; exit 49; fi
         if [ "${MOCK_BOOTSTRAP_FAIL:-0}" = 1 ]; then exit 49; fi
+        echo "$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE" > "$MOCK_STATE.job"
         if [ "${MOCK_UNHEALTHY_ONCE:-0}" = 1 ] && [ ! -e "$MOCK_UNHEALTHY_MARKER" ]; then
             : > "$MOCK_UNHEALTHY_MARKER"
             exit 0
@@ -168,6 +180,7 @@ echo "cp $*" >> "$MOCK_LOG"
 if [ "${MOCK_CP_FAIL:-0}" = 1 ]; then
     case "$*" in *"/new/"*) exit 43 ;; esac
 fi
+if [ "${MOCK_JOB_CHANGED_DURING_STAGE:-0}" = 1 ]; then echo "/other/CodexUsage" > "$MOCK_STATE.job"; fi
 exec "$REAL_CP" "$@"
 ''')
         self._mock("mv", r'''
@@ -402,6 +415,28 @@ exit 0
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.marker(installed), "old")
         self.assertIn("LaunchAgent 加载失败", result.stdout)
+        self.assertTrue(self.state.exists(), "恢复了旧包，但菜单栏应用没有重新启动")
+        self.assertEqual(self.log_lines().count(f"open -n {installed}"), 1)
+        self.assertEqual(sum(s.startswith("launchctl bootout") for s in self.log_lines()), 1)
+        self.assertTrue((self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist").exists())
+
+    def test_job_changed_while_staging_is_not_unloaded(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_JOB_CHANGED_DURING_STAGE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertTrue(self.state.exists())
+        self.assertFalse(any(s.startswith(("launchctl bootout", "mv ")) for s in self.log_lines()))
+
+    def test_bootstrap_conflict_preserves_other_job_on_rollback(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_FOREIGN_JOB="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertEqual(sum(s.startswith("launchctl bootout") for s in self.log_lines()), 1)
+        self.assertEqual(sum(s.startswith("launchctl bootstrap") for s in self.log_lines()), 1)
+        self.assertFalse(any(s.startswith("open ") for s in self.log_lines()))
+        self.assertEqual(Path(str(self.state) + ".job").read_text().strip(), "/other/CodexUsage")
 
     def test_swap_failure_restores_old_app_and_restarts(self):
         installed = self.prepare_update()
