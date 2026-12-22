@@ -24,6 +24,6 @@ jobs:
       - name: Python regression
         run: python3 -m unittest discover -s tests -p '*_test.py' -v
       - name: Shell syntax
-        run: bash -n build.sh scripts/update.sh scripts/release.sh
+        run: git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
       - name: Verify signature
         run: codesign --verify --deep --strict CodexUsage.app
