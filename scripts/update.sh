@@ -16,6 +16,7 @@ BACKUP=""
 INSTALLED=""
 AGENT=0
 LOADED=0
+BOOTSTRAPPED=0
 STOPPED=0
 SUCCESS=0
 NEW_VERSION=""
@@ -67,9 +68,30 @@ function run(a) {
 JXA
 }
 
+# 返回码区分未注册与已注册；后者即使无法解析 program 也不能当作空闲。
+loaded_program() {
+    local info
+    info="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)" || return 1
+    awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }' <<< "$info"
+}
+
 start_and_wait() {
+    local mode="${1:-update}" program=""
     if [ "$AGENT" = 1 ]; then
-        launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST" || { echo "!! LaunchAgent 加载失败，无法启动应用"; return 1; }
+        if [ "$mode" = rollback ] && program="$(loaded_program)" && [ "$program" != "$BINARY" ]; then
+            echo "!! 旧包已恢复；同名 LaunchAgent 不属于目标应用或路径不明，未重启"
+            return 1
+        fi
+        if launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST"; then
+            BOOTSTRAPPED=1
+        elif [ "$mode" = rollback ] && ! loaded_program >/dev/null && ! other_copy_running; then
+            # 仅在旧包恢复后临时直接启动，不修改用户的自启偏好，也不让新版本绕过启动验证。
+            echo "!! LaunchAgent 加载失败，尝试直接启动已恢复的旧版本"
+            if [ -z "$(target_pids)" ]; then open -n "$INSTALLED" || return 1; fi
+        else
+            echo "!! LaunchAgent 加载失败，无法启动应用"
+            return 1
+        fi
     else
         open -n "$INSTALLED" || { echo "!! 应用启动命令失败"; return 1; }
     fi
@@ -97,7 +119,7 @@ start_and_wait() {
 rollback() {
     echo "==> 更新失败，恢复旧版本"
     set +e
-    if [ "$AGENT" = 1 ]; then
+    if [ "$BOOTSTRAPPED" = 1 ] && [ "$(loaded_program)" = "$BINARY" ]; then
         launchctl bootout "gui/${MYUID}/${LABEL}" >/dev/null 2>&1
     fi
     stop_target
@@ -111,7 +133,7 @@ rollback() {
             return 1
         }
     fi
-    start_and_wait
+    start_and_wait rollback
 }
 
 on_exit() {
@@ -255,8 +277,7 @@ if [ -f "$AGENT_PLIST" ]; then
     [ "$AGENT_BINARY" = "$BINARY" ] || { echo "!! LaunchAgent 指向另一副本，已中止"; exit 1; }
     AGENT=1
 fi
-if JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)"; then
-    LOADED_BINARY="$(printf '%s\n' "$JOB_INFO" | awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }')"
+if LOADED_BINARY="$(loaded_program)"; then
     [ "$LOADED_BINARY" = "$BINARY" ] || { echo "!! 已加载的 LaunchAgent 指向另一副本或无法确认，已中止"; exit 1; }
     LOADED=1
 fi
@@ -279,6 +300,7 @@ fi
 
 echo "==> 4/5 停止 ${LABEL} 并切换版本"
 if [ "$LOADED" = 1 ]; then
+    [ "$(loaded_program)" = "$BINARY" ] || { echo "!! 暂存期间 LaunchAgent 已变化，取消换包"; exit 1; }
     launchctl bootout "gui/${MYUID}/${LABEL}"
 fi
 STOPPED=1
