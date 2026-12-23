@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import plistlib
@@ -198,6 +199,10 @@ exec "$REAL_MV" "$@"
 echo "git $*" >> "$MOCK_LOG"
 if [ "$1" = "-C" ]; then shift 2; fi
 case "$1" in
+    status|ls-files)
+        if [ "${MOCK_REAL_INPUTS:-0}" = 1 ]; then exec /usr/bin/git "$@"; fi
+        if [ "$1" = status ]; then printf %s "${MOCK_DIRTY:-}"; fi
+        exit 0 ;;
     diff|fetch|tag) exit 0 ;;
     push) exit "${MOCK_GIT_PUSH_FAIL:-0}" ;;
     remote) echo "https://github.com/${MOCK_ORIGIN_REPO}.git"; exit 0 ;;
@@ -213,9 +218,13 @@ exit 0
         self._mock("gh", r'''
 echo "gh $*" >> "$MOCK_LOG"
 if [ "$1 $2" = "release view" ]; then
-    if [ "${MOCK_RELEASE_EXISTS:-0}" != 1 ]; then exit 1; fi
-    case " $* " in *" --json "*) printf '%s\n' "${MOCK_RELEASE_BODY:-版本说明}" ;; esac
-    exit 0
+    if [ -n "${MOCK_RELEASE_ERROR:-}" ]; then echo "$MOCK_RELEASE_ERROR" >&2; exit 1; fi
+    if [ "${MOCK_RELEASE_EXISTS:-0}" != 1 ]; then echo 'release not found' >&2; exit 1; fi
+    if [ -n "${MOCK_RELEASE_DATA:-}" ]; then
+        printf '%s\n' "$MOCK_RELEASE_DATA"
+    else
+        printf '{"tagName":"v9.9.9","isDraft":false,"isPrerelease":false,"body":"%s","assets":[]}\n' "${MOCK_RELEASE_BODY:-版本说明}"
+    fi
 fi
 exit 0
 ''')
@@ -672,16 +681,81 @@ echo "build" >> "$MOCK_LOG"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any("git tag" in line or "git push" in line for line in self.log_lines()))
 
-    def test_existing_release_is_completed_with_clobber_upload(self):
+    @staticmethod
+    def release_metadata(names, draft=False, digest=None):
+        return json.dumps({
+            "body": "版本说明", "isDraft": draft, "isPrerelease": False, "tagName": "v9.9.9",
+            "assets": [{"name": EXECUTABLE + suffix, "size": 1, "state": "uploaded",
+                        "digest": digest} for suffix in names],
+        })
+
+    def test_complete_published_release_is_noop(self):
         project = self.prepare_release()
-        result = self.run_release(project, MOCK_RELEASE_EXISTS="1")
+        result = self.run_release(project, MOCK_RELEASE_EXISTS="1", MOCK_RELEASE_DATA=self.release_metadata(
+            [".dmg", ".zip", ".zip.sha256"]))
         self.assertEqual(result.returncode, 0, result.stdout)
-        lines = self.log_lines()
-        self.assertFalse(any(line.startswith("gh release create") for line in lines))
-        upload = next(line for line in lines if line.startswith("gh release upload"))
-        self.assertIn("--clobber", upload)
-        for suffix in (".dmg", ".zip", ".zip.sha256"):
-            self.assertIn(f"{EXECUTABLE}{suffix}", upload)
+        self.assertFalse(any(s.startswith(("build", "git push", "gh release create", "gh release upload"))
+                             for s in self.log_lines()))
+
+    def test_partial_published_release_is_not_modified(self):
+        project = self.prepare_release()
+        result = self.run_release(project, MOCK_RELEASE_EXISTS="1", MOCK_RELEASE_DATA=self.release_metadata([".zip"]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("公开 Release 缺少附件", result.stdout)
+        self.assertFalse(any(s.startswith(("build", "git push", "gh release upload")) for s in self.log_lines()))
+
+    def test_missing_assets_only_for_matching_draft(self):
+        project = self.prepare_release()
+        # The fixture's ditto makes an empty zip; use the actual shasum sidecar bytes.
+        checksum = hashlib.sha256(b"").hexdigest() + "  " + EXECUTABLE + ".zip\n"
+        digest = "sha256:" + hashlib.sha256(checksum.encode()).hexdigest()
+        result = self.run_release(project, MOCK_RELEASE_EXISTS="1",
+                                  MOCK_RELEASE_DATA=self.release_metadata([".zip.sha256"], True, digest))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        upload = next(s for s in self.log_lines() if s.startswith("gh release upload"))
+        self.assertIn(EXECUTABLE + ".dmg", upload)
+        self.assertIn(EXECUTABLE + ".zip", upload)
+        self.assertNotIn(".sha256", upload)
+        self.assertNotIn("--clobber", upload)
+        self.assertIn("未发布", result.stdout)
+
+    def test_unverifiable_draft_assets_block_upload(self):
+        project = self.prepare_release()
+        for digest in (None, "sha256:" + "0" * 64):
+            with self.subTest(digest=digest):
+                result = self.run_release(project, MOCK_RELEASE_EXISTS="1",
+                                          MOCK_RELEASE_DATA=self.release_metadata([".zip.sha256"], True, digest))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(any(s.startswith(("gh release upload", "git push")) for s in self.log_lines()))
+
+    def test_release_lookup_error_is_not_absence(self):
+        project = self.prepare_release()
+        result = self.run_release(project, MOCK_RELEASE_ERROR="HTTP 503")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(s.startswith(("build", "git push", "gh release create")) for s in self.log_lines()))
+
+    def test_untracked_input_blocks_build(self):
+        project = self.prepare_release()
+        result = self.run_release(project, MOCK_DIRTY="?? Sources/LocalScratch.swift")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("干净检出", result.stdout)
+        self.assertNotIn("build", self.log_lines())
+
+    def test_ignored_swift_input_blocks_build(self):
+        project = self.prepare_release()
+        # A local ignore rule may hide a compiler input from git status.
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=fixture", "-c", "user.email=q@example.invalid",
+                                                       "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"]):
+            subprocess.run(["/usr/bin/git", *args], cwd=project, env=env, check=True)
+        (project / ".git/info/exclude").write_text("LocalScratch.swift\n")
+        src = project / "Sources" / "LocalScratch.swift"
+        src.parent.mkdir(exist_ok=True)
+        src.write_text("enum LocalScratch {}\n")
+        result = self.run_release(project, MOCK_REAL_INPUTS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("干净检出", result.stdout)
+        self.assertNotIn("build", self.log_lines())
 
     def test_self_test_failure_blocks_push_release_and_cleans_local_tag(self):
         project = self.prepare_release()
