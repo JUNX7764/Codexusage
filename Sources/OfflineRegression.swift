@@ -98,13 +98,74 @@ enum CodexOfflineRegression {
         if !value() { throw Failure(description: message) }
     }
 
+    private static func verifyPanelMaterials() throws {
+        try expect(PanelBackgroundStyle.parse(nil) == .solid && PanelBackgroundStyle.parse("bad") == .solid,
+                   "background default")
+        let fallback: [(PanelBackgroundStyle, PanelBackgroundStyle)] = [
+            (.solid, .solid), (.classicMaterial, .classicMaterial), (.liquidGlass, .classicMaterial)
+        ]
+        for (style, legacy) in fallback {
+            try expect(PanelBackgroundStyle.parse(style.rawValue) == style, "background preference round-trip")
+            for supported in [false, true] {
+                let normal = style.effective(liquidSupported: supported, reduceTransparency: false)
+                let reduced = style.effective(liquidSupported: supported, reduceTransparency: true)
+                try expect(normal == (supported ? style : legacy) && reduced == .solid,
+                           "incorrect fallback for \(style), liquid support \(supported)")
+            }
+        }
+
+        // 复用同一块背景，覆盖只改变对比度、退回纯色和重新开启材质。
+        let veil = MaterialVeil(frame: NSRect(x: 0, y: 0, width: 330, height: 480))
+        let solid = PanelMaterial.solid
+        try expect(!solid.usesGlass && solid.foreground(.secondaryLabelColor) == .secondaryLabelColor
+                   && solid.accent == PanelAccent.codex.color, "solid panel must preserve its original palette")
+        for style in [PanelBackgroundStyle.classicMaterial, .liquidGlass] {
+            let standard = PanelMaterial(style: style, increasedContrast: false)
+            let strong = PanelMaterial(style: style, increasedContrast: true)
+            try expect(strong.foreground(.secondaryLabelColor) == .labelColor,
+                       "high contrast left secondary text muted for \(style)")
+            // 同一对动态色须随绘制外观切换，浅色下主文字更暗，深色下主文字更亮。
+            let primary = standard.foreground(.labelColor)
+            let secondary = standard.foreground(.secondaryLabelColor)
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                var ordered = false
+                NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                    guard let p = primary.usingColorSpace(.sRGB)?.brightnessComponent,
+                          let s = secondary.usingColorSpace(.sRGB)?.brightnessComponent else { return }
+                    ordered = name == .aqua ? p < s : p > s
+                }
+                try expect(ordered, "incorrect label hierarchy for \(style), \(name.rawValue)")
+            }
+            for material in [standard, strong, solid, standard, solid] {
+                try expect(veil.apply(material), "material change was ignored")
+                try expect(!veil.apply(material), "unchanged material requested a rebuild")
+                try expect(veil.material == material && veil.isHidden == (material.style == .solid),
+                           "stale background after switching to \(material)")
+                try expect(veil.hitTest(NSPoint(x: 30, y: 30)) == nil, "background intercepted a click")
+                try expect(material.foreground(.systemRed) == .systemRed, "material changed an error color")
+            }
+        }
+    }
+
     static func run() -> Int32 {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("CodexUsage-self-test-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
+            try LocalUsageTrendRegression.run(root: root)
+            try LocalChartRegression.run()
+            try EmberRegression.run()
+            try AccountUsageScannerRegression.run(root: root)
+            try AccountUsageRegression.run()
             try NowledgeUsageRegression.run(in: root)
+            try TiboAlertRegression.run()
+            try ResetExpiryRegression.run()
+            try expect(ResetExpiryHint(remaining: 0) == nil && ResetExpiryHint(remaining: 259_201) == nil &&
+                       ResetExpiryHint(remaining: 259_200)?.urgent == false &&
+                       ResetExpiryHint(remaining: 86_401)?.urgent == false &&
+                       ResetExpiryHint(remaining: 86_400)?.urgent == true &&
+                       ResetExpiryHint(remaining: 59)?.countdown == "1 分钟内到期", "重置卡临期边界")
             // Official reader uses mock responses and a temporary auth directory only.
             let fakeHome = root.appendingPathComponent("fake-home")
             try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
@@ -144,6 +205,13 @@ enum CodexOfflineRegression {
             try expect(UsageAttribution.owner(path: "/data/a/file.jsonl", roots: ["/data", "/data/a", "/data/a"]) == 1, "duplicate or overlapping roots attributed twice")
 
             try expect(UsageComparison.compare(0, 0) == .unchanged && UsageComparison.compare(10, 0) == .fromZero(10), "zero-base comparison wrong")
+            try expect(UsageComparison.compare(700, 1_000_000).text == "−99.93%"
+                       && UsageComparison.compare(5, 1_000).text == "−99.50%"
+                       && UsageComparison.compare(1, 10_000).text == "−99.99%"
+                       && UsageComparison.compare(1, 1_000_000).text == "降幅>99.99%"
+                       && UsageComparison.compare(1, 1e18).text == "降幅>99.99%"
+                       && UsageComparison.compare(0, 1_000_000).text == "−100%",
+                       "small positive usage must not look like zero")
             let compareNow = Date()
             let compareFmt = DateFormatter(); compareFmt.locale = Locale(identifier: "en_US_POSIX")
             compareFmt.timeZone = .current; compareFmt.dateFormat = "yyyy-MM-dd"
@@ -157,35 +225,43 @@ enum CodexOfflineRegression {
             let comparisons = UsageComparison.evaluate(snapshot: complete, now: compareNow)
             try expect(comparisons.0.value.text == "+18%" && comparisons.1.value.text == "−6%", "complete comparison mismatch")
             try expect(comparisons.0.description.contains("\(compareKey(0)) 对比 \(compareKey(1))（今日未结束）")
-                       && comparisons.0.description.contains("官方账号用量"), "daily range or source incorrect")
+                       && comparisons.0.description.contains("官方账号用量")
+                       && comparisons.0.description.contains("今日暂计 118 Token，昨日全天 100 Token"), "daily range, amounts or source incorrect")
             try expect(comparisons.1.description.contains("\(compareKey(6)) 至 \(compareKey(0))")
                        && comparisons.1.description.contains("\(compareKey(13)) 至 \(compareKey(7))")
                        && comparisons.1.description.contains("两组7日总量比较")
                        && comparisons.1.description.contains("（最近7日总量−前7日总量）÷前7日总量×100%"), "weekly range or formula incorrect")
-            // 官方缺今日桶：单 CLI 兼容补值须标来源；官方已有今日时不覆盖。
+            // 今日只取一个来源。图表、读数和两种环比同步切回官方，累计与历史不变。
             let openEnd = OfficialUsageSnapshot(lifetime: nil, days: complete.days.filter { $0.key != compareKey(0) }, fetchedAt: compareNow)
-            let filled = UsageComparison.evaluate(snapshot: openEnd, now: compareNow, todayFill: 57)
-            try expect(filled.0.value.text == "−43%" && filled.0.description.contains("今日为本机补值"), "scanned-today fill missing or unmarked")
-            try expect(filled.1.value != .insufficient && filled.1.description.contains("今日为本机补值"), "weekly fill source missing")
-            try expect(UsageComparison.evaluate(snapshot: complete, now: compareNow, todayFill: 999).0.value.text == "+18%", "fill overrode official today")
+            let localEstimate = AccountTodayEstimate(day: compareKey(0), tokens: 118)
+            var delayed = complete
+            delayed.days[compareKey(0)] = 1
+            for partial in [openEnd, delayed] {
+                let estimated = UsageComparison.evaluate(snapshot: partial, now: compareNow, estimate: localEstimate)
+                try expect(estimated.0.value == comparisons.0.value && estimated.1.value == comparisons.1.value
+                           && estimated.0.description.contains("本机估算") && estimated.1.description.contains("本机估算"),
+                           "chart and comparisons must use the same account estimate exactly once")
+                let chart = DailyUsageChart.entries(snapshot: partial, estimate: localEstimate, now: compareNow).0
+                try expect(chart.last?.1 == .scanned(118) && chart.dropLast().last?.1 == .reported(100),
+                           "account estimate overwrote history or failed to replace incomplete today")
+            }
             let unfilled = UsageComparison.evaluate(snapshot: openEnd, now: compareNow)
-            try expect(unfilled.0.value == .insufficient && unfilled.0.description.contains("缺少日期：\(compareKey(0))"), "missing today without fill not flagged")
-            let singleFill = UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 0, localTotal: 57)
-            let cliWithManaged = UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 1, localTotal: 57)
-            let managedFill = UsageAttribution.officialTodayFill(source: .managed("fixture"), managedAccountCount: 1, localTotal: 57)
-            try expect(singleFill == 57 && cliWithManaged == nil && managedFill == nil,
-                       "account source or managed accounts allowed unsafe fill")
-            try expect(UsageAttribution.officialTodayFill(source: .managed("fixture"), managedAccountCount: 0, localTotal: 57) == nil
-                       && UsageAttribution.officialTodayFill(source: .cli, managedAccountCount: 0, localTotal: nil) == nil,
-                       "missing account or missing local total allowed fill")
-            let multiComparison = UsageComparison.evaluate(snapshot: openEnd, now: compareNow, todayFill: cliWithManaged)
-            try expect(multiComparison.0.value == .insufficient && multiComparison.1.value == .insufficient,
-                       "multi-account missing today contaminated comparisons")
-            try expect(DailyUsageChart.entries(snapshot: openEnd, scannedToday: cliWithManaged, now: compareNow).0.last?.1 == .missing
-                       && DailyUsageChart.entries(snapshot: openEnd, scannedToday: managedFill, now: compareNow).0.last?.1 == .missing
-                       && DailyUsageChart.entries(snapshot: openEnd, scannedToday: singleFill, now: compareNow).0.last?.1 == .scanned(57)
-                       && DailyUsageChart.entries(snapshot: complete, scannedToday: singleFill, now: compareNow).0.last?.1 == .reported(118),
-                       "chart account scope or official precedence wrong")
+            try expect(unfilled.0.value == .insufficient && unfilled.0.description.contains("缺少日期：\(compareKey(0))"), "missing today without estimate not flagged")
+            let priorDay = AccountTodayEstimate(day: compareKey(1), tokens: 999)
+            try expect(DailyUsageChart.entries(snapshot: openEnd, estimate: priorDay, now: compareNow).0.last?.1 == .missing
+                       && UsageComparison.evaluate(snapshot: openEnd, now: compareNow, estimate: priorDay).0.value == .insufficient,
+                       "yesterday's estimate carried forward")
+            let dailyReadout = DailyUsageChart(snapshot: delayed, estimate: localEstimate)
+            dailyReadout.onReadingChange = { _, _, _ in }
+            try expect(dailyReadout.selectedTextForPreview.contains("本机估算") && !dailyReadout.selectedTextForPreview.contains("官方"),
+                       "matched estimate labeled as official")
+            dailyReadout.update(snapshot: complete, estimate: localEstimate)
+            try expect(dailyReadout.selectedTextForPreview.contains("官方 118 Token（今日暂计）")
+                       && !UsageComparison.evaluate(snapshot: complete, now: compareNow, estimate: localEstimate).0.description.contains("本机估算"),
+                       "official catch-up must retire estimate")
+            let offlineChart = DailyUsageChart.entries(snapshot: nil, estimate: localEstimate, now: compareNow).0
+            try expect(offlineChart.last?.1 == .scanned(118) && offlineChart.dropLast().allSatisfy { $0.1 == .missing },
+                       "unavailable official usage must not fabricate history")
             var yearComponents = DateComponents(); yearComponents.year = 2026; yearComponents.month = 1; yearComponents.day = 2; yearComponents.hour = 12
             let yearNow = Calendar.current.date(from: yearComponents)!
             let yearBoundary = OfficialUsageSnapshot(lifetime: nil, days: ["2026-01-02": 1], fetchedAt: yearNow)
@@ -256,12 +332,12 @@ enum CodexOfflineRegression {
 
             for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
                 let card = PanelCardView()
-                let strip = PanelComparisonStack(pairs: [("日环比", "+18%", PanelAccent.codex.color, "对比口径")])
+                let strip = PanelComparisonStack(pairs: [("日环比", "+18%", "对比口径")])
                 card.appearance = NSAppearance(named: appearanceName); strip.appearance = NSAppearance(named: appearanceName)
                 card.updateLayer(); strip.updateLayer()
                 try expect(card.layer?.backgroundColor != nil && strip.layer?.backgroundColor != nil
                            && card.layer?.backgroundColor != strip.layer?.backgroundColor,
-                           "comparison strip lacks subtle contrast inside card")
+                           "comparison strip must keep a transparent background inside the card")
             }
 
             let tiers: [(Int?, RemainingColorTier)] = [
@@ -273,6 +349,28 @@ enum CodexOfflineRegression {
                            "wrong menu bar color tier for \(remaining.map(String.init) ?? "nil")")
             }
             let previewLine = StackImage.Line(label: "5H", value: "90%", remaining: 90)
+            let oneDigit = StackImage.Line(label: "5H", value: "9%", remaining: 9)
+            let threeDigits = StackImage.Line(label: "7D", value: "100%", remaining: 100)
+            let warned = StackImage.Line(label: "⚠ 7D", value: "100%", remaining: 100)
+            let barWidth = StackImage.make(line1: previewLine, line2: previewLine).size.width
+            let wide = StackImage.make(line1: previewLine, line2: threeDigits).size.width
+            let warningWidth = StackImage.make(line1: previewLine, line2: warned).size.width
+            try expect(barWidth <= 42 && wide > barWidth && warningWidth > wide &&
+                       StackImage.make(line1: oneDigit, line2: nil).size.width < barWidth &&
+                       StackImage.make(line1: oneDigit, line2: previewLine).size.width == barWidth,
+                       "menu bar must fit its longest actual line without reserving absent digits or warning glyphs")
+            print("StackImage widths (pt): regular=\(barWidth) full=\(wide) warning=\(warningWidth)")
+            let barNow = Date(timeIntervalSince1970: 100_000)
+            let barElapsed = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: false,
+                                                   reset: barNow, now: barNow)
+            let barFuture = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: false,
+                                                  reset: barNow + 1, now: barNow)
+            let barStale = StackImage.Line.quota(label: "7D", usedPercent: 90, stale: true,
+                                                 reset: nil, now: barNow)
+            try expect(barElapsed.label == "⚠ 7D" && barElapsed.value == "--" && barElapsed.remaining == nil
+                       && barFuture.label == "7D" && barFuture.value == "10%"
+                       && barStale.label == "⚠ 7D" && barStale.value == "10%",
+                       "menu bar should withhold a past cycle without clearing stale or future data")
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
                 // 菜单栏图片已全面动态取色；此处分外观验证解析结果与渲染仍然成立
@@ -284,6 +382,50 @@ enum CodexOfflineRegression {
                 try expect(!image.isTemplate && image.cacheMode == .never
                            && image.size.width > 0 && image.tiffRepresentation != nil,
                            "menu bar uncached color image did not render for \(name.rawValue)")
+                // 取余量条中线。只有底槽的像素约 22% 不透明，已填充部分为文字色。
+                for value in [0, 8, 25, 57, 100] {
+                    let line = StackImage.Line(label: "7D", value: "\(value)%", remaining: value)
+                    let bar = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = bar.tiffRepresentation, let rep = NSBitmapImageRep(data: data)
+                    else { throw Failure(description: "missing single-window menu bar image") }
+                    let scale = CGFloat(rep.pixelsWide) / bar.size.width
+                    let width = Int((bar.size.width - 1) * scale)
+                    let y = rep.pixelsHigh - Int(4 * scale) - 1
+                    let alpha = (0..<width).map { rep.colorAt(x: $0, y: y)?.alphaComponent ?? 0 }
+                    let fill = CGFloat(alpha.filter { $0 > 0.6 }.count)
+                    try expect(abs(fill - CGFloat(width * value) / 100) <= 1.5 && alpha[width / 2] > 0.1,
+                               "incorrect remaining quota bar at \(value)%")
+                }
+                for line in [barStale, barElapsed, StackImage.Line(label: "30D", value: "--", remaining: nil)] {
+                    let image = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = image.tiffRepresentation, let rep = NSBitmapImageRep(data: data)
+                    else { throw Failure(description: "missing stale menu bar image") }
+                    let y = rep.pixelsHigh - Int(4 * CGFloat(rep.pixelsHigh) / image.size.height) - 1
+                    try expect((rep.colorAt(x: rep.pixelsWide / 2, y: y)?.alphaComponent ?? 1) == 0,
+                               "stale or absent data must not draw a remaining quota bar")
+                }
+                // 未读铃铛只能增加左侧一列，不得挤压或覆盖警告、额度文字。
+                for second in [warned, nil] {
+                    func pixels(bell: Bool) -> NSBitmapImageRep? {
+                        StackImage.make(line1: previewLine, line2: second, appearance: appearance, bell: bell)
+                            .tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+                    }
+                    guard let plain = pixels(bell: false), let unread = pixels(bell: true),
+                          unread.pixelsHigh == plain.pixelsHigh, unread.pixelsWide > plain.pixelsWide
+                    else { throw Failure(description: "missing Tibo bell column") }
+                    let dx = unread.pixelsWide - plain.pixelsWide
+                    var hasBlue = false
+                    for y in 0..<plain.pixelsHigh {
+                        for x in 0..<dx {
+                            if let c = unread.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                               c.alphaComponent > 0.5, c.blueComponent > c.redComponent + 0.2 { hasBlue = true }
+                        }
+                        for x in 0..<plain.pixelsWide where plain.colorAt(x: x, y: y) != unread.colorAt(x: x + dx, y: y) {
+                            throw Failure(description: "Tibo bell changed the quota or warning pixels")
+                        }
+                    }
+                    try expect(hasBlue, "missing blue Tibo bell on the left")
+                }
             }
 
             // 外观重绘必须真正改变文字颜色：浅色外观画深字，深色外观画浅字。
@@ -677,7 +819,7 @@ enum CodexOfflineRegression {
                                   "from": "2026-09-30T03:00:00.000+08:00",
                                   "through": "2026-10-01T03:00:00.000+08:00"],
                      "posts": [], "url": "https://aihot.news/codex-reset"],
-                    // confirmedAt 最新的真确认压过重置卡，占住确认行
+                    // 额度重置确认更新，展开历史时应排在发放重置卡之前。
                     ["id": "t8", "type": "direct_reset", "status": "confirmed",
                      "title": "Codex 额度重置已完成",
                      "createdAt": "2026-09-29T09:00:00.000+08:00",
@@ -721,7 +863,7 @@ enum CodexOfflineRegression {
                 throw Failure(description: "tibo display fixture dates failed to parse")
             }
             let rowsDuring = TiboDisplay.rows(tiboEvents, now: duringWindow)
-            try expect(rowsDuring.count == 2
+            try expect(rowsDuring.count == 3
                        && rowsDuring[0].text == "预估 北京时间 9月29日 03:00–9月30日 03:00",
                        "latest-window announced tibo row did not render estimate-only text")
             try expect(!rowsDuring[0].text.contains("Tibo 预告将重置额度"),
@@ -729,8 +871,9 @@ enum CodexOfflineRegression {
             try expect(!rowsDuring[0].text.contains("待确认"),
                        "pending marker shown while estimate window still open")
             try expect(rowsDuring[1].confirmed && rowsDuring[1].text.contains("额度重置已完成")
-                       && !rowsDuring[1].text.contains("重置卡已发放"),
-                       "confirmed tibo row must show the latest real confirm, not reset_credit")
+                       && rowsDuring[2].confirmed && rowsDuring[2].text.contains("重置卡已发放")
+                       && rowsDuring.map(\.link) == [tiboEvents[0].link, tiboEvents[6].link, tiboEvents[1].link],
+                       "confirmed tibo history must keep both events and links, latest first")
             try expect(!rowsDuring.contains { $0.text.contains("已过窗口的旧预告")
                                                || $0.text.contains("10月1日") },
                        "likely_completed announcement rendered as a pending row")
@@ -1661,9 +1804,7 @@ enum CodexOfflineRegression {
             var notedRelease = completeRelease; notedRelease["body"] = "测试说明"
             let selected = UpdateCheck.latestDownloadableRelease(in: [emptyRelease, notedRelease])
             try expect(selected?.tag == "v1.0.8" && selected?.notes == "测试说明", "notes must match downloadable release")
-            try expect(PanelBackgroundStyle.parse(nil) == .solid && PanelBackgroundStyle.parse("bad") == .solid, "background default")
-            try expect(PanelBackgroundStyle.liquidGlass.effective(liquidSupported: false, reduceTransparency: false) == .classicMaterial, "legacy glass fallback")
-            try expect(PanelBackgroundStyle.liquidGlass.effective(liquidSupported: true, reduceTransparency: true) == .solid, "reduced transparency fallback")
+            try verifyPanelMaterials()
 
             // 第三方链接白名单：仅 http/https 允许打开
             try expect(Fmt.webURL("https://x.com/a") != nil && Fmt.webURL("http://aihot.news") != nil,
@@ -1686,15 +1827,15 @@ enum CodexOfflineRegression {
             try expect(!customLayout.isVisible(.tools) && !customLayout.visibleOrder.contains(.tools),
                        "hidden card excluded from visible order")
             try expect(customLayout.visibleOrder.count == PanelCardID.allCases.count - 1, "hidden count")
-            customLayout.move(.daily, direction: .up)
-            try expect(customLayout.order.firstIndex(of: .daily)! < customLayout.order.firstIndex(of: .tokens)!,
+            customLayout.move(.tokens, direction: .up)
+            try expect(customLayout.order.firstIndex(of: .tokens)! < customLayout.order.firstIndex(of: .tibo)!,
                        "move up swaps neighbor")
-            for _ in 0..<6 { customLayout.move(.daily, direction: .up) }
-            try expect(customLayout.order.first == .daily, "move up clamps at top")
-            customLayout.move(.daily, direction: .up)
-            try expect(customLayout.order.first == .daily, "move at top is a no-op")
-            for _ in 0..<8 { customLayout.move(.daily, direction: .down) }
-            try expect(customLayout.order.last == .daily, "move down clamps at bottom")
+            for _ in PanelCardID.allCases { customLayout.move(.tokens, direction: .up) }
+            try expect(customLayout.order.first == .tokens, "move up clamps at top")
+            customLayout.move(.tokens, direction: .up)
+            try expect(customLayout.order.first == .tokens, "move at top is a no-op")
+            for _ in PanelCardID.allCases { customLayout.move(.tokens, direction: .down) }
+            try expect(customLayout.order.last == .tokens, "move down clamps at bottom")
             customLayout.save(store: layoutStore)
             try expect(PanelCardLayout.load(store: layoutStore) == customLayout, "layout roundtrip")
             layoutStore.set(Data("not json".utf8), forKey: PanelCardLayout.defaultsKey)
@@ -1707,29 +1848,27 @@ enum CodexOfflineRegression {
                            "unknown card id rejects layout")
                 payload["order"] = ["daily"]
                 let patched = PanelCardLayout.decoded(from: try JSONSerialization.data(withJSONObject: payload))
-                try expect(patched?.order == [.daily] + PanelCardID.allCases.filter { $0 != .daily },
-                           "missing cards appended in default order")
+                try expect(patched?.order == [.tokens] + PanelCardID.allCases.filter { $0 != .tokens },
+                           "legacy daily card must migrate before missing cards are appended")
+                payload["order"] = ["daily", "cache", "tokens", "quota"]
+                payload["hidden"] = ["tokens", "tools"]
+                payload["collapsed"] = ["tokens", "response"]
+                let merged = PanelCardLayout.decoded(from: try JSONSerialization.data(withJSONObject: payload))
+                try expect(merged?.order.prefix(3) == [.cache, .tokens, .quota] && merged?.hidden == [.tools]
+                           && merged?.collapsed == [.tokens, .response], "merged usage layout lost visibility, position or disclosure")
             } else {
                 throw Failure(description: "layout encode failed")
             }
 
-            // 每日数值 320ms 过渡：首显直接到位、交互过渡、中途重定向不归零、缺数取消
-            var transition = TokenValueTransition()
-            transition.set(100, at: 0, animated: true)
-            try expect(transition.display == 100 && !transition.isAnimating, "first display snaps")
-            transition.set(200, at: 10, animated: true)
-            try expect(transition.isAnimating && transition.advance(at: 10) == 100, "interaction animates from current")
-            let midpoint = transition.advance(at: 10.160)!
-            try expect(abs(midpoint - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-            transition.set(50, at: 10.160, animated: true)
-            try expect(abs(transition.display! - midpoint) < 0.001, "retarget continues from displayed value")
-            try expect(transition.advance(at: 10.481) == 50 && !transition.isAnimating, "latest target wins")
-            transition.set(nil, at: 11, animated: true)
-            try expect(transition.display == nil && transition.target == nil && !transition.isAnimating, "missing cancels")
-            transition.set(30, at: 12, animated: true)
-            try expect(transition.display == 30 && !transition.isAnimating, "recovery snaps after missing")
-            transition.set(.nan, at: 13, animated: true)
-            try expect(transition.target == nil && !transition.isAnimating, "nonfinite does not animate")
+            // 每日读数即时随日期更新，零值可比较，缺失与今日不可比较。
+            let base = DailyUsageComparison.reading(date: "2026-12-01", entry: .inferredZero, today: "2026-12-03")
+            let current = DailyUsageComparison.reading(date: "2026-12-02", entry: .reported(120), today: "2026-12-03")
+            let missingDaily = DailyUsageComparison.reading(date: "2026-11-30", entry: .missing, today: "2026-12-03")
+            let today = DailyUsageComparison.reading(date: "2026-12-03", entry: .scanned(50), today: "2026-12-03")
+            try expect(base.date == "2026-12-01" && current.date == "2026-12-02" && current.entry == .reported(120), "daily reading updates immediately")
+            try expect(DailyUsageComparison.difference(from: base, to: current) == 120, "daily comparison supports zero baseline")
+            try expect(DailyUsageComparison.difference(from: current, to: base) == -120, "daily comparison direction")
+            try expect(DailyUsageComparison.difference(from: base, to: missingDaily) == nil && DailyUsageComparison.difference(from: base, to: today) == nil, "missing and today cannot be compared")
 
             // 视觉原语：柱顶圆角几何与单根额度槽归一化（纯坐标计算，不依赖视图）
             let dailyRect = NSRect(x: 0, y: 0, width: 6, height: 20)
@@ -2064,21 +2203,28 @@ enum CodexOfflineRegression {
                 // Fetcher Tibo ETag 清除 & 无 ETag 时 304 不返回 unchanged
                 let mockFetcherConfig = URLSessionConfiguration.ephemeral
                 mockFetcherConfig.protocolClasses = [FetcherFixtureProtocol.self]
-                Fetcher.resetTiboETagForTesting()
-                defer { Fetcher.resetTiboETagForTesting() }
-                func runTiboMock(_ fn: @escaping (URLRequest) -> (Int, [String: String], Data)) -> TiboFetchOutcome {
+                var acceptedETag: String?
+                func runTiboMock(accept: Bool = true, _ fn: @escaping (URLRequest) -> (Int, [String: String], Data)) -> TiboFetchOutcome {
                     FetcherFixtureProtocol.lock.lock(); FetcherFixtureProtocol.handler = fn; FetcherFixtureProtocol.lock.unlock()
                     let sem = DispatchSemaphore(value: 0)
                     var out: TiboFetchOutcome = .failure("timeout")
-                    Fetcher.fetchTiboResets(configuration: mockFetcherConfig) { res in out = res; sem.signal() }
+                    Fetcher.fetchTiboResets(etag: acceptedETag, configuration: mockFetcherConfig) { res in out = res; sem.signal() }
                     _ = sem.wait(timeout: .now() + 5)
+                    if accept, case .fresh(_, _, let etag) = out { acceptedETag = etag }
                     return out
                 }
                 if case .failure = runTiboMock({ _ in (304, [:], Data()) }) {} else {
                     throw Failure(description: "304 without prior ETag was treated as unchanged")
                 }
-                if case .fresh = runTiboMock({ _ in (200, ["ETag": "\"e1\""], Data("{\"events\":[]}".utf8)) }) {} else {
-                    throw Failure(description: "200 with ETag failed")
+                if case .fresh = runTiboMock({ req in
+                    guard req.value(forHTTPHeaderField: "Accept-Encoding")?.contains("gzip") == true,
+                          req.value(forHTTPHeaderField: "Authorization") == nil else { return (406, [:], Data()) }
+                    return (200, ["ETag": "\"e1\""], Data("{\"events\":[]}".utf8))
+                }) {} else {
+                    throw Failure(description: "anonymous Tibo request with gzip and ETag failed")
+                }
+                if case .fresh = runTiboMock(accept: false, { _ in (200, ["ETag": "\"sleep\""], Data("{\"events\":[]}".utf8)) }) {} else {
+                    throw Failure(description: "discarded Tibo snapshot fixture failed")
                 }
                 if case .unchanged = runTiboMock({ req in
                     (req.value(forHTTPHeaderField: "If-None-Match") == "\"e1\"" ? 304 : 500, [:], Data())
@@ -2290,6 +2436,63 @@ enum CodexOfflineRegression {
                            "same email in two workspaces needs distinct labels")
                 try expect(QuotaOverview.resetText(now - 1, now: now) == "等待重置确认",
                            "an expired reset deadline should be marked pending")
+                let nextMinute = QuotaOverview.resetPresentation(now + 1, now: now)
+                let oneHour = QuotaOverview.resetPresentation(now + 3_600, now: now)
+                let far = QuotaOverview.resetPresentation(now + 3_601, now: now)
+                let expired = QuotaOverview.resetPresentation(now, now: now)
+                try expect(nextMinute?.text.hasPrefix("1 分钟后重置 · ") == true
+                           && oneHour?.text.hasPrefix("1 小时后重置 · ") == true && oneHour?.phase == .approaching
+                           && oneHour?.text.hasSuffix(Fmt.time(now + 3_600)) == true
+                           && far?.phase == .scheduled && expired?.phase == .elapsed
+                           && QuotaOverview.resetPresentation(now + 30, now: now, fresh: false)?.phase == .scheduled
+                           && QuotaOverview.resetPresentation(nil, now: now) == nil,
+                           "reset presentation did not preserve scheduled, approaching, elapsed and missing states")
+                try expect(overview[1].quotas.map(\.kind) == [.fiveHour, .sevenDay],
+                           "account overview lost its quota window kinds")
+                try checkQuotaDots(.fiveHour, count: 4)
+                try checkQuotaDots(.sevenDay, count: 6)
+                try checkQuotaDots(.fiveHour, count: 4, pace: 0.2, firstHidden: true)
+                try checkQuotaDots(.fiveHour, count: 4, pace: 0.21, firstHidden: true)
+                try checkQuotaDots(.fiveHour, count: 4, pace: 0.25)
+                try checkQuotaDots(.fiveHour, count: 4, muted: true)
+                try checkQuotaDots(nil, count: 0)
+                let five = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: 19, notices: [], pace: 0.45)
+                var waiting = five
+                waiting.resetPresentation = expired
+                var noData = five
+                noData.remaining = nil
+                var failed = five
+                failed.notices = [.init(text: "数据已过期", level: .warning)]
+                try expect(QuotaOverview.comparison(for: waiting) == nil
+                           && QuotaOverview.comparison(for: failed) == nil
+                           && QuotaOverview.comparison(for: noData) == nil,
+                           "quota pace comparison used an unavailable value")
+                let day: TimeInterval = 86_400
+                func detail(_ kind: QuotaPace, _ used: Double, _ untilReset: Double,
+                            fresh: Bool = true) -> String? {
+                    guard let allowance = kind.allowance(usedPercent: used) else { return nil }
+                    let quota = UsagePanelModel.Quota(title: "", resetText: "", remaining: Fmt.remaining(used),
+                        notices: [], pace: kind.fraction(reset: now + untilReset, now: now, fresh: fresh),
+                        allowance: allowance)
+                    return QuotaOverview.comparison(for: quota)?.detail
+                }
+                try expect(detail(.sevenDay, 4, 7 * day - 6_167) == "还可用 6 天 17 小时 · 超前消耗 3%"
+                           && detail(.sevenDay, 4, 0.96 * 7 * day) == "还可用 6 天 17 小时 · 进度正常"
+                           && detail(.sevenDay, 13, 0.65 * 7 * day) == "还可用 6 天 2 小时 · 节余 22%"
+                           && detail(.fiveHour, 6, 0.55 * 18_000) == "还可用 4 小时 42 分 · 节余 39%"
+                           && detail(.fiveHour, 60, 9_000) == "还可用 2 小时 · 超前消耗 10%"
+                           && detail(.fiveHour, 50, 9_000) == "还可用 2 小时 30 分 · 进度正常"
+                           && detail(.fiveHour, 99.75, 9_000) == "还可用 不足 1 分钟 · 超前消耗 50%"
+                           && detail(.sevenDay, 100, 0.50 * 7 * day) == "本轮额度已用完 · 超前消耗 50%"
+                           && detail(.sevenDay, 0, 7 * day - 60) == "还可用 7 天 · 进度正常",
+                           "quota time must reflect the remaining budget and comparison with the current pace marker")
+                try expect(detail(.fiveHour, 30, 9_000, fresh: false) == nil
+                           && detail(.sevenDay, 20, 0) == nil
+                           && detail(.sevenDay, 20, 7 * day + 1) == nil
+                           && detail(.fiveHour, .nan, 300) == nil
+                           && stale[1].quotas.allSatisfy({ QuotaOverview.comparison(for: $0)?.detail == nil })
+                           && overview[1].quotas.allSatisfy({ QuotaOverview.comparison(for: $0)?.detail != nil }),
+                           "quota comparisons must reject stale and invalid data across accounts")
                 try expect(stale[0].cardsText == "重置卡 未知" && stale[1].cardsText == "重置卡 未知"
                            && stale[1].quotas.compactMap(\.pace).isEmpty && stale[1].statusText != nil,
                            "old quotas must not drive pace or imply zero credits")
@@ -2574,7 +2777,7 @@ enum CodexOfflineRegression {
                 let corruptPath = root.appendingPathComponent("accounts-corrupt.json").path
                 try Data("{not json".utf8).write(to: URL(fileURLWithPath: corruptPath))
                 let corrupt = ManagedAccountStore(path: corruptPath)
-                try expect(!UsageAttribution.allowsLocalTodayFill(source: corrupt.activeSource, managedAccountCount: corrupt.knownAccountCount),
+                try expect(corrupt.knownAccountCount == nil,
                        "unreadable managed account list must suppress local fill")
                 try expect(corrupt.all.isEmpty && corrupt.activeSource == .cli,
                        "corrupt store must behave as empty")
@@ -2754,7 +2957,7 @@ enum CodexOfflineRegression {
                         resetCards: nil, tibo: nil,
                         codexTokens: emptySection, responseSection: emptySection, cacheSection: emptySection,
                         official: nil, officialError: nil, quotaHistory: emptyHistory, quotaHistoryAvailable: true,
-                        officialTodayFill: nil, tools: [tools], notices: [], version: "v1.6.0",
+                        accountEstimate: nil, tools: [tools], notices: [], version: "v1.6.0",
                         refreshItem: refresh, loginItem: login)
                 }
                 let entryA = UsagePanelModel.ToolEntry(name: "Codex", total: 100, input: 80, output: 20, status: .available)
@@ -2891,11 +3094,71 @@ enum CodexOfflineRegression {
                            "detached status button show must not leave panel open or presentedByHover stuck true")
             }
 
-            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, token value transition, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
+            print("CodexUsage --self-test: PASS (strict/partial quota parsing, independent freshness, menu bar color tiers/light-dark images, card expiry, tibo reset parsing/display/merge, token scan windows/per-model attribution/model switching/.zst archives/real-frame decode/tail-read, external usage model/parse/per-model scan/hermes-diff/failure-surface/7-30-calendar-day windows, refresh gate/schedule, temp auth merge/permissions/failure, update check release version compare/assets, tibo link scheme allowlist, panel card layout/normalize/persist-fallback, Ember layout and quota states, daily reading and comparison, account estimates and isolation, panel visuals geometry/symbols, panel hover geometry/intent/click-outcome/preference, login-item preference/plist template, batch1 stability/perf/security regressions, batch2 ui/updater/a11y regressions, batch3 lifecycle/io/launchagent regressions, account switcher store/login/refresh-isolation/rows)")
             return 0
         } catch {
             fputs("CodexUsage --self-test: FAIL: \(error)\n", stderr)
             return 1
+        }
+    }
+
+    private static func checkQuotaDots(_ kind: QuotaPace?, count: Int, pace: Double? = nil,
+                                       firstHidden: Bool = false, muted: Bool = false) throws {
+        let model = UsagePanelModel.Quota(title: "测试窗口", resetText: "", remaining: 40,
+                                          notices: [], pace: pace, kind: kind)
+        let bar = QuotaProgressView(model: model, remaining: model.remaining, muted: muted)
+        bar.frame = NSRect(x: 0, y: 0, width: 280, height: 16)
+        bar.layout()
+        guard let layers = bar.layer?.sublayers, let track = layers.first,
+              let trackLayers = track.sublayers, let fill = trackLayers.first else {
+            throw Failure(description: "quota bar layers missing")
+        }
+        let dots = trackLayers.dropFirst()
+        try expect(dots.count == count && abs(track.frame.height - 8) < 0.001 &&
+                   abs(fill.frame.width - 112) < 0.001,
+                   "quota dots or continuous track/fill incorrect")
+        for (index, dot) in dots.enumerated() {
+            let expectedX = 280 * CGFloat(index + 1) / CGFloat(count + 1)
+            try expect(abs(dot.frame.midX - expectedX) < 0.001 && abs(dot.frame.width - 3.2) < 0.001
+                       && abs(dot.frame.midY - 4) < 0.001
+                       && dot.isHidden == (index == 0 && firstHidden),
+                       "quota dot position or marker avoidance incorrect")
+        }
+        if muted {
+            try expect(dots.allSatisfy { $0.sublayers?.first == nil },
+                       "muted gray fill must keep the same dots as the gray track")
+        } else if kind == .fiveHour {
+            let boundary = dots.first { abs($0.frame.midX - fill.frame.maxX) < 0.001 }
+            guard let overlay = boundary?.sublayers?.first else {
+                throw Failure(description: "quota dot fill overlay missing")
+            }
+            try expect(abs(overlay.frame.width - 1.6) < 0.001,
+                       "a dot crossing the fill boundary must retain contrast on both sides")
+        }
+        try expect(bar.accessibilityLabel()?.contains("剩余 40%") == true,
+                   "quota bar lost its accessibility label")
+        if pace != nil && !muted {
+            bar.setRowHovered(true)
+            bar.layout()
+            try expect(bar.acceptsFirstResponder && bar.showsComparison
+                       && layers.count >= 3 && !layers[1].isHidden,
+                       "quota comparison interaction disappeared")
+            bar.setRowHovered(false)
+            try expect(!bar.showsComparison, "quota comparison remained after hover")
+        }
+        guard let dot = dots.first else { return }
+        func hasContrast(_ color: CGColor?, white: Bool) -> Bool {
+            guard let color, let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return false }
+            return rgb.alphaComponent > 0 && rgb.alphaComponent < 1 && (rgb.redComponent > 0.5) == white
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            bar.appearance = NSAppearance(named: name)
+            bar.updateLayer()
+            let dark = name == .darkAqua
+            try expect(hasContrast(dot.backgroundColor, white: dark),
+                       "quota dots must contrast with the gray track in both appearances")
+            try expect(muted || hasContrast(dot.sublayers?.first?.backgroundColor, white: !dark),
+                       "quota dots must contrast with the active fill in both appearances")
         }
     }
 }

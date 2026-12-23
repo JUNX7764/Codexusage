@@ -311,14 +311,16 @@ final class QuotaCycleChart: NSView {
 
 // Fixed fake observations for visual/event tests; never initializes a store.
 enum QuotaCyclePreviewFixture {
-    static func make(count: Int) -> QuotaCycleSnapshot {
-        let newestObservation = Date(timeIntervalSince1970: 1_793_897_600)
-        let base = newestObservation.addingTimeInterval(-Double(max(0, count - 1)) * 604800 - 400000)
+    static let now = Date(timeIntervalSince1970: 1_793_897_600)
+    static func make(count: Int, currentUsed: Double? = nil, currentReset: Date? = nil,
+                     observedAt: Date = now) -> QuotaCycleSnapshot {
+        let offset = currentReset.map { min(604800, max(0, 604800 - $0.timeIntervalSince(observedAt))) } ?? 400000
+        let base = observedAt.addingTimeInterval(-Double(max(0, count - 1)) * 604800 - offset)
         var records: [QuotaCycleRecord] = []
         for i in 0..<max(0, count) {
             let start = base.addingTimeInterval(Double(i) * 604800)
-            let observed = start.addingTimeInterval(400000)
-            let used = [100.0, 81, 72, 36, 0][i % 5]
+            let observed = start.addingTimeInterval(offset)
+            let used = (i == count - 1 ? currentUsed : nil) ?? [100.0, 81, 72, 36, 0][i % 5]
             let sample = QuotaObservation(requestStartedAt: observed.addingTimeInterval(-1), observedAt: observed,
                                           usedPercent: used, resetAt: start.addingTimeInterval(604800), planType: "fixture")
             let ending: QuotaCycleEnd = [QuotaCycleEnd.natural, .redeemed, .earlyUnknown, .gap, .unconfirmed][i % 5]

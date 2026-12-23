@@ -9,7 +9,14 @@ enum PanelVisuals {
     static let responseSymbol = "speedometer"
     static let cacheSymbol = "arrow.triangle.2.circlepath"
 
+    static let cardCornerRadius: CGFloat = 12
     static let dailyCornerRadius: CGFloat = 1.5
+
+    static func rgb(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255,
+                green: CGFloat((hex >> 8) & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: alpha)
+    }
 
     /// 顶部圆角、底部齐平的柱形路径；半径按宽高收紧，短柱不越界。坐标随调用方（翻转或非翻转）语义。
     static func topRoundedPath(in rect: NSRect, radius: CGFloat) -> NSBezierPath {

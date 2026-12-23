@@ -45,46 +45,71 @@ case "deltaChip":
     check(!PanelDeltaChip.requiresTwoRows(halfWidth: 144, captionWidth: 40, chipWidth: 77), "normal width stays one row")
     check(PanelDeltaChip.requiresTwoRows(halfWidth: 120, captionWidth: 40, chipWidth: 77), "narrow long values must not truncate numbers")
     print("PASS: deltaChip")
-case "tokenTransition":
-    var s = TokenValueTransition()
-    s.set(100, at: 0, animated: true)
-    check(s.display == 100 && !s.isAnimating, "first display snaps")
-    s.set(200, at: 10, animated: true)
-    check(s.isAnimating, "interaction animates")
-    check(s.advance(at: 10) == 100, "starts at current value")
-    let middle = s.advance(at: 10.160)!
-    check(abs(middle - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-    s.set(50, at: 10.160, animated: true)
-    check(abs(s.display! - middle) < 0.001, "retarget without zero or jump")
-    check(s.advance(at: 10.481) == 50 && !s.isAnimating, "latest target wins")
-    s.set(nil, at: 11, animated: true)
-    check(s.display == nil && s.target == nil && !s.isAnimating, "missing cancels")
-    s.set(0, at: 12, animated: true)
-    check(s.display == 0 && !s.isAnimating, "recovery and zero are real values")
-    s.set(1_000_000, at: 13, animated: false)
-    check(s.display == 1_000_000 && !s.isAnimating, "reduce motion snaps")
-    s.set(.nan, at: 14, animated: true)
-    check(s.target == nil && !s.isAnimating, "nonfinite values do not animate")
-    s.set(-1, at: 15, animated: true)
-    check(s.target == nil && !s.isAnimating, "negative values do not animate")
-    print("PASS: tokenTransition")
+case "dailyComparison":
+    let zero = DailyUsageComparison.reading(date: "2026-12-01", entry: .inferredZero, today: "2026-12-03")
+    let current = DailyUsageComparison.reading(date: "2026-12-02", entry: .reported(120), today: "2026-12-03")
+    let missing = DailyUsageComparison.reading(date: "2026-11-30", entry: .missing, today: "2026-12-03")
+    let today = DailyUsageComparison.reading(date: "2026-12-03", entry: .reported(50), today: "2026-12-03")
+    let scanned = DailyUsageComparison.reading(date: "2026-12-02", entry: .scanned(50), today: "2026-12-03")
+    check(zero.date == "2026-12-01" && current.date == "2026-12-02" && current.entry == .reported(120), "reading date and value update immediately")
+    check(DailyUsageComparison.difference(from: zero, to: current) == 120, "zero baseline gives positive difference")
+    check(DailyUsageComparison.difference(from: current, to: zero) == -120, "difference preserves direction")
+    check(DailyUsageComparison.difference(from: zero, to: zero) == 0, "zero is a real value")
+    check(DailyUsageComparison.difference(from: zero, to: missing) == nil, "missing is not zero")
+    check(DailyUsageComparison.difference(from: zero, to: today) == nil, "today is incomplete")
+    check(DailyUsageComparison.difference(from: zero, to: scanned) == nil, "local fill is not comparable")
+    print("PASS: dailyComparison")
 case "cardDisclosure":
     let suiteName = "card-disclosure-\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suiteName)!
     defer { store.removePersistentDomain(forName: suiteName) }
+    func savedDesign() -> PanelDesign { PanelDesign.parse(store.string(forKey: PanelDesign.defaultsKey)) }
+    check(savedDesign() == .ember, "new installs start in Ember")
+    let folded = Data(#"{"order":["tools","quota","tokens","daily"],"collapsed":["tokens"]}"#.utf8)
+    store.set(folded, forKey: PanelCardLayout.defaultsKey)
+    let upgraded = PanelCardLayout.load(store: store)
+    check(savedDesign() == .ember && upgraded.visibleOrder(for: savedDesign(), summary: true) == [.quota, .tokens, .resetCards],
+          "upgrades with a folded local card start with the complete summary")
+    for style in [PanelDesign.classic, .ember] {
+        store.set(style.rawValue, forKey: PanelDesign.defaultsKey)
+        check(savedDesign() == style, "explicit design survives restart")
+        check(upgraded.visibleOrder(for: style, summary: false).first == .tools && !upgraded.isExpanded(.tokens),
+              "summary preserves custom order and folded details")
+    }
+    check(store.data(forKey: PanelCardLayout.defaultsKey) == folded, "changing design must not rewrite legacy layout")
+    store.removeObject(forKey: PanelCardLayout.defaultsKey)
     var layout = PanelCardLayout.load(store: store)
     check(layout.collapsed == [.tools, .response, .cache], "default details collapsed")
     check(layout.visibleOrder == PanelCardID.allCases, "disclosure must not hide cards")
     let legacy = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "quota"], "hidden": ["tokens"]])
     store.set(legacy, forKey: PanelCardLayout.defaultsKey)
     layout = PanelCardLayout.load(store: store)
-    check(layout.order.first == .daily && !layout.isVisible(.tokens) && layout.collapsed == [.tools, .response, .cache],
-          "legacy order and hidden cards survive new defaults")
+    check(layout.order.first == .tokens && layout.isVisible(.tokens) && layout.collapsed == [.tools, .response, .cache],
+          "visible legacy trend becomes the merged usage card")
+    let trendOnly = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "cache"], "collapsed": ["daily"]])
+    check(PanelCardLayout.decoded(from: trendOnly)?.collapsed == [.tokens], "legacy trend-only disclosure")
+    for hidden in [[], ["tokens"], ["daily"], ["tokens", "daily"]] {
+        let old = try! JSONSerialization.data(withJSONObject: [
+            "order": ["daily", "tools", "quota", "cache", "tokens", "tibo", "resetCards", "quotaHistory", "response"],
+            "hidden": hidden + ["response"], "collapsed": ["daily", "tools"]
+        ])
+        let migrated = PanelCardLayout.decoded(from: old)!
+        check(migrated.order == [.tools, .quota, .cache, .tokens, .tibo, .resetCards, .quotaHistory, .response],
+              "merging must retain the local card position and other card ordering")
+        check(migrated.isVisible(.tokens) == (hidden.count < 2) && !migrated.isVisible(.response),
+              "only hiding both old cards should hide the merged card")
+        check(migrated.visibleOrder(for: .ember, summary: true) == [.quota, .tokens, .resetCards],
+              "legacy visibility and custom order never remove or move the summary chart")
+        check(migrated.collapsed == [.tools], "local disclosure takes precedence over trend disclosure")
+        let saved = migrated.encoded()!
+        check(!String(decoding: saved, as: UTF8.self).contains("daily") && PanelCardLayout.decoded(from: saved) == migrated,
+              "migration must be stable after saving the eight-card layout")
+    }
     for id in PanelCardID.allCases { layout.setExpanded(true, for: id) }
     layout.save(store: store)
     check(PanelCardLayout.load(store: store).collapsed.isEmpty, "explicitly opened details survive restart")
     for id in PanelCardID.allCases { layout.setExpanded(false, for: id) }
-    check(layout.collapsed == [.daily, .quotaHistory, .tokens, .tools, .response, .cache], "only interactive cards can collapse")
+    check(layout.collapsed == [.quotaHistory, .tokens, .tools, .response, .cache], "only interactive cards can collapse")
     layout.setVisible(false, for: .cache)
     layout.move(.cache, direction: .up)
     layout.save(store: store)
@@ -103,8 +128,8 @@ case "layoutModel":
     check(!layout.isVisible(.tools) && !layout.visibleOrder.contains(.tools), "hide card")
     layout.setVisible(true, for: .tools)
     check(layout.isVisible(.tools), "re-show card")
-    layout.move(.daily, direction: .up)
-    check(layout.order.firstIndex(of: .daily)! < layout.order.firstIndex(of: .tokens)!, "move up")
+    layout.move(.tokens, direction: .up)
+    check(layout.order.firstIndex(of: .tokens)! < layout.order.firstIndex(of: .tibo)!, "move up")
     var top = PanelCardLayout.default
     top.move(.quota, direction: .up)
     check(top.order == PanelCardID.allCases, "move at top is a no-op")
@@ -112,6 +137,22 @@ case "layoutModel":
     // 默认末位现为「缓存命中」（新增模型响应/缓存命中两卡排在末两位）
     bottom.move(.cache, direction: .down)
     check(bottom.order == PanelCardID.allCases, "move at bottom is a no-op")
+    var dragged = PanelCardLayout.default
+    dragged.setVisible(false, for: .tools)
+    dragged.setExpanded(true, for: .cache)
+    check(dragged.move(.quota, toInsertionIndex: 4)
+        && dragged.order == [.resetCards, .tibo, .tokens, .quota, .quotaHistory, .tools, .response, .cache],
+        "moving downward inserts after the crossed rows in their original order")
+    check(!dragged.move(.quota, toInsertionIndex: 3) && !dragged.move(.quota, toInsertionIndex: 4),
+        "slots immediately before and after the source keep its place")
+    check(!dragged.move(.quota, toInsertionIndex: -1) && !dragged.move(.quota, toInsertionIndex: dragged.order.count + 1),
+        "outside insertion slots are rejected")
+    check(dragged.move(.quota, toInsertionIndex: dragged.order.count) && dragged.order.last == .quota,
+        "moving beyond the last row appends the source")
+    check(dragged.move(.quota, toInsertionIndex: 0) && dragged.order == PanelCardID.allCases,
+        "moving to the first position restores the original order")
+    check(dragged.hidden == [.tools] && dragged.isExpanded(.cache),
+        "dragging leaves both visibility and disclosure preferences unchanged")
     let suiteName = "ui-refinements-\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suiteName)!
     defer { store.removePersistentDomain(forName: suiteName) }
@@ -121,11 +162,11 @@ case "layoutModel":
     check(PanelCardLayout.load(store: store) == .default, "corrupt falls back")
     store.removeObject(forKey: PanelCardLayout.defaultsKey)
     check(PanelCardLayout.load(store: store) == .default, "missing falls back")
-    let patched = PanelCardLayout(order: [.daily, .quota], hidden: [])
-    check(patched.order == [.daily, .quota] + PanelCardID.allCases.filter { $0 != .daily && $0 != .quota },
+    let patched = PanelCardLayout(order: [.tokens, .quota], hidden: [])
+    check(patched.order == [.tokens, .quota] + PanelCardID.allCases.filter { $0 != .tokens && $0 != .quota },
           "missing cards appended in default order")
-    let duplicated = PanelCardLayout(order: [.daily, .daily, .tools], hidden: [])
-    check(duplicated.order == [.daily, .tools] + PanelCardID.allCases.filter { $0 != .daily && $0 != .tools },
+    let duplicated = PanelCardLayout(order: [.tokens, .tokens, .tools], hidden: [])
+    check(duplicated.order == [.tokens, .tools] + PanelCardID.allCases.filter { $0 != .tokens && $0 != .tools },
           "duplicates collapsed")
     check(PanelCardLayout.decoded(from: Data()) == nil, "empty payload rejected")
     let unknown = try! JSONSerialization.data(withJSONObject: ["order": ["daily", "bogus"], "hidden": []])

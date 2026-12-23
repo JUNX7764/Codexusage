@@ -1,7 +1,7 @@
 # CodexUsage 开发说明
 
 > **当前工程事实源**。构建、测试、发布或权限行为发生变化时，应在同一个提交中更新本文。
-> 最后核对：2026-12-12。
+> 暖光面板与构建流程于 2026-12-21 核对。
 
 ## 文档入口与效力
 
@@ -28,6 +28,42 @@
 
 `build.sh` 会重建项目内的 `CodexUsage.app`，替换已有构建产物，并执行 ad-hoc 签名验证。版本号来自 `git describe`；多文件拆分后必须保留合法的 top-level 入口，并同步调整构建脚本。
 
+## 暖光版离线预览
+
+在项目根目录执行以下命令。两个目标都需要 macOS 26 或更新的 SDK，应用最低部署版本仍为 macOS 13。
+
+```bash
+./build.sh --ember-preview
+open ./CodexUsage-Ember.app
+```
+
+这个目标启用编译条件 `EMBER_PREVIEW`，用独立标识 `com.local.codex-usage.ember-preview` 生成双架构预览包。它不附带更新脚本，从 Finder 打开时直接显示双账号样例。点击菜单栏的日出图标可以重新打开，使用 **⚙ → 退出暖光预览** 退出。预览使用内存中的演示数据，切换样式和账号都不保存。正式构建仍使用 `./build.sh`。
+
+下面的命令用于已完成普通构建的工作区。GUI 测试需要本机图形会话，逐条执行。第一项验证白色账号名、额度差值、切换账号、图表选日、明细开合和样式切回。随后检查布局设置、账号趋势、提醒和背景切换。
+
+```bash
+app=./CodexUsage.app/Contents/MacOS/CodexUsage
+"$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+"$app" --visual-preview-ember-test --visual-preview-scan-error  # 本机扫描过期和失败共用一个图标，恢复后消失
+"$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-daily-collapsed
+"$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-details
+# 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏下长短标题居中、匿名悬停和账号切换
+"$app" --visual-preview-ember-test --visual-preview-ember-domains --visual-preview-narrow
+"$app" --visual-preview-ember-sample --visual-preview-ember-domains --visual-preview-hover-test
+"$app" --visual-preview-ember --visual-preview-card-settings-test
+"$app" --visual-preview-ember --visual-preview-account-switcher-test
+"$app" --visual-preview-ember --visual-preview-tibo-multi-test
+"$app" --visual-preview-ember --visual-preview-tibo-flow-test
+"$app" --visual-preview-ember-sample --visual-preview-details --visual-preview-background-test
+
+# README 中的浅色样例。附加 --visual-preview-dark 可检查深色。
+mkdir -p .tmp
+"$app" --visual-preview-ember-sample --visual-preview-content --visual-preview-output="$PWD/.tmp/overview.png"
+"$app" --visual-preview-ember-sample --visual-preview-ember-pro --visual-preview-details --visual-preview-content --visual-preview-output="$PWD/.tmp/details.png"
+```
+
+`--visual-preview-ember` 也可以搭配已有的三账号、Free、空态、过期、临近重置和等待确认夹具。`--visual-preview-ember-zero` 直接注入五小时窗口余量为零的样例。预览不验证真实账号授权、在线额度、用卡、安装或升级。
+
 ## 调试与自检
 
 ```bash
@@ -42,7 +78,7 @@ python3 -m unittest discover -s tests -p 'quota_cycle_history_test.py' -v
 python3 -m unittest discover -s tests -p '*_test.py'
 
 # Shell 语法检查
-bash -n build.sh scripts/update.sh scripts/release.sh
+bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 
 # 真实自检：读取本机凭据、联网拉一次数据后退出；不属于离线测试。跟随当前显示的账号
 # （输出首行 account source 为 cli 或 managed）
@@ -54,6 +90,21 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-dark --visual-preview-events
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=classicMaterial --visual-preview-confirm-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-polish-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-summary-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test --visual-preview-pro
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-test --visual-preview-hide-cards=tibo --visual-preview-narrow --visual-preview-dark
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-card-settings-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts --visual-preview-hover-test
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-pace --visual-preview-narrow --visual-preview-estimate-index=1 --visual-preview-content --visual-preview-output=/tmp/codex-pace.png
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-accounts --visual-preview-estimate-index=3 --visual-preview-content --visual-preview-output=/tmp/codex-estimate.png
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-near-reset
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-quota-reset-waiting
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-dark
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-long
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-states
@@ -72,7 +123,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-daily-collapsed
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-hover-fixture
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-events --visual-preview-output=/tmp/codex-hover.png --visual-preview-hover-index=29
-./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-popover-test=/tmp/codex-popover
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-hide-cards=quota,resetCards,tibo,quotaHistory,tools,response,cache --visual-preview-popover-test=/tmp/codex-popover
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-hover-test
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-empty --visual-preview-empty-failure --visual-preview-tools
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-models
@@ -87,7 +138,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 `--visual-preview-account-switcher` 注入固定的账号夹具（Codex CLI 当前账号、一个托管账号、一个续期失效账号），不读生产账号存储也不读 `~/.codex`。`-test` 变体检查菜单结构、勾选态、高亮联动与动作接线，并经真实动作链切换两次后断言页头邮箱跟随、续期失效行不可选，失败输出 `CodexUsage account switcher test: FAIL: <项>`。`-click-test` 变体用 CGEvent 在真实弹出的菜单上做真实鼠标点击并断言切换生效（合成事件会移动真实光标，结束时移回原位）。`-menu` 变体真实弹出菜单并按屏幕区域截三张图（`-default`、`-row-highlight`、`-add-highlight`，后两张是真实鼠标悬停）；两者都需要真实 GUI 会话，逐个运行且期间不要移动鼠标或点击，面板被外部点击关掉时以非零码退出。账号行必须是标准菜单项（实测 macOS 27：挂自定义视图后系统不画悬停高亮、真实点击不触发 action）。
 
-面板截图与事件回归：
+面板截图与事件回归
+
+`--visual-preview-content` 配合 `--visual-preview-output=...` 直接缓存 AppKit 内容视图，可在不读取桌面图像的情况下检查文字、卡片和图表。它不包含系统窗口投影及真实桌面材质。默认仍先尝试窗口截图，失败后退回应用内容视图。各 GUI 用例逐个运行。测试窗口高度时仅显示本机用量，避免默认八卡已占满屏幕高度上限。窗口稳定在菜单栏图标下方才记录初始位置，展开和收起都要保持上沿不动。
 
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-output=/tmp/codex-panel.png
@@ -95,6 +148,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview --visual-preview-events
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-narrow --visual-preview-account-switcher --visual-preview-events
 ```
+
+`--visual-preview-events` 和 `--visual-preview-hover-test` 使用应用控制关闭的弹窗，仅保留本地事件监听，避免其他应用抢走焦点或外部点击干扰测试。事件回归会主动让出焦点，确认弹窗保持打开，再通过本地事件检查 Esc、窗外点击、重开和刷新。普通预览和正式运行仍使用系统临时弹窗及全局点击监听。
 
 悬停时序回归 `--visual-preview-hover-test` 需要真实 GUI 会话（预览图标会真实出现在菜单栏），逐个运行且运行期间不要移动鼠标：测试先用 `detachTrackingForTesting()` 断开真实 tracking，再以固定几何/指针注入合成驱动状态机；等待步骤经 Timer 调度进入（不能从主队列 dispatch 块内嵌套 `RunLoop.run(until:)`，否则 show/hide 的 asyncAfter 会被饿死，GlmUsage 移植时的实测教训）。失败时输出 `CodexUsage hover test: FAIL <步骤>` 并以非零码退出。
 
@@ -110,7 +165,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 | `Sources/OfficialUsage.swift` | 账号用量只读请求、账号快照校验和严格解析 |
 | `Sources/DailyUsageView.swift` | 日期图表、悬停／键盘查看和工具占比条 |
 | `Sources/QuotaCycleHistory.swift` / `QuotaCycleStore.swift` / `QuotaCycleCoordinator.swift` / `QuotaCycleHistoryView.swift` | 额度轮次状态机、隔离存储、异步协调与原生图表 |
-| `Sources/PanelVisuals.swift` / `DeltaChip.swift` / `AnimatedTokenValue.swift` | 柱形与额度槽几何、环比胶囊、每日数值过渡的纯状态 |
+| `Sources/PanelVisuals.swift` / `DeltaChip.swift` / `DailyUsageComparison.swift` | 柱形与额度槽几何、环比文字、按日比较与缺失判定 |
+| `Sources/PanelPresentation.swift` | 悬停隐私、故障汇总、阅读位置、刷新回执与动效 |
 | `Sources/PanelCustomization.swift` | 卡片布局模型（显隐、顺序、折叠状态，JSON 持久化）与原位卡片设置页 |
 | `Sources/PanelHover.swift` | 悬停显示状态面板的几何/时序纯逻辑、偏好与开合控制器（移植自 GlmUsage） |
 | `Sources/AccountSwitcher.swift` | 账号切换：托管账号凭据存储、App 内 OAuth 登录与 loopback 回调监听、账号菜单行模型与标题排布 |
@@ -138,13 +194,63 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 额度周期历史只消费现有 7d 请求中本次有效的数据，以稳定账户身份派生哈希分区；缺少稳定身份时不落盘。首次周期开始时间是推算，提前重置来源未确认，跨观测缺口不补造轮次；窗口变化须下一样本确认，缺口确认关闭的全程零用量窗口不入史、以锚定样本重启。待核对请求从 `pendingResetRedemptionV1` 迁移到按账号隔离的 `pendingResetRedemptionsV2`。网络请求前先保存操作标识，明确结果先写回待处理记录，周期历史确认保存后才清除。恢复已确认结果仅写历史。重置卡 `already_redeemed` 仅确认原请求，单独出现时即使携带原请求时间也不独立生成边界；已有同操作的 `reset` 证据不会被覆盖。无记录时仅显示状态说明，首条记录到达后恢复完整图表。面板内每屏显示 6 轮，初始浏览最近 12 轮，可继续加载更早轮次；预览不创建真实历史仓库。
 
-九张卡片的显隐与纵向顺序、六张可折叠卡片的开合状态共用本机偏好 `panelCardLayoutV1`。旧布局缺少 `collapsed` 时保留原有显隐与排序，默认收起工具明细、模型响应和缓存命中。空数组表示全部展开。「隐藏」不同于折叠，隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归使用默认布局基线，不读取也不写入生产偏好（截图可用 `--visual-preview-hide-cards=` 注入）。
+正式启动时，未保存 `panel.design.v1` 的用户默认进入暖光概览。已保存的经典或暖光选择继续生效，未知字符串回退经典。暖光概览固定显示剩余额度、今日用量和近 30 天趋势，重置卡沿用显隐选择。切换样式和查看概览都不会改写明细布局。
+
+经典版和暖光明细共用本机偏好 `panelCardLayoutV1`，记录八张卡片的显隐与纵向顺序、五张可折叠卡片的开合状态。旧布局的账号趋势卡并入本机用量，以本机卡的位置和折叠偏好为准，只有两卡都隐藏时才继续隐藏。旧布局缺少 `collapsed` 时保留原有显隐与排序，默认收起工具明细、模型响应和缓存命中。空数组表示全部展开。隐藏的卡片仍照常获取数据，页头、页脚、更新提示与凭据恢复区不参与排序。预览与离线回归不读写生产偏好，普通预览仍以经典版为基线，暖光预览使用 `--visual-preview-ember`。
 
 悬停显示状态面板默认开启：驻留 0.2s 自动打开、离开图标+面板组 0.30s 延迟收起、图标-面板间 8pt 桥区计入保持区、边界判定含 maxX/maxY；悬停打开的面板首次点击（含面板内点击）转固定常开（pin），普通常开点击关闭。开关在面板 ⚙ 设置菜单（「悬停自动展开」），切换即时生效；生产写偏好 `panel.hoverOpen.enabled`，预览不读生产偏好也不落盘（基线默认开，开关只翻运行时状态）。悬停打开与点击打开共用 `AppDelegate.openPanel(byHover:)` 的「打开即最新」全路径；面板关闭时 `popoverDidClose` 幂等复位呈现标记并丢弃未决 hover 转换。
 
 开机自启默认开启：无显式关闭记录（偏好键 `launchAtLogin.enabled`）且 LaunchAgent plist 缺失时，真实启动路径自动安装（Translocation 下静默跳过、写失败仅记日志）；显式关闭写偏好阻止下次自动装回。开关在面板 ⚙ 设置菜单（唯一入口，状态源 `model.loginItem`，preview 基线 .on，不触真实文件；底部 checkbox 已移除）；`update.sh` 继续以 plist 存在与否为自启偏好信号，模板由 `AppDelegate.launchAgentPlistContent(label:executablePath:)` 统一生成（self-test 断言其契约）。
 
-设置菜单（右上角 ⚙ 齿轮按钮）为三段式：「外观与布局」（卡片显示与排序、背景样式子菜单标题携带当前态）／「通用设置」（悬停自动展开、开机自启）／「退出 CodexUsage」（⌘Q）。底栏退出按钮已移除，退出仅存设置菜单；面板窗口内的 ⌘Q 由内容根视图 `PanelRootView.performKeyEquivalent` 兜底转交退出。底栏单行：版本胶囊（pillNeutral 样式，`CodexRole.footer.version`，有新版本时右上角亮 accent 圆点）＋更新时间（成功「HH:mm 更新」；7 天窗口或套餐唯一窗口失败/过期时红字「刷新失败」，tooltip 保留最后成功时间原文）＋「数据刷新」pill（`.subtleAccent`，⌘R 经 `makeActionButton` 从 menu item 透传修饰键）。手动刷新在飞位 `manualRefreshInFlight` 仅手动置位（排队等待在飞自动刷新也计在飞），自动轮询不置位，50s 兜底强制清位；闸门真正释放才清位。刷新 pill 的 icon 以 `NSTextAttachment` 合入 attributed title（不走 `imagePosition` 默认排布），宽度按合成串实测 + 相等约束保证左右边距对称；`--visual-preview-quit-hover` 预览旗标已随退出按钮移除，底栏回归走 `verifyFooterChromeForPreview`。
+菜单栏按实际最宽一行计算宽度，只有过期行绘制告警，不预留第三位数字。额度悬停与键盘聚焦只在当前行替换时间。5 小时和 7 天窗口以各账号原始剩余比例乘完整周期时长，按匀速折算。进度差使用显示的整数余量减去取整后的匀速刻度，负值显示「超前消耗」，正值显示「节余」，相等显示「进度正常」。重置时间只影响参考线和进度差。没有有效参考线时保留原始时间提示。
+
+卡片排序支持把手、标题、留白拖动，位移达到 4 pt 才进入拖动态。放手后按插入线位置一次保存。按 Esc 或拖出列表放手取消，保持显隐与折叠偏好。设置页回归还验证原生鼠标事件、拖动取消以及点击文字切换显隐。
+
+Tibo 事件与 ETag 在主线程按刷新代次一起接收。5 分钟完整刷新中的 200 和有缓存的 304 都会检查提前提醒，失败仅检查过期。预告按事件身份、阶段和分钟级窗口去重，确认按身份和确认依据去重，部分到账升级为原帖确认可再提醒一次。首次成功时静默记录确认历史，此后新确认最多回看 24 小时，已知预告转为确认时兼容缺失确认时间。确认未读保留 24 小时，预告到期撤下，不自动推断已生效。偏好和公共事件去重状态保存在 UserDefaults 的 `tiboAlert.*`，与账号无关。
+
+依据 [AIHOT OpenAPI](https://aihot.news/openapi-v1.json) 的 `CodexResetEvent`，应用匿名访问 [recent](https://aihot.news/api/v1/codex-resets/recent)，请求声明 gzip。2026-12-19 实测近期 3 条和[完整历史](https://aihot.news/api/v1/codex-resets) 71 条，后者包括 54 条确认、16 条过窗推算和 1 条预告。完整历史仅供核验，应用不轮询它。
+
+| 上游字段 | 处理 |
+| --- | --- |
+| `announced` 且有有效预告、改期 | 系统通知、铃铛和顶部横幅。时间来自 AIHOT 的 `estimate`，不承诺个人到账时间 |
+| `direct_reset` + `confirmed` | 一次系统通知，卡片内绿色勾选。查看可读确认依据，默认不显示铃铛或横幅 |
+| `reset_credit` + `confirmed` | 保留系统通知、铃铛和横幅 |
+| `confirmationBasis=source_post` | 用 `confirmedAt` 匹配原帖发布时间，只有匹配到 Tibo 的帖子才标为 Tibo 确认 |
+| `confirmationBasis=receipt_review` | 只标为部分账号核实到账。优先展示 `occurredOn` 的北京时间日期，不拿收录时间推断到账时间 |
+| `presentation.status=likely_completed` 或 `expired_unconfirmed` | 不推断为确认，不发临近提醒 |
+
+预告与确认按同类型的事件 ID 或相同预告帖 ID 关联。确认时撤销旧通知，仍保留无关预告。首次载入不补发历史。公开动态不改写个人额度和重置卡。
+
+菜单栏按实际窗口数排版。单窗口（例如 7D、30D）在 21 pt 高的图像内绘制 2.5 pt 余量条，长度按同一行的剩余百分比计算，左侧铃铛单独占位。过期或无数据时居中显示原有文字，0% 保留底槽。双窗口保留两行。演示包默认选中 Pro 单窗口账号，命令行单账号预览可用 `--visual-preview-tibo --visual-preview-pro` 复现，去掉 `--visual-preview-pro` 可对照双窗口。
+
+`--visual-preview-tibo` 依次注入历史和一条次日 02:00–08:00（北京时间）的预告，普通预览不访问系统通知或生产偏好。与 `--visual-preview-output` 合用时还会生成同名 `.bar.png` 菜单栏图。加 `-test` 的交互用例检查开关、悬停未读、查看定位、隐藏卡片、改期和关闭。测试真实通知仅使用独立演示包，复制新构建的 app，改 Bundle ID 为 `com.local.codex-usage.tibo-preview` 后重新签名。该包从 Finder 或通知启动也始终使用演示数据，系统通知带「模拟」标记。授权状态与正式应用分开，成功提交通知不代表横幅一定可见。
+
+演示包启动时自动模拟预告，12 秒后确认，齿轮菜单可重播或立即确认。命令行用 `--visual-preview-tibo-flow-test` 验证切换、轻提示、查看和发卡确认。截图参数 `--visual-preview-tibo-flow`、`--visual-preview-tibo-flow-confirmed`、`--visual-preview-tibo-flow-receipt`、`--visual-preview-tibo-flow-credit` 分别展示预告、原帖确认、部分到账和发卡确认，均通过正式解析器读取合成数据。
+
+多账号模拟与独立演示包使用同一份夹具。Pro 账号有一张约 6 小时后到期、一张 14 天后到期的卡，Plus 账号无卡。切换时菜单栏、卡片与账号用量联动，Tibo 未读保持不变。以下命令仅使用模拟数据，在 GUI 会话下逐条运行。
+
+```bash
+mkdir -p .tmp
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi --visual-preview-output="$PWD/.tmp/pro.png"
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi-plus --visual-preview-narrow --visual-preview-output="$PWD/.tmp/plus.png"
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-tibo-multi-test --visual-preview-narrow
+```
+
+`ResetExpiryHint` 按本地截止时间显示 72 小时和 24 小时两档提示。临期系统通知仅在当前账号明细核验成功、卡可用、用卡状态已确定、系统开关和已有授权都允许时投递。后台账号的摘要不包含到期时间。通知按账号、卡 ID 和截止时间的 SHA-256 摘要去重，`resetExpiry.history.v1` 只保存摘要、截止时间和随机通知 ID。失效或切号时撤回已投递通知，保留未过期的去重记录。从通知启动时等首次明细核验成功再定位，临时展示隐藏卡不改布局偏好。分批进入 24 小时时，仅新卡触发推送，内容按当前全部临期卡的总数和最早到期时间合并。演示包只投递模拟 Tibo 通知，离线自检用内存替身验证临期通知和点击，不调用系统通知服务。
+
+齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定、刷新或处理提醒保留悬停脱敏状态。点匿名行先进入账号菜单，点「核对账号」只解除当前面板脱敏，后续用卡仍走原确认流程。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。手动刷新失败时底部提示保留 5 秒，按板块计数。点击单项定位具体原因，目标隐藏、折叠或多项失败时展开详情，不更改卡片偏好。后台刷新不播放入场动画。
+
+齿轮菜单在「外观与布局」中依次显示面板样式、背景样式、卡片显示与排序。前两行使用标准菜单项和右对齐制表位。名称、当前选项及高亮颜色由 `Sources/PanelSettingsMenu.swift` 提供，子菜单勾选来自各自的偏好。隐私项使用系统缩进，关闭悬停自动展开时只禁用子项，保留勾选。修改这里时分别跑 `--visual-preview-card-settings-test`、`--visual-preview-background-test` 和 `--visual-preview-hover-test`，再弹出原生菜单检查长短选项、浅深色、高亮、勾选和方向键导航。
+
+`--visual-preview-polish-test` 和 `--visual-preview-tibo-test` 将测试面板高度限制在 660 pt 内，确保高分辨率竖屏也能实际滚动。普通预览与正式面板高度不变。
+
+`--visual-preview-polish-test` 验证页头热区、标题点击、快速刷新、失败详情、用卡警告、悬停脱敏及阅读位置。`--visual-preview-summary-test` 覆盖摘要与异常分支。`--visual-preview-events` 还检查日图固定基准、差值、缺失和刷新保留。
+
+可用多账号和周期历史组合验证长列表滚动、悬停和重新打开后的阅读位置。
+
+```bash
+./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-long --visual-preview-tools --visual-preview-quota-history=25 --visual-preview-quota-accounts --visual-preview-polish-test
+```
 
 账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号摘要由独立队列处理，最多同时查询两个，主刷新不等待它们。仅用于菜单的结果不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
 
@@ -177,4 +283,8 @@ scripts/release.sh vX.Y.Z   # 具体版本号发布前确定，只发正式版
 - 2026-11-10：全仓审查后复验——构建、签名验证和离线自检通过；34 项脚本测试全部通过（移除了本应用不存在的 `--peak-test` 死测试后无跳过项）；三个 Shell 脚本语法检查通过。
 - 尚无证据表明所有版本都在 macOS 13、14、15 或干净用户环境完成实机验收。部署目标为 macOS 13 不等同于完成兼容性验证。
 
-面板背景使用 macOS 26+ SDK 构建，运行目标仍为 macOS 13+。旧系统的液态玻璃选择降级为经典毛玻璃；系统降低透明度时暂时显示纯色。更新说明来自选中的可安装 Release，确认后才启动更新。
+面板背景使用 macOS 26+ SDK 构建，运行目标仍为 macOS 13+。`Sources/PanelMaterial.swift` 处理背景渐变、卡片材质与文字配色。液态玻璃在卡片底层使用系统标准玻璃，经典毛玻璃沿用弹窗模糊并减少透色。旧系统上的液态玻璃偏好回退为经典毛玻璃。系统降低透明度时临时使用纯色，不覆盖已选样式。
+
+`--visual-preview-background=` 支持 `solid`、`liquidGlass` 和 `classicMaterial`。`--visual-preview-background-test` 通过菜单切换样式并模拟局部更新，检查卡片尺寸、材质、鼠标穿透、页脚和滚动位置。使用真实窗口预览比较深浅色和不同底色，内容视图缓存不包含完整的系统合成效果。
+
+更新说明来自选中的可安装 Release，确认后才启动更新。`--visual-preview-confirm-test` 也检查切换材质时长说明的滚动位置。

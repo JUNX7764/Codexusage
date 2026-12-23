@@ -40,6 +40,7 @@ enum ExternalTokenScanner {
         /// 无法将这些调用归属到具体模型，因此只显示缺数提示。
         var nowledgeUnreportedCalls: [Int64]?
         var nowledgeSampleDay: String?
+        var dailyTotals: [String: Double] = [:]
     }
 
     /// 按文件增量扫描状态：offset 为已消费字节数，days 为按日聚合 [input, output]
@@ -713,6 +714,7 @@ enum ExternalTokenScanner {
         }
         var r = Result()
         for (day, v) in allDays where v.count >= 2 && day >= d30Key && day <= todayKey {
+            r.dailyTotals[day] = v[0] + v[1]
             r.thirty.input += v[0]; r.thirty.output += v[1]
             if day >= d7Key { r.seven.input += v[0]; r.seven.output += v[1] }
             if day >= todayKey { r.today.input += v[0]; r.today.output += v[1] }

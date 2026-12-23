@@ -4,6 +4,11 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$DIR/CodexUsage.app"
+SWIFT_FLAGS=(-O)
+if [[ "${1:-}" == "--ember-preview" ]]; then
+    APP="$DIR/CodexUsage-Ember.app"
+    SWIFT_FLAGS+=(-D EMBER_PREVIEW)
+fi
 
 # 版本注入：tag 即版本（git describe），无 tag 退化短 hash，未提交改动追加 -dirty。
 # 打包时写进产物 Info.plist 自定义键（CUBuildVersion），app 运行时读 Bundle——不能生成第二个 .swift：
@@ -47,10 +52,10 @@ cp "$DIR/CodexUsage.swift" "$BUILD_TEMP/main.swift"
 # Sources 只放随应用编译的模块。离线自检仍随包提供，唯一顶层入口为 main.swift。
 SOURCES=("$DIR"/Sources/*.swift)
 for ARCH in arm64 x86_64; do
-    swiftc -O -target ${ARCH}-apple-macos13.0 -import-objc-header "$DIR/vendor/zstd_bridge.h" \
+    swiftc "${SWIFT_FLAGS[@]}" -target ${ARCH}-apple-macos13.0 -import-objc-header "$DIR/vendor/zstd_bridge.h" \
         -o "$BUILD_TEMP/CodexUsage-${ARCH}" "$BUILD_TEMP/main.swift" "${SOURCES[@]}" "$BUILD_TEMP/zstd_${ARCH}.o"
 done
-lipo -create -output "$DIR/CodexUsage-bin" \
+lipo -create -output "$BUILD_TEMP/CodexUsage-bin" \
     "$BUILD_TEMP/CodexUsage-arm64" "$BUILD_TEMP/CodexUsage-x86_64"
 
 echo "== 打包 .app =="
@@ -59,7 +64,8 @@ mkdir -p "$APP/Contents/MacOS"
 mkdir -p "$APP/Contents/Resources"
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
 cp "$DIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-mv "$DIR/CodexUsage-bin" "$APP/Contents/MacOS/CodexUsage"
+cp "$DIR/Resources/QuotaMark.png" "$APP/Contents/Resources/QuotaMark.png"
+mv "$BUILD_TEMP/CodexUsage-bin" "$APP/Contents/MacOS/CodexUsage"
 chmod +x "$APP/Contents/MacOS/CodexUsage"
 
 # 产物版本号取 describe 的数字前缀（v1.0.0 / v1.0.0-3-gx → 1.0.0）；无 tag 时 0.0.0
@@ -76,8 +82,13 @@ esac
 
 # 就地更新脚本随包内置：app 菜单点击更新时由后台作业运行（从 GitHub Releases 下载
 # 发布包替换，不依赖 clone 目录），见 CodexUsage.swift onUpdateApp
-cp "$DIR/scripts/update.sh" "$APP/Contents/Resources/update.sh"
-chmod +x "$APP/Contents/Resources/update.sh"
+if [[ "${1:-}" == "--ember-preview" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.codex-usage.ember-preview" \
+        -c "Set :CFBundleName CodexUsage-Ember" -c "Set :CFBundleDisplayName CodexUsage 暖光预览" "$APP/Contents/Info.plist"
+else
+    cp "$DIR/scripts/update.sh" "$APP/Contents/Resources/update.sh"
+    chmod +x "$APP/Contents/Resources/update.sh"
+fi
 
 # zstd 解码已编译进主二进制（见上方 cc 步骤），无额外运行时依赖
 

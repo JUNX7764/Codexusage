@@ -8,68 +8,112 @@ enum UsageComparison {
             case .insufficient: return "数据不足"
             case .unchanged: return "持平"
             case .fromZero(let value): return "由 0 增至 " + Fmt.tokensAbbr(value)
-            case .percent(let value): return String(format: "%@%.0f%%", value > 0 ? "+" : (value < 0 ? "−" : ""), abs(value))
+            case .percent(let value):
+                // 只有本期确实为 0 才显示 −100%。保留小额用量与零用量的区别。
+                if value > -100 && value <= -99.5 {
+                    return value < -99.99 ? "降幅>99.99%" : String(format: "−%.2f%%", -value)
+                }
+                return String(format: "%@%.0f%%", value > 0 ? "+" : (value < 0 ? "−" : ""), abs(value))
             }
         }
     }
     struct Item {
         let value: Value
         let description: String
+        // 两段范围的日期说明始终独立，合并提示只看共同原因。
+        let unavailableReason: String?
     }
     static func compare(_ current: Double, _ prior: Double) -> Value {
         guard current.isFinite, prior.isFinite, current >= 0, prior >= 0 else { return .insufficient }
         if prior == 0 { return current == 0 ? .unchanged : .fromZero(current) }
         if current == prior { return .unchanged }
-        return .percent((current - prior) / prior * 100)
+        let change = (current - prior) / prior * 100
+        // 量级相差超过 Double 精度时，减法也可能把非零用量舍掉。
+        return .percent(current > 0 ? max(change, (-100.0).nextUp) : -100)
     }
-    /// 以本地今日为 D：日环比 = 今日（未结束）对比昨日；周环比 = 最近 7 日（含今日）对比此前 7 日。
-    /// 官方日桶尚未包含当日时，允许的兼容场景可传入本机合并今日用量，并标明来源。
-    static func evaluate(snapshot: OfficialUsageSnapshot?, now: Date, todayFill: Double? = nil) -> (Item, Item) {
-        let source = "来源：官方账号用量"
-        let weeklyFormula = "两组7日总量比较：（最近7日总量−前7日总量）÷前7日总量×100%"
-        func unavailable(_ reason: String) -> (Item, Item) {
-            let daily = Item(value: .insufficient, description: source + "；" + reason)
-            let weekly = Item(value: .insufficient, description: source + "；" + reason + "；" + weeklyFormula)
-            return (daily, weekly)
+    /// 今日和图表取值保持一致。账号历史只使用官方数据。
+    static func evaluate(snapshot: OfficialUsageSnapshot?, now: Date, estimate: AccountTodayEstimate? = nil) -> (Item, Item) {
+        let today = LocalScanDay.key(now)
+        let local = estimate?.preferred(on: today, over: snapshot)
+        let source = local == nil ? "来源：官方账号用量" : "今日为本机估算，历史为官方账号用量"
+        let issue: String?
+        if let snapshot {
+            let age = now.timeIntervalSince(snapshot.fetchedAt)
+            if snapshot.days.isEmpty { issue = "尚未取得每日数据" }
+            else if age < 0 { issue = "查询时间异常" }
+            else { issue = age > UsageFreshness.staleSeconds ? "查询结果已过期" : nil }
+        } else { issue = "尚未取得数据" }
+        return evaluate(now: now, source: source, issue: issue) { date in
+            if date == today, let local { return .scanned(local) }
+            switch snapshot?.day(date) ?? .missing {
+            case .reported(let amount): return .reported(amount)
+            case .inferredZero: return .inferredZero
+            case .missing: return .missing
+            }
         }
-        guard let snapshot = snapshot else { return unavailable("尚未取得数据") }
-        guard !snapshot.days.isEmpty else { return unavailable("尚未取得每日数据") }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current; formatter.calendar = calendar
-        formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-        let dates = (0..<14).map {
-            formatter.string(from: calendar.date(byAdding: .day, value: -$0, to: now)
-                ?? now.addingTimeInterval(Double(-$0) * 86400))
+    }
+
+    static func evaluate(local: LocalUsageTrend?, now: Date) -> (Item, Item) {
+        let issue = local == nil ? "尚未取得本机数据" : local?.comparisonIssue(at: now)
+        return evaluate(now: now, source: "来源：本机用量（全部账号和工具）", issue: issue) { date in
+            local?.entry(on: date) ?? .missing
+        }
+    }
+
+    /// 按本地日历对比今日与昨日、最近 7 日（含今日）与此前 7 日。两段各自检查数据完整性。
+    private static func evaluate(now: Date, source: String, issue: String?,
+                                 entry: (String) -> DailyUsageEntry) -> (Item, Item) {
+        let weeklyFormula = "两组7日总量比较：（最近7日总量−前7日总量）÷前7日总量×100%"
+        let dates = LocalUsageTrend.dateKeys(ending: now, count: 14)
+        guard dates.count == 14 else {
+            let invalid = Item(value: .insufficient, description: source + "；日期异常", unavailableReason: "日期异常")
+            return (invalid, invalid)
+        }
+        let entries = dates.map(entry)
+        let amounts = entries.map { day -> Double? in
+            switch day {
+            case .reported(let value), .scanned(let value): return value
+            case .inferredZero: return 0
+            case .missing: return nil
+            }
+        }
+        func item(_ range: String, length: Int) -> Item {
+            let prefix = source + "；" + range
+            if let issue {
+                return Item(value: .insufficient, description: prefix + "；" + issue, unavailableReason: issue)
+            }
+            let indexes = 0..<(2 * length)
+            let missing = indexes.filter { amounts[$0] == nil }.map { dates[$0] }
+            guard missing.isEmpty else {
+                return Item(value: .insufficient, description: prefix + "；缺少日期：" + missing.joined(separator: "、"),
+                            unavailableReason: "每日数据不全")
+            }
+            let current = amounts.prefix(length).compactMap { $0 }.reduce(0, +)
+            let prior = amounts.dropFirst(length).prefix(length).compactMap { $0 }.reduce(0, +)
+            let value = compare(current, prior)
+            let inferred = entries.prefix(2 * length).contains(.inferredZero)
+            let note = value == .insufficient ? "；数值无效" : (inferred ? "；范围内无活动记录日期按 0 计" : "")
+            let detail = length == 1 && value != .insufficient
+                ? "\n今日暂计 \(Fmt.tokensAbbr(current)) Token，昨日全天 \(Fmt.tokensAbbr(prior)) Token" : ""
+            return Item(value: value, description: prefix + note + detail, unavailableReason: value == .insufficient ? "数值无效" : nil)
         }
         let dailyRange = "\(dates[0]) 对比 \(dates[1])（今日未结束）"
         let weeklyRange = "\(dates[6]) 至 \(dates[0]) 对比 \(dates[13]) 至 \(dates[7])（今日未结束）；\(weeklyFormula)"
-        let age = now.timeIntervalSince(snapshot.fetchedAt)
-        let ageReason: String? = age < 0 ? "查询时间异常" : (age > UsageFreshness.staleSeconds ? "查询结果已过期" : nil)
-        func item(_ range: String, indexes: Range<Int>, current: Range<Int>, prior: Range<Int>) -> Item {
-            let prefix = source + "；" + range
-            if let ageReason = ageReason { return Item(value: .insufficient, description: prefix + "；" + ageReason) }
-            func value(_ index: Int) -> Double? {
-                switch snapshot.day(dates[index]) {
-                case .reported(let amount): return amount
-                case .inferredZero: return 0
-                case .missing: return index == 0 ? todayFill : nil
-                }
-            }
-            let missing = indexes.filter { value($0) == nil }.map { dates[$0] }
-            guard missing.isEmpty else { return Item(value: .insufficient, description: prefix + "；缺少日期：" + missing.joined(separator: "、")) }
-            func total(_ range: Range<Int>) -> Double {
-                range.reduce(0.0) { sum, index in sum + (value(index) ?? 0) }
-            }
-            let value = compare(total(current), total(prior))
-            let inferred = indexes.contains { snapshot.day(dates[$0]) == .inferredZero }
-            let usedFill = indexes.contains(0) && snapshot.day(dates[0]) == .missing && todayFill != nil
-            let note = (value == .insufficient ? "；数值无效" : (inferred ? "；范围内无活动记录日期按 0 计" : ""))
-                + (usedFill ? "；今日为本机补值" : "")
-            return Item(value: value, description: prefix + note)
-        }
-        return (item(dailyRange, indexes: 0..<2, current: 0..<1, prior: 1..<2),
-                item(weeklyRange, indexes: 0..<14, current: 0..<7, prior: 7..<14))
+        return (item(dailyRange, length: 1), item(weeklyRange, length: 7))
+    }
+}
+
+extension LocalUsageTrend {
+    func entry(on day: String) -> DailyUsageEntry {
+        guard let value = days[day], value.isFinite, value >= 0 else { return .missing }
+        return .reported(value)
+    }
+
+    func comparisonIssue(at now: Date) -> String? {
+        guard sampleDay == LocalScanDay.key(now) else { return "今日尚未扫描" }
+        let age = now.timeIntervalSince(sampledAt)
+        if age < 0 { return "扫描时间异常" }
+        if age > UsageFreshness.staleSeconds { return "本机数据已过期" }
+        return isPartial ? "本机数据不完整" : nil
     }
 }
