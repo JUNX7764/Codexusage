@@ -1454,6 +1454,56 @@ enum CodexOfflineRegression {
                     + "\"message\":{\"model\":\"\(model)\",\"usage\":{"
                     + "\"input_tokens\":\(Int(inTok)),\"output_tokens\":\(Int(outTok))}}}"
             }
+            // 时区改变而文件未改动：UTC 的 D−30、D−7、D−1 分别移入上海的三个窗口。
+            // 用同一缓存往返切换，不改机器时区；覆盖模型、响应、外部工具的分项及旧版无时区缓存。
+            do {
+                let utc = TimeZone(secondsFromGMT: 0)!
+                let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+                let instant = Fmt.iso("2026-12-14T08:00:00Z")!
+                let codexDir = root.path + "/zone-codex", toolDir = root.path + "/zone-tool"
+                let localState = root.appendingPathComponent("zone-codex.json")
+                let toolState = root.appendingPathComponent("zone-tool.json")
+                let model = "gpt-zone"
+                var localLog = runContext(model, instant.addingTimeInterval(-31 * 86400))
+                var toolLog = ""
+                for (i, day) in ["2026-11-14", "2026-12-07", "2026-12-13"].enumerated() {
+                    let at = Fmt.iso(day + "T17:30:00Z")!
+                    localLog += runTaskStart(at.addingTimeInterval(-5)) + runRecord(at, 90, 30, 0, 10)
+                    localLog += event((i + 1) * 100, at)
+                    toolLog += extLine(model, at, inTok: 40, outTok: 10) + "\n"
+                }
+                for (dir, name, log) in [(codexDir, "rollout-2026-11-14T17-30-00-z.jsonl", localLog),
+                                         (toolDir, "z.jsonl", toolLog)] {
+                    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                    try log.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.modificationDate: instant], ofItemAtPath: dir + "/" + name)
+                }
+                func checkZone(_ zone: TimeZone, counts: [Double]) throws {
+                    let local = TokenScanner.scan(root: codexDir, statePath: localState.path, now: instant, timeZone: zone)
+                    let tool = ExternalTokenScanner.scan(roots: [toolDir], hermesDB: nil, statePath: toolState.path,
+                                                         now: instant, timeZone: zone)
+                    let periods = [local.today, local.seven, local.thirty]
+                    try expect(local.error == nil && periods.map { $0.total } == counts.map { $0 * 100 }
+                               && periods.map { $0.models[model]?.total ?? 0 } == counts.map { $0 * 100 }
+                               && periods.map { $0.runs[model]?.sumInput ?? 0 } == counts.map { $0 * 90 },
+                               "Codex local-day cache reused across time zones: \(zone.identifier)")
+                    let tools = [tool.today, tool.seven, tool.thirty]
+                    try expect(tool.error == nil && tools.map { $0.total } == counts.map { $0 * 50 }
+                               && tools.map { $0.models[model]?.total ?? 0 } == counts.map { $0 * 50 }
+                               && tool.tools["Proma"]?.map { $0.total } == counts.map { $0 * 50 },
+                               "external local-day cache reused across time zones: \(zone.identifier)")
+                }
+                try checkZone(utc, counts: [0, 1, 2])
+                try checkZone(shanghai, counts: [1, 2, 3])
+                try checkZone(utc, counts: [0, 1, 2])
+                for path in [localState, toolState] {
+                    var old = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [String: Any]
+                    old.removeValue(forKey: "fileTimeZone")
+                    try JSONSerialization.data(withJSONObject: old).write(to: path, options: .atomic)
+                }
+                try checkZone(shanghai, counts: [1, 2, 3])
+            }
+
             let fileA = extRootA + "/a.jsonl"
             let fileB = extRootB + "/nested/b.jsonl"   // 嵌套目录也必须枚举到
             let fileC = extRootA + "/old.jsonl"

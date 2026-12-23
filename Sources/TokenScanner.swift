@@ -109,7 +109,12 @@ enum TokenScanner {
     }
     // Model dimensions require one rebuild; aggregate totals keep the original accounting rules.
     // v4：新增 recordDaysByModel 字段；v5 扩展为 15 值布局（补齐 timedOut）并支持增量迁移重建。
-    struct State: Codable { var version: Int = 5; var files: [String: FileEntry] = [:]; var sampleDate: String? }
+    struct State: Codable {
+        var version: Int = 5
+        var files: [String: FileEntry] = [:]
+        var sampleDate: String?
+        var fileTimeZone: String?
+    }
     struct Result {
         var today = Stats()
         var seven = Stats()
@@ -145,19 +150,6 @@ enum TokenScanner {
     private static let callOutputNeedle = Data("call_output".utf8)
     private static let taskStartNeedle = Data("\"task_started\"".utf8)
 
-    private static var dayFmt: DateFormatter {
-        let key = "CodexUsage.TokenScanner.dayFmt"
-        let dict = Thread.current.threadDictionary
-        if let cached = dict[key] as? DateFormatter { return cached }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.timeZone = .autoupdatingCurrent
-        f.dateFormat = "yyyy-MM-dd"   // 事件本地日；旧数据无时间时回退文件名
-        dict[key] = f
-        return f
-    }
-
     private static func realPath(_ p: String, cache: inout [String: String]) -> String {
         if let hit = cache[p] { return hit }
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
@@ -173,17 +165,29 @@ enum TokenScanner {
     static func scan(root: String = sessionsRoot,
                      statePath: String = defaultStatePath,
                      now: Date = Date(),
-                     legacyStatePath: String? = nil) -> Result {
+                     legacyStatePath: String? = nil,
+                     timeZone: TimeZone = .current) -> Result {
         lock.lock(); defer { lock.unlock() }
         let loaded = loadState(at: statePath, legacyStatePath: legacyStatePath)
         var st = loaded.state
         var dirty = loaded.migrated
+        if st.fileTimeZone != timeZone.identifier {
+            // 日桶已丢失具体时刻，不能平移日期或从旧 offset 续扫。
+            // 无时区的旧版缓存沿用 v4 迁移策略：可读时重建，暂不可读时保留旧值。
+            if st.fileTimeZone == nil {
+                for path in st.files.keys { st.files[path]?.needsRebuild = true }
+            } else {
+                st.files.removeAll()
+            }
+            st.fileTimeZone = timeZone.identifier
+            dirty = true
+        }
         var pathCache: [String: String] = [:]
         // 窗口口径：含今天共 7 / 30 个日历日（起算日 = 今天 −6 / −29 天）
-        let df = dayFmt
+        let df = LocalScanDay.formatter(in: timeZone)
         let todayKey = df.string(from: now)
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
+        calendar.timeZone = timeZone
         let dayStart = calendar.startOfDay(for: now)
         let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
         let cutoff7 = df.string(from: calendar.date(byAdding: .day, value: -6, to: now) ?? now.addingTimeInterval(-6 * 86400))
@@ -224,7 +228,7 @@ enum TokenScanner {
                 let name = url.lastPathComponent
                 guard name.hasPrefix("rollout-"),
                       name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst"),
-                      let fallbackDay = dayFromFilename(name) else { continue }
+                      let fallbackDay = dayFromFilename(name, formatter: df) else { continue }
                 let compressed = name.hasSuffix(".zst")
                 // During compression both representations may coexist; count the live file once.
                 if compressed && FileManager.default.fileExists(atPath: String(url.path.dropLast(4))) { continue }
@@ -557,10 +561,10 @@ enum TokenScanner {
         return r
     }
 
-    private static func dayFromFilename(_ name: String) -> String? {
+    private static func dayFromFilename(_ name: String, formatter: DateFormatter) -> String? {
         guard name.count >= 18 else { return nil }
         let day = String(name.dropFirst("rollout-".count).prefix(10))
-        return dayFmt.date(from: day) == nil ? nil : day
+        return formatter.date(from: day) == nil ? nil : day
     }
 
     private static func add(_ s: inout Stats, _ values: [Double]) {

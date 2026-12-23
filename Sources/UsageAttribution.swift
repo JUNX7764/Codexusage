@@ -50,6 +50,20 @@ enum LocalUsageMerge {
 
 /// Preserve the local calendar day used by the scanner, including across timezone changes.
 enum LocalScanDay {
+    // 用同一个时区快照计算本轮窗口与事件日期。每个线程只保留最近一个时区的格式器。
+    static func formatter(in timeZone: TimeZone) -> DateFormatter {
+        let key = "CodexUsage.LocalScanDay.formatter"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? DateFormatter, cached.timeZone == timeZone { return cached }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = timeZone
+        f.dateFormat = "yyyy-MM-dd"
+        dict[key] = f
+        return f
+    }
+
     static func key(_ date: Date, timeZone: TimeZone = .current) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
