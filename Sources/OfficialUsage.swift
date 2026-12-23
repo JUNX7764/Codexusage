@@ -43,12 +43,14 @@ enum OfficialUsageReader {
         if let metadata = result["metadata"] as? [String: Any], let error = metadata["stats_error"], !(error is NSNull) { return nil }
         guard let stats = (result["stats"] as? [String: Any]) ?? (result["summary"] as? [String: Any]) else { return nil }
         let lifetime = CodexNumber.finite(stats["lifetime_tokens"] ?? stats["lifetimeTokens"]).flatMap { $0 >= 0 && $0.rounded(.towardZero) == $0 ? $0 : nil }
-        let buckets = (stats["daily_usage_buckets"] as? [[String: Any]]) ?? (result["dailyUsageBuckets"] as? [[String: Any]])
+        let rawBuckets = stats["daily_usage_buckets"] ?? result["dailyUsageBuckets"]
         var days: [String: Double] = [:]
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)!; formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-        if let buckets = buckets {
+        // 日期缺口会被视作零用量，不能跳过损坏的元素，也不能把类型错误当成缺少日图。
+        if let rawBuckets, !(rawBuckets is NSNull) {
+            guard let buckets = rawBuckets as? [[String: Any]] else { return nil }
             for bucket in buckets {
                 guard let key = (bucket["start_date"] ?? bucket["startDate"]) as? String, key.count == 10,
                       let date = formatter.date(from: key), formatter.string(from: date) == key,
@@ -58,7 +60,7 @@ enum OfficialUsageReader {
         }
         guard lifetime != nil || !days.isEmpty else { return nil }
         return OfficialUsageSnapshot(lifetime: lifetime, days: days, fetchedAt: now,
-                                     sparsePolicy: buckets != nil && !days.isEmpty ? .officialActivity : .unknown)
+                                     sparsePolicy: days.isEmpty ? .unknown : .officialActivity)
     }
 
     static func request(expected: CodexAuth.Snapshot?) -> URLRequest? {
