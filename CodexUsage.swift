@@ -2766,8 +2766,21 @@ enum UsageBarMetrics {
 }
 
 final class QuotaProgressView: NSView {
-    private static let dotDiameter: CGFloat = 3.2
-    private let ember: Bool
+    enum Style {
+        case classic, emberPrimary, emberSecondary
+
+        var trackHeight: CGFloat {
+            switch self {
+            case .classic: return UsageBarMetrics.height
+            case .emberPrimary: return ExplorerQuotaBarMetrics.primaryHeight
+            case .emberSecondary: return ExplorerQuotaBarMetrics.secondaryHeight
+            }
+        }
+    }
+    private typealias Metrics = ExplorerQuotaBarMetrics
+    private let style: Style
+    private var ember: Bool { style != .classic }
+    private let dotDiameter: CGFloat
     private let remaining: Int?
     let comparison: QuotaOverview.Comparison?
     private let muted: Bool
@@ -2781,13 +2794,15 @@ final class QuotaProgressView: NSView {
     private(set) var showsComparison = false
     var onInteraction: ((Bool) -> Void)?
 
-    init(model: UsagePanelModel.Quota, remaining: Int?, muted: Bool, ember: Bool = false) {
-        self.ember = ember
+    init(model: UsagePanelModel.Quota, remaining: Int?, muted: Bool, style: Style = .classic) {
+        self.style = style
+        let diameter: CGFloat = style == .classic ? 3.2 : Metrics.dotDiameter
+        dotDiameter = diameter
         self.remaining = remaining
         self.muted = muted
         dots = (1..<(model.kind?.divisions ?? 1)).map { _ in
             let dot = CALayer()
-            dot.cornerRadius = Self.dotDiameter / 2
+            dot.cornerRadius = diameter / 2
             dot.masksToBounds = true
             // 过期数据的填充和底轨都是灰色，沿用同一层圆点。
             let overlay = muted ? nil : CALayer()
@@ -2799,9 +2814,9 @@ final class QuotaProgressView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         focusRingType = .default
-        track.cornerRadius = UsageBarMetrics.cornerRadius
+        track.cornerRadius = style.trackHeight / 2
         track.masksToBounds = true
-        fill.cornerRadius = UsageBarMetrics.cornerRadius
+        fill.cornerRadius = track.cornerRadius
         track.addSublayer(fill)
         dots.forEach { track.addSublayer($0.base) }
         layer?.addSublayer(track)
@@ -2810,7 +2825,7 @@ final class QuotaProgressView: NSView {
         layer?.addSublayer(gap)
         marker.cornerRadius = 1
         layer?.addSublayer(marker)
-        heightAnchor.constraint(equalToConstant: ember ? 19 : 16).isActive = true
+        heightAnchor.constraint(equalToConstant: ember ? Metrics.canvasHeight : 16).isActive = true
         let remainingText = remaining.map { muted ? "上次剩余 \($0)%" : "剩余 \($0)%" } ?? "剩余额度未知"
         let hint = comparison.map { "匀速参考 \($0.reference)%" } ?? "匀速参考暂不可用"
         if !ember { toolTip = comparison?.detail == nil ? remainingText : model.allowanceHelp }
@@ -2889,26 +2904,27 @@ final class QuotaProgressView: NSView {
     override func layout() {
         super.layout()
         let value = CGFloat(max(0, min(100, remaining ?? 0))) / 100
-        let barY = (bounds.height - UsageBarMetrics.height) / 2 + 1
+        let height = style.trackHeight
+        let barY = (bounds.height - height) / 2 + (ember ? 0 : 1)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         track.frame = backingAlignedRect(CGRect(x: 0, y: barY, width: bounds.width,
-            height: UsageBarMetrics.height), options: .alignAllEdgesNearest)
+            height: height), options: .alignAllEdgesNearest)
         fill.frame = CGRect(x: 0, y: 0, width: track.bounds.width * value, height: track.bounds.height)
         marker.isHidden = comparison == nil || bounds.width <= 0
         gap.isHidden = true
         if let comparison, bounds.width > 0 {
             let reference = bounds.width * CGFloat(comparison.fraction)
-            let width = min(CGFloat(4), bounds.width)
+            let width = min(ember ? Metrics.markerWidth : 4, bounds.width)
             let x = min(max(0, reference - width / 2), bounds.width - width)
-            marker.borderWidth = 1 / (window?.backingScaleFactor ?? 1)
-            let inset: CGFloat = ember ? 3.5 : 2
-            marker.frame = backingAlignedRect(CGRect(x: x, y: barY - inset, width: width,
-                height: UsageBarMetrics.height + 2 * inset), options: .alignAllEdgesNearest)
+            marker.borderWidth = ember ? Metrics.markerBorder : 1 / (window?.backingScaleFactor ?? 1)
+            let markerHeight = ember ? Metrics.markerHeight : height + 4
+            marker.frame = backingAlignedRect(CGRect(x: x, y: barY + (height - markerHeight) / 2,
+                width: width, height: markerHeight), options: .alignAllEdgesNearest)
             if showsComparison && comparison.difference != 0 {
                 let actual = bounds.width * value
                 gap.frame = backingAlignedRect(CGRect(x: min(actual, reference), y: 0, width: abs(actual - reference),
-                    height: 2), options: .alignAllEdgesNearest)
+                    height: ember ? Metrics.gapHeight : 2), options: .alignAllEdgesNearest)
                 gap.isHidden = gap.bounds.width == 0
             }
         }
@@ -2917,7 +2933,7 @@ final class QuotaProgressView: NSView {
     }
 
     private func layoutDots() {
-        let diameter = Self.dotDiameter
+        let diameter = dotDiameter
         let width = track.bounds.width
         let y = (track.bounds.height - diameter) / 2
         let fillEnd = fill.frame.maxX

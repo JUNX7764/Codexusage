@@ -176,6 +176,17 @@ enum EmberRegression {
             return NSApp.sendAction(action, to: item.target, from: item)
         }
         func entries() -> [String] { views(EmberReading.self).map { $0.value.stringValue } }
+        func quotaGeometry(_ heights: [CGFloat]) -> Bool {
+            root.layoutSubtreeIfNeeded()
+            guard let section = views(EmberQuotaSection.self).first,
+                  section.readings.count == heights.count else { return false }
+            return zip(section.readings, heights).allSatisfy { row, height in
+                let meter = row.meter
+                let frame = meter.convert(meter.bounds, to: section)
+                return abs(frame.minX - 21) < 0.5 && abs(section.bounds.maxX - frame.maxX - 21) < 0.5 &&
+                    meter.layer?.sublayers?.first?.frame.height == height
+            }
+        }
         let details = "CodexRole.footer.details"
         let layout = panel.panelLayout
         guard verifyTabs(in: root, values: ["5H 86% · 7D 64%", "5H — · 7D 72%"], plans: ["Plus", "Pro"]),
@@ -184,6 +195,7 @@ enum EmberRegression {
            button(PanelActionButton.refreshID.rawValue)?.keyEquivalent == "r",
            button(details)?.accessibilityLabel() == "查看明细", views(TokenBucketRow.self).isEmpty,
            views(MaterialFace.self).isEmpty else { return fail("overview, white tabs and controls") }
+        guard quotaGeometry([7, 6]) else { return fail("overview quota geometry") }
         let check = panel.onCheckUpdate
         var checks = 0
         panel.onCheckUpdate = { checks += 1 }
@@ -210,7 +222,7 @@ enum EmberRegression {
         guard panel.showChartHoverForPreview(index: 27), chart.axisComparison?.contains("→") == true else {
             return fail("inline date comparison")
         }
-        guard click(details), chart.selectedIndexForPreview == 27, chart.axisComparison == nil,
+        guard click(details), quotaGeometry([7, 6]), chart.selectedIndexForPreview == 27, chart.axisComparison == nil,
               let message = views(NSTextField.self).first(where: { $0.identifier?.rawValue == "daily-comparison-message" }),
               !message.isHidden, message.stringValue.contains("→"), chart.cancelComparison(), message.isHidden,
               button(details)?.accessibilityLabel() == "收起明细",
@@ -231,7 +243,7 @@ enum EmberRegression {
             $0.accessibilityLabel() == "收起工具明细"
         }) else { return fail("tools did not open") }
         close.performClick(nil)
-        guard click("quota-account-cli"), entries() == ["72%"], panel.dailyReadingForPreview == local,
+        guard click("quota-account-cli"), entries() == ["72%"], quotaGeometry([7]), panel.dailyReadingForPreview == local,
               verifyTabs(in: root, values: ["5H 86% · 7D 64%", "5H — · 7D 72%"], plans: ["Plus", "Pro"]),
               views(NSTextField.self).contains(where: { $0.stringValue == "1 张" }),
               views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 28%" }),

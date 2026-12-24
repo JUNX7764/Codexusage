@@ -1,5 +1,19 @@
 import AppKit
 
+/// 三款探索版的额度条共用尺寸约定。第一行是主条，单独的 7 天窗口同样使用主条。
+enum ExplorerQuotaBarMetrics {
+    static let horizontalInset = EmberPalette.inset
+    static let primaryHeight: CGFloat = 7
+    static let secondaryHeight: CGFloat = 6
+    static let dotDiameter: CGFloat = 3.2
+    static let markerWidth: CGFloat = 4
+    static let markerHeight: CGFloat = 16
+    static let markerBorder: CGFloat = 1
+    static let gapHeight: CGFloat = 2
+    // 匀速参考线居中，和底部悬停差值线间留出 1pt。
+    static let canvasHeight = markerHeight + 2 * (gapHeight + 1)
+}
+
 /// 主、次窗口共用经典面板的分段、端点和匀速比较。整个读数区只产生一个键盘焦点。
 final class EmberReading: NSButton {
     let quota: UsagePanelModel.Quota
@@ -37,7 +51,8 @@ final class EmberReading: NSButton {
                               wrapping: false, monospacedDigits: true)
         reset.identifier = .init("quotaReset-\(quota.title)")
         reset.allowsExpansionToolTips = true
-        meter = QuotaProgressView(model: quota, remaining: shown, muted: !fresh, ember: true)
+        meter = QuotaProgressView(model: quota, remaining: shown, muted: !fresh,
+                                  style: primary ? .emberPrimary : .emberSecondary)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         title = ""
@@ -59,7 +74,7 @@ final class EmberReading: NSButton {
             value.firstBaselineAnchor.constraint(equalTo: topAnchor, constant: primary ? 81 : 33),
             meter.leadingAnchor.constraint(equalTo: leadingAnchor),
             meter.trailingAnchor.constraint(equalTo: trailingAnchor),
-            meter.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
+            meter.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4)
         ])
         if primary {
             NSLayoutConstraint.activate([
@@ -157,7 +172,7 @@ final class EmberQuotaSection: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 0)
         addSubview(root)
-        let inset = EmberPalette.inset
+        let inset = ExplorerQuotaBarMetrics.horizontalInset
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: topAnchor),
             root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),

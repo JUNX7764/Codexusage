@@ -2500,6 +2500,7 @@ enum CodexOfflineRegression {
                 try checkQuotaDots(.fiveHour, count: 4, pace: 0.25)
                 try checkQuotaDots(.fiveHour, count: 4, muted: true)
                 try checkQuotaDots(nil, count: 0)
+                try checkEmberQuotaBars()
                 let five = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: 19, notices: [], pace: 0.45)
                 var waiting = five
                 waiting.resetPresentation = expired
@@ -3149,6 +3150,40 @@ enum CodexOfflineRegression {
         } catch {
             fputs("CodexUsage --self-test: FAIL: \(error)\n", stderr)
             return 1
+        }
+    }
+
+    private static func checkEmberQuotaBars() throws {
+        for primary in [true, false] {
+            let height: CGFloat = primary ? 7 : 6
+            for (remaining, pace) in [(0, 1.0), (1, 0.2), (100, 0.0), (40, 0.4)] {
+                let quota = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: remaining,
+                                                   notices: [], pace: pace, kind: .fiveHour)
+                let bar = QuotaProgressView(model: quota, remaining: remaining, muted: false,
+                                            style: primary ? .emberPrimary : .emberSecondary)
+                bar.frame = NSRect(x: 0, y: 0, width: 288, height: ExplorerQuotaBarMetrics.canvasHeight)
+                bar.setRowHovered(true)
+                bar.layout()
+                guard let layers = bar.layer?.sublayers, layers.count == 3,
+                      let contents = layers[0].sublayers, contents.count == 5 else {
+                    throw Failure(description: "Ember quota layers missing")
+                }
+                let track = layers[0], gap = layers[1], marker = layers[2], fill = contents[0]
+                try expect(track.frame.height == height && track.cornerRadius == height / 2 &&
+                           fill.frame.height == height && fill.cornerRadius == height / 2 &&
+                           abs(fill.frame.width - 288 * CGFloat(remaining) / 100) < 0.001,
+                           "Ember quota track or continuous fill")
+                try expect(!marker.isHidden && marker.frame.size == CGSize(width: 4, height: 16) &&
+                           marker.borderWidth == 1 && bar.bounds.contains(marker.frame) &&
+                           abs(marker.frame.midY - track.frame.midY) <= 0.5 &&
+                           gap.isHidden == (remaining == 40), "Ember reference and equal pace")
+                if !gap.isHidden {
+                    try expect(gap.frame.height == 2 && gap.frame.maxY < marker.frame.minY,
+                               "Ember comparison line must clear the marker")
+                }
+                try expect(contents.dropFirst().allSatisfy { abs($0.frame.width - 3.2) < 0.001 } &&
+                           contents[1].isHidden == (pace == 0.2), "Ember tick size or collision")
+            }
         }
     }
 
