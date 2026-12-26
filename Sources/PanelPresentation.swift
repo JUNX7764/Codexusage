@@ -19,6 +19,12 @@ extension UsagePanelModel {
     struct RefreshFailure: Equatable {
         let card: PanelCardID
         let reasons: [String]
+        // 单次额度请求可能同时影响 5 小时和 7 天窗口。只展示一个详情入口。
+        static func needsSummary(_ failures: [Self]) -> Bool {
+            guard let first = failures.first else { return false }
+            return failures.count > 1 || (first.card == .quota && first.reasons.count > 1)
+        }
+
         var title: String {
             if card == .tokens && reasons.allSatisfy({ $0.hasPrefix("账号用量 · ") }) { return "账号用量" }
             return card == .tibo ? "Tibo" : card.title
@@ -48,24 +54,33 @@ extension UsagePanelModel {
         ].filter { !$0.reasons.isEmpty }
     }
 
-    func summarizingFailures() -> Self {
+    func presentingFailures(quotaVisible: Bool) -> Self {
         var display = self
+        guard RefreshFailure.needsSummary(refreshFailures) else {
+            // 整体额度错误已经分配给可见窗口时，不再在面板底部重复一份。
+            if quotaVisible && quotas.contains(where: { $0.notices.contains { $0.level == .error } }) {
+                display.notices.removeAll { $0.level == .error }
+            }
+            return display
+        }
         func compact(_ notices: [Notice]) -> [Notice] {
-            guard notices.contains(where: { $0.level == .error }) else { return notices }
+            guard let failure = notices.first(where: { $0.level == .error }) else { return notices }
             var kept = notices.filter { $0.level != .error }
-            if !kept.contains(where: { $0.level == .warning && $0.text.contains("已过期") }) {
-                let suffix = notices.first(where: { $0.level == .error })?.text
-                    .components(separatedBy: " · 最后成功 ").dropFirst().first
-                kept.append(Notice(text: suffix.map { "未更新 · 最后成功 \($0)" } ?? "未更新", level: .warning))
+            if !kept.contains(where: { $0.level == .stale }) {
+                kept.append(.stale(failure.lastSuccess))
             }
             return kept
         }
         display.quotas = quotas.map { value in
             var copy = value
             copy.notices = compact(value.notices)
+            // 无读数的窗口本身已显示「暂无数据」，详情入口仍保留原始原因。
+            if value.remaining == nil && value.resetPresentation == nil {
+                copy.notices.removeAll { $0.level == .stale }
+            }
             return copy
         }
-        for index in quotaAccounts.indices where quotaAccounts[index].isCurrent {
+        for index in quotaAccounts.indices where quotaAccounts[index].isCurrent && quotaAccounts[index].statusText == nil {
             display.quotaAccounts[index].quotas = display.quotas
         }
         if let reset = resetCards { display.resetCards?.notices = compact(reset.notices) }
@@ -78,6 +93,7 @@ extension UsagePanelModel {
 }
 
 /// 原生滚动视图的锚点随内容移动。仅存卡片标识和相对位置，不记录账号或视图。
+@MainActor
 struct PanelReadingPosition {
     let card: PanelCardID?
     let distance: CGFloat
@@ -134,6 +150,7 @@ struct PanelRefreshResult: Equatable {
 }
 
 /// 用户主动操作才有局部过渡。布局先提交最终几何，避免浮窗在菜单栏下反复调整位置。
+@MainActor
 enum PanelMotion {
     static func reveal(_ view: NSView, duration: Double = 0.12) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, view.window != nil else { return }

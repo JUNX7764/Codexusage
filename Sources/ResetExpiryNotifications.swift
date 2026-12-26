@@ -2,14 +2,16 @@ import Foundation
 import CryptoKit
 
 /// 仅在已有权限时投递。调用和回调都在主线程，离线回归不接触系统通知中心。
+@MainActor
 protocol ResetExpiryDelivery: AnyObject {
-    func checkExpiryPermission(_ done: @escaping (Bool) -> Void)
-    func postExpiry(id: String, count: Int, first: Date, done: @escaping (Bool) -> Void)
+    func checkExpiryPermission(_ done: @escaping @MainActor @Sendable (Bool) -> Void)
+    func postExpiry(id: String, count: Int, first: Date, done: @escaping @MainActor @Sendable (Bool) -> Void)
     func withdrawNotification(id: String)
 }
 
+@MainActor
 final class ResetExpiryNotifications {
-    static let prefix = "reset-expiry."
+    nonisolated static let prefix = "reset-expiry."
     private static let key = "resetExpiry.history.v1"
     private typealias Cards = [String: Date]
 
@@ -127,17 +129,17 @@ enum ResetExpiryRegression {
     }
 
     private final class Delivery: ResetExpiryDelivery {
-        var checks: [(Bool) -> Void] = []
-        var posts: [(id: String, count: Int, first: Date, done: (Bool) -> Void)] = []
+        var checks: [@MainActor @Sendable (Bool) -> Void] = []
+        var posts: [(id: String, count: Int, first: Date, done: @MainActor @Sendable (Bool) -> Void)] = []
         var removed: [String] = []
-        func checkExpiryPermission(_ done: @escaping (Bool) -> Void) { checks.append(done) }
-        func postExpiry(id: String, count: Int, first: Date, done: @escaping (Bool) -> Void) {
+        func checkExpiryPermission(_ done: @escaping @MainActor @Sendable (Bool) -> Void) { checks.append(done) }
+        func postExpiry(id: String, count: Int, first: Date, done: @escaping @MainActor @Sendable (Bool) -> Void) {
             posts.append((id, count, first, done))
         }
         func withdrawNotification(id: String) { removed.append(id) }
     }
 
-    static func run() throws {
+    @MainActor static func run() throws {
         func expect(_ ok: Bool, _ context: String) throws {
             if !ok { throw TiboAlertRegression.Failure(description: "Reset expiry: " + context) }
         }

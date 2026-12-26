@@ -1,8 +1,8 @@
 import Foundation
 
 // Called only by the coordinator's serial queue; it never reads credentials.
-final class QuotaCycleStore {
-    typealias Writer = (Data, URL) throws -> Void
+final class QuotaCycleStore: Sendable {
+    typealias Writer = @Sendable (Data, URL) throws -> Void
     enum StoreError: Error { case invalidKey, invalidState, unsupportedVersion, unsafePath }
     private let root: URL
     private let writer: Writer

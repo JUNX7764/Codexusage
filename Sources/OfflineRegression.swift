@@ -2,26 +2,45 @@ import Cocoa
 import SQLite3
 import Darwin
 import Network
+import os
 
 // MARK: - 离线自检和本地夹具
 
+/// 离线网络夹具会在非主线程交付。超时返回后迟到的回调不能再修改测试栈上的变量。
+private final class FixtureResponse<Value: Sendable>: Sendable {
+    private let value = OSAllocatedUnfairLock<Value?>(initialState: nil)
+    private let ready = DispatchSemaphore(value: 0)
+
+    func resolve(_ result: Value) {
+        value.withLock { $0 = result }
+        ready.signal()
+    }
+
+    func wait(seconds: TimeInterval = 5) -> Value? {
+        guard ready.wait(timeout: .now() + seconds) == .success else { return nil }
+        return value.withLock { $0 }
+    }
+}
+
 final class ProfileFixtureProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var _status = 200
-    private static var _body = Data()
-    private static var _delay: TimeInterval = 0
+    private struct Response {
+        var status = 200
+        var body = Data()
+        var delay: TimeInterval = 0
+    }
+    private static let fixture = OSAllocatedUnfairLock(initialState: Response())
 
     static var status: Int {
-        get { lock.lock(); defer { lock.unlock() }; return _status }
-        set { lock.lock(); _status = newValue; lock.unlock() }
+        get { fixture.withLock { $0.status } }
+        set { fixture.withLock { $0.status = newValue } }
     }
     static var body: Data {
-        get { lock.lock(); defer { lock.unlock() }; return _body }
-        set { lock.lock(); _body = newValue; lock.unlock() }
+        get { fixture.withLock { $0.body } }
+        set { fixture.withLock { $0.body = newValue } }
     }
     static var delay: TimeInterval {
-        get { lock.lock(); defer { lock.unlock() }; return _delay }
-        set { lock.lock(); _delay = newValue; lock.unlock() }
+        get { fixture.withLock { $0.delay } }
+        set { fixture.withLock { $0.delay = newValue } }
     }
 
     private let stateLock = NSLock()
@@ -35,9 +54,7 @@ final class ProfileFixtureProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.lock()
-        let status = Self._status, body = Self._body, delay = Self._delay
-        Self.lock.unlock()
+        let (status, body, delay) = Self.fixture.withLock { ($0.status, $0.body, $0.delay) }
         if delay > 0 {
             let deadline = Date().addingTimeInterval(delay)
             while Date() < deadline {
@@ -65,14 +82,17 @@ final class ProfileFixtureProtocol: URLProtocol {
 }
 
 final class FetcherFixtureProtocol: URLProtocol {
-    static let lock = NSLock()
-    static var handler: ((URLRequest) -> (Int, [String: String], Data))?
+    typealias Handler = @Sendable (URLRequest) -> (Int, [String: String], Data)
+    private static let fixture = OSAllocatedUnfairLock<Handler?>(initialState: nil)
+    static var handler: Handler? {
+        get { fixture.withLock { $0 } }
+        set { fixture.withLock { $0 = newValue } }
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.lock()
         let fn = Self.handler
-        Self.lock.unlock()
         guard let url = request.url, let fn = fn else {
             client?.urlProtocol(self, didFailWithError: NSError(domain: "FetcherFixture", code: 1))
             return
@@ -89,6 +109,7 @@ final class FetcherFixtureProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+@MainActor
 enum CodexOfflineRegression {
     struct Failure: Error, CustomStringConvertible {
         let description: String
@@ -153,6 +174,7 @@ enum CodexOfflineRegression {
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
+            try ConcurrencyRegression.mainEvents()
             try LocalUsageTrendRegression.run(root: root)
             try LocalChartRegression.run()
             try EmberRegression.run()
@@ -214,6 +236,11 @@ enum CodexOfflineRegression {
             try expect(UsageAttribution.owner(path: "/data/a/file.jsonl", roots: ["/data", "/data/a", "/data/a"]) == 1, "duplicate or overlapping roots attributed twice")
 
             try expect(UsageComparison.compare(0, 0) == .unchanged && UsageComparison.compare(10, 0) == .fromZero(10), "zero-base comparison wrong")
+            try expect(UsageComparison.compare(10_001, 10_000).text == "+0.01%"
+                       && UsageComparison.compare(9_999, 10_000).text == "−0.01%"
+                       && UsageComparison.compare(99_999, 100_000).text == "降幅<0.01%"
+                       && UsageComparison.compare(100_001, 100_000).text == "增幅<0.01%",
+                       "a small change was displayed as signed zero")
             try expect(UsageComparison.compare(700, 1_000_000).text == "−99.93%"
                        && UsageComparison.compare(5, 1_000).text == "−99.50%"
                        && UsageComparison.compare(1, 10_000).text == "−99.99%"
@@ -690,6 +717,13 @@ enum CodexOfflineRegression {
                        "failed refresh changed the previous 7d value or timestamp")
             try expect(CodexFreshness.isStale(lastSuccess: last, hasData: true, now: now, after: 50),
                        "retained old data was not stale")
+            try expect(CodexFreshness.isStale(lastSuccess: now + 1, hasData: true, now: now, after: 100)
+                       && !CodexFreshness.isStale(lastSuccess: last, hasData: true, now: now, after: 100)
+                       && !CodexFreshness.isStale(lastSuccess: nil, hasData: false, now: now, after: 100),
+                       "clock rollback, inclusive freshness limit or missing data handled incorrectly")
+            try expect(Fmt.remaining(.nan) == nil && Fmt.remaining(.infinity) == nil
+                       && Fmt.remaining(.greatestFiniteMagnitude) == 0 && Fmt.remaining(-.greatestFiniteMagnitude) == 100,
+                       "nonfinite or out-of-range quota caused an unsafe integer conversion")
 
             var schedule = RefreshSchedule()
             try expect(schedule.request(manual: false, now: now) == .full, "initial refresh must read slow sources")
@@ -987,6 +1021,9 @@ enum CodexOfflineRegression {
                 "{\"type\":\"assistant\",\"_createdAt\":\(extMS),\"message\":{\"model\":\"gpt-5.6-sol\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":20,\"output_tokens\":30}}}",
                 "{\"type\":\"assistant\",\"_createdAt\":\(extMS),\"message\":{\"model\":\"glm-5.2\",\"usage\":{\"input_tokens\":999,\"output_tokens\":999}}}",
                 "{\"type\":\"result\",\"_createdAt\":\(extMS),\"modelUsage\":{\"gpt-5.6-sol\":{}},\"usage\":{\"input\":700,\"output\":70}}",
+                "{\"type\":\"result\",\"_createdAt\":\(extMS),\"model\":\"gpt-5.6-sol\",\"usage\":{\"input\":700,\"output\":70}}",
+                "{\"type\":\"assistant\",\"_createdAt\":\(extMS),\"model\":\"gpt-5.6-sol\",\"usage\":{\"input_tokens\":1e308,\"output_tokens\":1e308}}",
+                "{\"type\":\"assistant\",\"_createdAt\":\(extMS),\"model\":\"gpt-5.6-sol\",\"usage\":{\"input_tokens\":0.5,\"output_tokens\":-1}}",
                 "{\"type\":\"assistant\",\"timestamp\":\"\(localISO)\",\"message\":{\"model\":\"gpt-6.1-sol\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40}}}",
                 "{\"type\":\"assistant\",\"message\":{\"model\":\"gpt-5.6-sol\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50}}}",
                 "{\"type\":\"assistant\",\"_createdAt\":\(extMS),\"message\":{\"model\":\"gpt-5.6-sol\",\"usage\":\"bad\"}}"
@@ -1074,6 +1111,7 @@ enum CodexOfflineRegression {
             let t2 = TokenScanner.scan(root: sesRoot, statePath: sesState, now: now)
             try expect(t2.thirty.total == expect30 && t2.thirty.files == expectFiles,
                        "tokens incremental rescan double-counted or dropped entries")
+            try ConcurrencyRegression.scans(root: sesRoot, state: sesState, now: now, total: expect30, files: expectFiles)
             try expect(t2.seven.models["未知模型"]?.total == 500
                        && t2.thirty.models["未知模型"]?.total == expect30,
                        "legacy records without model metadata were not grouped as unknown")
@@ -1285,6 +1323,12 @@ enum CodexOfflineRegression {
                     + runRecord(rt1.addingTimeInterval(1000), 500, 0, 0, 5)     // dur > 900s（挂起污染）
                     + runRecord(rt1.addingTimeInterval(1005), 0, 0, 0, 5)       // input ≤ 0
                     + runRecord(rt1.addingTimeInterval(1010), 100, 50, 0, 10)   // 唯一有效：dur 5
+                    + runRecord(rt1.addingTimeInterval(1015), 100, 150, 0, 10)
+                    + runRecord(rt1.addingTimeInterval(1020), 100, -5, 0, 10)
+                    + runRecord(rt1.addingTimeInterval(1025), 100, 50, -1, 10)
+                    + runRecord(rt1.addingTimeInterval(1030), 100, 50, 0, -10)
+                    + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+                    + runRecord(rt1.addingTimeInterval(1035), 100, 50, 0, 10) // 新 turn 缺时间，不能沿用上一轮边界
             ).write(toFile: guardRoot + "/rollout-\(sesStamp(now))-guards.jsonl", atomically: true, encoding: .utf8)
             let tG = TokenScanner.scan(root: guardRoot, statePath: root.path + "/runs-guard-state.json", now: now)
             let guarded = tG.thirty.runs["gpt-5.6-terra"]
@@ -1327,6 +1371,8 @@ enum CodexOfflineRegression {
             ).write(toFile: fallbackFile, atomically: true, encoding: .utf8)
             try (runContext("gpt-old", rt3) + runCount(rt3, 500))
                 .write(toFile: fallbackRoot + "/rollout-\(sesStamp(now))-legacy.jsonl", atomically: true, encoding: .utf8)
+            try (runContext("gpt-invalid", rt3) + runCount(rt3, 200, last: (100, 200, 0, 10)))
+                .write(toFile: fallbackRoot + "/rollout-\(sesStamp(now))-invalid.jsonl", atomically: true, encoding: .utf8)
             let fallbackState = root.path + "/runs-fallback-state.json"
             let tS = TokenScanner.scan(root: fallbackRoot, statePath: fallbackState, now: now)
             let fallback = tS.thirty.runs["gpt-5.5"]
@@ -1339,6 +1385,8 @@ enum CodexOfflineRegression {
                        "fallback cache rate wrong (got \(String(describing: fallback?.cacheHitRate)))")
             try expect(tS.thirty.runs["gpt-old"] == nil,
                        "cumulative-only legacy format must contribute zero to runs")
+            try expect(tS.thirty.runs["gpt-invalid"] == nil && tS.thirty.models["gpt-invalid"]?.total == 201,
+                       "invalid fallback must not affect the separate cumulative pipeline")
             if let data = try? Data(contentsOf: URL(fileURLWithPath: fallbackState)),
                let saved = try? JSONDecoder().decode(TokenScanner.State.self, from: data),
                // 枚举器 url.path 是符号链接解析后的形式（/var → /private/var），
@@ -1685,6 +1733,16 @@ enum CodexOfflineRegression {
                 statePath: hStatePath, now: extBase, hermesFailAfterRows: 1)
             try expect(hFault.error != nil && hFault.today.input == 2500,
                        "failed sqlite step changed the committed snapshot")
+            func checkHermes(_ fields: String, expected: Double) throws {
+                try hexec("UPDATE session_model_usage SET \(fields) WHERE session_id = 's1'")
+                let snapshot = ExternalTokenScanner.scan(roots: [], hermesDB: hdbPath, statePath: hStatePath, now: extBase)
+                try expect(snapshot.today.input == expected && snapshot.today.output == 100,
+                           "invalid Hermes row changed snapshot or swallowed recovery: \(fields), got \(snapshot.today.input)")
+            }
+            try checkHermes("input_tokens = 2550, last_seen = 0", expected: 2500)
+            try checkHermes("last_seen = \(extBase.timeIntervalSince1970)", expected: 2550)
+            try checkHermes("input_tokens = -80", expected: 2550)
+            try checkHermes("input_tokens = 'bad'", expected: 2550)
             try hexec("UPDATE session_model_usage SET input_tokens = 2600 WHERE session_id = 's1'")
             let hRecovered = ExternalTokenScanner.scan(roots: [], hermesDB: hdbPath,
                 statePath: hStatePath, now: extBase)
@@ -1746,6 +1804,20 @@ enum CodexOfflineRegression {
             guard let expected = CodexAuth.load(at: authPath) else {
                 throw Failure(description: "temporary auth file could not be read")
             }
+            // CLI 在刷新期间切到 API Key，旧 tokens 字段可能仍然完全相同。
+            for mode in ["API_KEY", ""] {
+                var keyMode = authDocument("old-a", "old-r", "old-i", "switched")
+                keyMode["auth_mode"] = mode
+                keyMode["OPENAI_API_KEY"] = "fixture"
+                let original = try JSONSerialization.data(withJSONObject: keyMode)
+                try original.write(to: URL(fileURLWithPath: authPath))
+                let current = CodexAuth.loadWithMode(at: authPath)
+                let write = try? CodexAuth.writeBack(at: authPath, expected: expected.tokens, accessToken: "late",
+                                                    refreshToken: nil, idToken: nil)
+                let retained = try Data(contentsOf: URL(fileURLWithPath: authPath))
+                try expect(current.usesAPIKey && current.snapshot == nil && write?.wrote != true && retained == original,
+                           "API key mode read or overwrote stale OAuth credentials")
+            }
 
             // Simulate the Codex CLI rotating all auth fields while our request is in flight.
             let clientData = try JSONSerialization.data(withJSONObject: authDocument("client-a", "client-r", "client-i", "client-change"))
@@ -1799,19 +1871,36 @@ enum CodexOfflineRegression {
             try expect(!UpdateCheck.isOutdated(local: "v1.0.0", remote: "unknown"), "unknown remote version flagged outdated")
             try expect(!UpdateCheck.isOutdated(local: "", remote: "v1.0.0"), "empty local version flagged outdated")
             try expect(!UpdateCheck.isOutdated(local: "abc", remote: "1.2"), "non-numeric local version flagged outdated")
+            try expect(["v1..2", "v1.2.", "v1.+2", "12345"].allSatisfy { UpdateCheck.normalized($0) == nil },
+                       "malformed version or numeric git hash treated as an installable version")
 
             // 更新检查与脚本都只认附件完整的 Release；最新空 Release 不遮挡最近可安装版本
+            func releaseAssets(_ tag: String) -> [[String: Any]] {
+                ["CodexUsage.zip", "CodexUsage.zip.sha256"].map { name in
+                    ["name": name, "state": "uploaded", "size": 123,
+                     "browser_download_url": "https://github.com/JUNX7764/Codexusage/releases/download/\(tag)/\(name)"]
+                }
+            }
             let completeRelease: [String: Any] = [
                 "tag_name": "v1.0.8", "draft": false, "prerelease": false,
-                "assets": [["name": "CodexUsage.zip"], ["name": "CodexUsage.zip.sha256"]],
+                "assets": releaseAssets("v1.0.8"),
             ]
             let emptyRelease: [String: Any] = [
                 "tag_name": "v1.0.9", "draft": false, "prerelease": false, "assets": [],
             ]
             let zipOnlyRelease: [String: Any] = [
                 "tag_name": "v1.0.10", "draft": false, "prerelease": false,
-                "assets": [["name": "CodexUsage.zip"]],
+                "assets": [releaseAssets("v1.0.10")[0]],
             ]
+            for (key, value) in [("state", "starter" as Any), ("size", 0 as Any),
+                                 ("browser_download_url", "" as Any)] {
+                var assets = releaseAssets("v1.0.9")
+                assets[0][key] = value
+                var incomplete = emptyRelease
+                incomplete["assets"] = assets
+                try expect(UpdateCheck.latestDownloadableTag(in: [incomplete, completeRelease]) == "v1.0.8",
+                           "incomplete asset blocked a valid release")
+            }
             try expect(UpdateCheck.latestDownloadableTag(in: [emptyRelease, completeRelease]) == "v1.0.8",
                        "empty latest release hid downloadable release")
             try expect(UpdateCheck.latestDownloadableTag(in: [zipOnlyRelease]) == nil,
@@ -2004,9 +2093,15 @@ enum CodexOfflineRegression {
                            && Fmt.tokensAbbr(-.infinity) == "--"
                            && Fmt.tokensAbbr(-42) == "0",
                            "Fmt.tokensAbbr did not guard non-finite or negative values")
+                var tool = UsagePanelModel.ToolEntry(name: "Tool", total: 0, input: nil, output: nil, status: .failed)
+                try expect(tool.fraction(of: 100) == nil, "missing usage displayed as a 0% share")
+                tool.total = 20
+                try expect(tool.fraction(of: 100) == 0.2 && tool.fraction(of: 0) == nil
+                           && tool.fraction(of: .infinity) == nil && tool.fraction(of: .nan) == nil
+                           && Fmt.runRequests(ModelRunStats(requests: Double.greatestFiniteMagnitude)) == "—",
+                           "unsafe tool share or request count")
                 let expectedISO = Fmt.isoFrac.date(from: "2026-11-25T10:20:30.456Z")!
-                let fmtErrLock = NSLock()
-                var fmtFailed = false
+                let fmtFailed = OSAllocatedUnfairLock(initialState: false)
                 DispatchQueue.concurrentPerform(iterations: 8) { _ in
                     for _ in 0..<200 {
                         let d1 = Fmt.parseDateValue("2026-11-25T10:20:30.456Z")
@@ -2016,11 +2111,11 @@ enum CodexOfflineRegression {
                         let s2 = Fmt.isoStamp(expectedISO)
                         let s3 = Fmt.dayTime(expectedISO)
                         if d1 != expectedISO || d2 == nil || d3 == nil || s1.isEmpty || s2.isEmpty || s3.isEmpty {
-                            fmtErrLock.lock(); fmtFailed = true; fmtErrLock.unlock()
+                            fmtFailed.withLock { $0 = true }
                         }
                     }
                 }
-                try expect(!fmtFailed, "concurrent Fmt formatting/parsing produced corrupt or nil result")
+                try expect(!fmtFailed.withLock { $0 }, "concurrent Fmt formatting/parsing produced corrupt or nil result")
 
                 // 2) streamZstd >256 KiB 尾块排空（154B 压缩帧解压 313,553B > 256 KiB 块大小）
                 let bigZstFrame = Data(base64Encoded:
@@ -2228,12 +2323,11 @@ enum CodexOfflineRegression {
                 let mockFetcherConfig = URLSessionConfiguration.ephemeral
                 mockFetcherConfig.protocolClasses = [FetcherFixtureProtocol.self]
                 var acceptedETag: String?
-                func runTiboMock(accept: Bool = true, _ fn: @escaping (URLRequest) -> (Int, [String: String], Data)) -> TiboFetchOutcome {
-                    FetcherFixtureProtocol.lock.lock(); FetcherFixtureProtocol.handler = fn; FetcherFixtureProtocol.lock.unlock()
-                    let sem = DispatchSemaphore(value: 0)
-                    var out: TiboFetchOutcome = .failure("timeout")
-                    Fetcher.fetchTiboResets(etag: acceptedETag, configuration: mockFetcherConfig) { res in out = res; sem.signal() }
-                    _ = sem.wait(timeout: .now() + 5)
+                func runTiboMock(accept: Bool = true, _ fn: @escaping FetcherFixtureProtocol.Handler) -> TiboFetchOutcome {
+                    FetcherFixtureProtocol.handler = fn
+                    let response = FixtureResponse<TiboFetchOutcome>()
+                    Fetcher.fetchTiboResets(etag: acceptedETag, configuration: mockFetcherConfig) { response.resolve($0) }
+                    let out = response.wait() ?? .failure("timeout")
                     if accept, case .fresh(_, _, let etag) = out { acceptedETag = etag }
                     return out
                 }
@@ -2273,7 +2367,6 @@ enum CodexOfflineRegression {
                 }
                 try expect(CodexAuth.identity(hashSnap)?.hasPrefix("token-hash:") == true, "expected token-hash identity")
                 let newOpaqueToken = "opaque-new-\(UUID().uuidString)"
-                FetcherFixtureProtocol.lock.lock()
                 FetcherFixtureProtocol.handler = { req in
                     if req.url?.absoluteString == Fetcher.refreshURL {
                         return (200, [:], Data("{\"access_token\":\"\(newOpaqueToken)\",\"refresh_token\":\"rt-new\"}".utf8))
@@ -2283,13 +2376,11 @@ enum CodexOfflineRegression {
                     }
                     return (401, [:], Data())
                 }
-                FetcherFixtureProtocol.lock.unlock()
-                let qSem = DispatchSemaphore(value: 0)
-                var qOut = QuotaData()
-                Fetcher.fetchQuota(auth: hashSnap, store: CodexAuthFileStore(path: hashAuthPath), configuration: mockFetcherConfig) { res in
-                    qOut = res; qSem.signal()
+                let qResponse = FixtureResponse<QuotaData>()
+                Fetcher.fetchQuota(auth: hashSnap, store: CodexAuthFileStore(path: hashAuthPath), configuration: mockFetcherConfig) {
+                    qResponse.resolve($0)
                 }
-                _ = qSem.wait(timeout: .now() + 5)
+                guard let qOut = qResponse.wait() else { throw Failure(description: "401 fixture timed out") }
                 try expect(qOut.error == nil && qOut.fiveHour?.usedPercent == 12 && qOut.sevenDay?.usedPercent == 34,
                            "token-hash 401 refresh failed (error=\(qOut.error ?? "nil"))")
 
@@ -2298,15 +2389,12 @@ enum CodexOfflineRegression {
                 try JSONSerialization.data(withJSONObject: ["tokens": ["access_token": "opaque-nort-\(UUID().uuidString)"]])
                     .write(to: URL(fileURLWithPath: noRtAuthPath))
                 let noRtSnap = CodexAuth.load(at: noRtAuthPath)!
-                FetcherFixtureProtocol.lock.lock()
                 FetcherFixtureProtocol.handler = { _ in (401, [:], Data()) }
-                FetcherFixtureProtocol.lock.unlock()
-                let failSem = DispatchSemaphore(value: 0)
-                var failOut = QuotaData()
-                Fetcher.fetchQuota(auth: noRtSnap, store: CodexAuthFileStore(path: noRtAuthPath), configuration: mockFetcherConfig) { res in
-                    failOut = res; failSem.signal()
+                let failResponse = FixtureResponse<QuotaData>()
+                Fetcher.fetchQuota(auth: noRtSnap, store: CodexAuthFileStore(path: noRtAuthPath), configuration: mockFetcherConfig) {
+                    failResponse.resolve($0)
                 }
-                _ = failSem.wait(timeout: .now() + 5)
+                guard let failOut = failResponse.wait() else { throw Failure(description: "401 fixture timed out") }
                 try expect(failOut.error != nil && failOut.fiveHourError == failOut.error && failOut.sevenDayError == failOut.error,
                            "401 refresh failure did not populate fiveHourError and sevenDayError")
 
@@ -2335,7 +2423,7 @@ enum CodexOfflineRegression {
             // 账号切换：托管账号存储、App 内登录协议与回调监听（仅 loopback）、
             // 托管账号续期不触碰 ~/.codex/auth.json、菜单行模型、账号代次。全部用临时目录与假凭据。
             do {
-                func accountTokens(_ idToken: String, _ access: String, _ refresh: String) -> CodexAuth.Tokens {
+                @Sendable func accountTokens(_ idToken: String, _ access: String, _ refresh: String) -> CodexAuth.Tokens {
                     CodexAuth.Tokens(accessToken: access, refreshToken: refresh, idToken: idToken,
                                      email: CodexAuth.jwtEmail(idToken),
                                      accountID: CodexAuth.chatgptAccountID(idToken: idToken, accessToken: nil))
@@ -2357,6 +2445,7 @@ enum CodexOfflineRegression {
                 }
                 try expect(store.knownAccountCount == 1 && accountA.identity == identityA && accountA.key == ManagedAccountStore.key(forIdentity: identityA)
                            && accountA.key.count == 16 && !accountA.needsReauth, "managed account key or identity wrong")
+                try ConcurrencyRegression.rotation(root: root, tokens: accountA.tokens)
                 let unstable = try store.upsert(tokens: CodexAuth.Tokens(accessToken: "opaque", refreshToken: "r", idToken: nil,
                                                                         email: nil, accountID: nil))
                 try expect(unstable == nil, "identity without a stable subject or workspace was stored")
@@ -2469,6 +2558,15 @@ enum CodexOfflineRegression {
                            && overview[1].quotas.compactMap(\.pace) == [0.45, 0.75],
                            "account card count or 5h/7d pace used the wrong account/window")
                 let stale = QuotaOverview.build(rows: rows, live: [], liveCount: nil, now: now + 601)
+                let expiredRows = AccountSwitcherRows.build(cliSnapshot: cliSnapshot, cliUsesAPIKey: false, managed: [accountC],
+                    summaries: [accountC.key: AccountSummary(summaryQuota, now: now)], active: .cli,
+                    live: AccountSummary(current: live), liveStale: (true, false, false), now: now + 601)
+                try expect(AccountMenuLayout.summary(expiredRows[0], highlighted: false).string == "5h 已过期 · 7d 10%"
+                           && AccountMenuLayout.summary(expiredRows[1], highlighted: true).string == "5h 已过期 · 7d 已过期"
+                           && expiredRows[0].accessibilityTitle.contains("5 小时额度已过期")
+                           && !expiredRows[1].accessibilityTitle.contains("%")
+                           && expiredRows[1].background?.remaining5h == 12,
+                           "menu or accessibility announced stale data, or lost a fresh window or retained snapshot")
                 let pendingRows = QuotaOverview.build(rows: rows, live: [], liveCount: 1, now: now) { _ in true }
                 try expect(pendingRows[1].cardsText == "重置卡 未知" && pendingRows[0].cardsText == "重置卡 1 张",
                            "pending redemption must not expose a stale card count")
@@ -2660,23 +2758,15 @@ enum CodexOfflineRegression {
                 let mock = URLSessionConfiguration.ephemeral
                 mock.protocolClasses = [FetcherFixtureProtocol.self]
                 let usageBody = Data("{\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":18000},\"secondary_window\":{\"used_percent\":34,\"limit_window_seconds\":604800}}}".utf8)
-                func setHandler(_ handler: @escaping (URLRequest) -> (Int, [String: String], Data)) {
-                    FetcherFixtureProtocol.lock.lock()
-                    FetcherFixtureProtocol.handler = handler
-                    FetcherFixtureProtocol.lock.unlock()
-                }
                 func fetchQuota(_ snapshot: CodexAuth.Snapshot?, store: CredentialStore) -> QuotaData {
-                    let sem = DispatchSemaphore(value: 0)
-                    var result = QuotaData()
-                    Fetcher.fetchQuota(auth: snapshot, store: store, configuration: mock) { result = $0; sem.signal() }
-                    _ = sem.wait(timeout: .now() + 5)
-                    return result
+                    let response = FixtureResponse<QuotaData>()
+                    Fetcher.fetchQuota(auth: snapshot, store: store, configuration: mock) { response.resolve($0) }
+                    return response.wait() ?? QuotaData(error: "fixture timeout")
                 }
-                let rotationLock = NSLock()
-                var rotationCount = 0
-                setHandler { request in
+                let rotationCount = OSAllocatedUnfairLock(initialState: 0)
+                FetcherFixtureProtocol.handler = { request in
                     if request.url?.absoluteString == Fetcher.refreshURL {
-                        rotationLock.lock(); rotationCount += 1; rotationLock.unlock()
+                        rotationCount.withLock { $0 += 1 }
                         return (200, [:], Data("{\"access_token\":\"a-3\",\"refresh_token\":\"r-3\"}".utf8))
                     }
                     return request.value(forHTTPHeaderField: "Authorization") == "Bearer a-3" ? (200, [:], usageBody) : (401, [:], Data())
@@ -2684,15 +2774,17 @@ enum CodexOfflineRegression {
                 let beforeRotation = store.account(key: accountA.key)!.snapshot
                 // 模拟用卡后补刷新与原请求重叠。只允许一次续期，两个读请求均须取得新额度。
                 let concurrentReads = DispatchGroup()
-                var quotaResponses: [QuotaData] = []
+                let responses = OSAllocatedUnfairLock(initialState: [QuotaData]())
                 for _ in 0..<2 {
                     concurrentReads.enter()
                     Fetcher.fetchQuota(auth: beforeRotation, store: store.handle(key: accountA.key), configuration: mock) { value in
-                        rotationLock.lock(); quotaResponses.append(value); rotationLock.unlock()
+                        responses.withLock { $0.append(value) }
                         concurrentReads.leave()
                     }
                 }
-                guard concurrentReads.wait(timeout: .now() + 5) == .success, rotationCount == 1,
+                let finished = concurrentReads.wait(timeout: .now() + 5) == .success
+                let quotaResponses = responses.withLock { $0 }
+                guard finished, rotationCount.withLock({ $0 }) == 1,
                       quotaResponses.count == 2, quotaResponses.allSatisfy({ $0.error == nil && $0.sevenDay?.usedPercent == 34 }),
                       let rotatedResult = quotaResponses.first(where: { $0.credentialEvidence?.rotatedByRequest == true }) else {
                     throw Failure(description: "overlapping 401 requests lost a successful response or attempted duplicate rotation")
@@ -2726,7 +2818,7 @@ enum CodexOfflineRegression {
                 let otherStore = ManagedAccountStore(path: root.appendingPathComponent("managed/external-rotation.json").path)
                 let otherAccount = try otherStore.upsert(tokens: accountTokens(idB, "before-other", "before-refresh"))!
                 let otherSnapshot = otherAccount.snapshot
-                setHandler { request in
+                FetcherFixtureProtocol.handler = { request in
                     if request.value(forHTTPHeaderField: "Authorization") == "Bearer before-other" {
                         _ = try? otherStore.upsert(tokens: accountTokens(idB, "after-other", "after-refresh"))
                         return (401, [:], Data())
@@ -2739,9 +2831,33 @@ enum CodexOfflineRegression {
                            "background summary accepted credentials rotated by another source")
                 let cliDocumentAfter = try Data(contentsOf: URL(fileURLWithPath: cliAuthPath))
                 try expect(cliDocumentAfter == cliDocument, "managed account refresh touched the Codex CLI auth file")
+                let wrongOwnerPath = root.appendingPathComponent("managed/rotation-identity.json")
+                let wrongOwnerStore = ManagedAccountStore(path: wrongOwnerPath.path)
+                let original = try wrongOwnerStore.upsert(tokens: accountTokens(idB, "old-b", "refresh-b"))!
+                let before = try Data(contentsOf: wrongOwnerPath)
+                FetcherFixtureProtocol.handler = { request in
+                    if request.url?.absoluteString == Fetcher.refreshURL {
+                        return (200, [:], Data("{\"access_token\":\"new-a\",\"id_token\":\"\(idA)\"}".utf8))
+                    }
+                    return (401, [:], Data())
+                }
+                let mismatch = fetchQuota(original.snapshot, store: wrongOwnerStore.handle(key: original.key))
+                let after = try Data(contentsOf: wrongOwnerPath)
+                try expect(mismatch.error?.contains("账号不一致") == true && before == after
+                           && wrongOwnerStore.all == [original], "mismatched rotation changed stored credentials")
+                var newWorkspace = original.tokens
+                newWorkspace.idToken = try jwt(["sub": "user-b", "https://api.openai.com/auth": ["chatgpt_account_id": "acct-a"]])
+                var replaced = original.tokens
+                replaced.accessToken = idB
+                var differentUser = replaced
+                differentUser.accessToken = try jwt(["sub": "user-a", "https://api.openai.com/auth": ["chatgpt_account_id": "acct-b"]])
+                try expect(!CodexAuth.rotationMatches(original.tokens, newWorkspace)
+                           && !CodexAuth.rotationMatches(replaced, differentUser)
+                           && CodexAuth.rotationMatches(original.tokens, replaced),
+                           "a retained id_token or account_id masked conflicting renewal claims")
 
                 // 6) 续期被服务端明确拒绝 → 标记需重新登录；额度报错换成可操作的提示
-                setHandler { request in
+                FetcherFixtureProtocol.handler = { request in
                     if request.url?.absoluteString == Fetcher.refreshURL {
                         return (400, [:], Data("{\"error\":\"invalid_grant\"}".utf8))
                     }
@@ -2762,14 +2878,14 @@ enum CodexOfflineRegression {
                        "refresh rejection classification wrong")
 
                 // 7) 授权码换 token：email 与 workspace 取自 id_token
-                setHandler { _ in (200, [:], Data("{\"access_token\":\"x\",\"refresh_token\":\"y\",\"id_token\":\"\(idC)\"}".utf8)) }
-                let exchangeSem = DispatchSemaphore(value: 0)
-                var exchangedTokens: CodexAuth.Tokens?
-                var exchangeError: String?
+                FetcherFixtureProtocol.handler = { _ in (200, [:], Data("{\"access_token\":\"x\",\"refresh_token\":\"y\",\"id_token\":\"\(idC)\"}".utf8)) }
+                let exchangeResponse = FixtureResponse<(CodexAuth.Tokens?, String?)>()
                 let exchangeRequest = AccountLogin.exchangeRequest(code: "c-1", pending: AccountLogin.Pending(verifier: "v", state: "s", port: 1457),
                                                                   clientID: Fetcher.clientID)
-                Fetcher.exchangeLoginCode(exchangeRequest, configuration: mock) { exchangedTokens = $0; exchangeError = $1; exchangeSem.signal() }
-                _ = exchangeSem.wait(timeout: .now() + 5)
+                Fetcher.exchangeLoginCode(exchangeRequest, configuration: mock) { exchangeResponse.resolve(($0, $1)) }
+                guard let (exchangedTokens, exchangeError) = exchangeResponse.wait() else {
+                    throw Failure(description: "login exchange fixture timed out")
+                }
                 try expect(exchangeError == nil && exchangedTokens?.accessToken == "x" && exchangedTokens?.refreshToken == "y"
                            && exchangedTokens?.email == "c@example.invalid" && exchangedTokens?.accountID == "acct-c",
                        "login token exchange did not derive email and workspace from the id_token")
@@ -2832,6 +2948,17 @@ enum CodexOfflineRegression {
                        "unreadable managed account list must suppress local fill")
                 try expect(corrupt.all.isEmpty && corrupt.activeSource == .cli,
                        "corrupt store must behave as empty")
+                var rejected = false
+                do { _ = try corrupt.upsert(tokens: accountA.tokens, activate: true) }
+                catch ManagedAccountStore.StoreError.unreadable { rejected = true }
+                let kept = try Data(contentsOf: URL(fileURLWithPath: corruptPath))
+                try expect(rejected && corrupt.loginBlocker == .unreadable && kept == Data("{not json".utf8),
+                           "new login overwrote a damaged account file")
+                let inconsistentPath = root.appendingPathComponent("accounts-inconsistent.json")
+                try Data(rawStore.replacingOccurrences(of: accountA.key, with: "different-key").utf8).write(to: inconsistentPath)
+                let inconsistent = ManagedAccountStore(path: inconsistentPath.path)
+                try expect(inconsistent.knownAccountCount == nil && inconsistent.loginBlocker == .unreadable,
+                           "inconsistent account identity was loaded")
                 let failing = ManagedAccountStore(path: accountsPath, writer: { _, _ in
                     throw NSError(domain: "CodexUsage.SelfTest", code: 1)
                 })
@@ -2849,16 +2976,14 @@ enum CodexOfflineRegression {
                     return done()
                 }
                 func requestLoopback(_ url: URL) -> (Int, String) {
-                    let sem = DispatchSemaphore(value: 0)
-                    var result: (Int, String) = (0, "")
+                    let result = FixtureResponse<(Int, String)>()
                     var request = URLRequest(url: url)
                     request.timeoutInterval = 5
                     URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, _ in
-                        result = ((response as? HTTPURLResponse)?.statusCode ?? 0, String(data: data ?? Data(), encoding: .utf8) ?? "")
-                        sem.signal()
+                        result.resolve(((response as? HTTPURLResponse)?.statusCode ?? 0,
+                                        String(data: data ?? Data(), encoding: .utf8) ?? ""))
                     }.resume()
-                    _ = sem.wait(timeout: .now() + 8)
-                    return result
+                    return result.wait(seconds: 8) ?? (0, "")
                 }
                 let ready = DispatchSemaphore(value: 0)
                 let blockerParameters = NWParameters.tcp
@@ -2962,9 +3087,8 @@ enum CodexOfflineRegression {
             // Batch 2 UI/Updater/Accessibility 离线回归：
             // 1) UpdateCheck.latestDownloadableRelease 按语义版本选最高，不因旧分支后发补丁降级
             do {
-                let assets: [[String: Any]] = [["name": "CodexUsage.zip"], ["name": "CodexUsage.zip.sha256"]]
-                let newerCreatedOldPatch: [String: Any] = ["tag_name": "v1.4.2", "draft": false, "prerelease": false, "body": "patch", "assets": assets]
-                let higherSemver: [String: Any] = ["tag_name": "v1.5.0", "draft": false, "prerelease": false, "body": "minor", "assets": assets]
+                let newerCreatedOldPatch: [String: Any] = ["tag_name": "v1.4.2", "draft": false, "prerelease": false, "body": "patch", "assets": releaseAssets("v1.4.2")]
+                let higherSemver: [String: Any] = ["tag_name": "v1.5.0", "draft": false, "prerelease": false, "body": "minor", "assets": releaseAssets("v1.5.0")]
                 let chosen = UpdateCheck.latestDownloadableRelease(in: [newerCreatedOldPatch, higherSemver])
                 try expect(chosen?.tag == "v1.5.0" && chosen?.notes == "minor",
                            "latestDownloadableRelease did not pick highest semver (got \(chosen?.tag ?? "nil"))")
@@ -2973,6 +3097,8 @@ enum CodexOfflineRegression {
                 let noVDownload = UpdateProgressController.parsePhase(log: "==> 1/5 查找\n==> 下载 1.2.3（https://example.com）", progress: String(repeating: "#", count: 600) + " 42.5%\r")
                 try expect(noVDownload?.phase == .downloading && noVDownload?.fraction == 42.5,
                            "parsePhase did not handle non-v tag or tail percentage")
+                try expect(UpdateProgressController.parsePhase(log: "==> 下载 v2.0.1", progress: "150%")?.fraction == nil,
+                           "progress outside the display range was accepted")
                 let bareNoise = UpdateProgressController.parsePhase(log: "downloaded 4/5 chunks\n3/5 done\n2/5 ok", progress: nil)
                 try expect(bareNoise == nil, "parsePhase falsely matched unanchored 4/5 noise")
                 let anchoredInstall = UpdateProgressController.parsePhase(log: "==> 1/5 开始\n==> 下载 1.2.3\n==> 4/5 停止并切换版本", progress: nil)
@@ -3020,6 +3146,33 @@ enum CodexOfflineRegression {
                 let m5 = mkModel(80, [entryA], "刷新中…")
                 try expect(m1 == m2 && m1 != m3 && m1 != m4 && m1 != m5,
                            "UsagePanelModel Equatable failed to compare distinct instances/changes")
+
+                // 普通刷新出错只展示一次；面板折叠提示不能把缓存当成实时读数，也不能吞掉用卡警告。
+                var offline = m1
+                let last = Date(timeIntervalSince1970: 1_700_000_000)
+                let reason = UsagePanelModel.Notice.refreshFailure("刷新失败：测试超时", last: last)
+                offline.quotas[0].notices = [reason]
+                offline.notices = [.init(text: "额度错误：测试超时", level: .error)]
+                let single = offline.presentingFailures(quotaVisible: true)
+                try expect(!UsagePanelModel.RefreshFailure.needsSummary(offline.refreshFailures)
+                           && single.quotas[0].notices == [reason] && single.notices.isEmpty
+                           && offline.presentingFailures(quotaVisible: false).notices == offline.notices,
+                           "visible quota repeated its failure or hidden quota lost the cause")
+                offline.quotas.append(.init(title: "5 小时窗口", resetText: "暂无数据", remaining: nil,
+                                             notices: [.refreshFailure("刷新失败：另一窗口", last: nil)]))
+                try expect(UsagePanelModel.RefreshFailure.needsSummary(offline.refreshFailures)
+                           && offline.refreshFailures.count == 1 && offline.refreshFailures[0].details.count == 2,
+                           "a shared quota failure needs one entry with both window details")
+                let pending = UsagePanelModel.Notice(text: "待核对的用卡记录", level: .warning)
+                offline.resetCards = .init(count: nil, emptyText: nil, rows: [], notices: [pending, .stale(last), reason])
+                offline.quotaAccounts = [.init(source: .cli, title: "CLI", isCurrent: true,
+                                                cardsText: "未知", statusText: "需重新登录", quotas: [])]
+                let compact = offline.presentingFailures(quotaVisible: true)
+                try expect(compact.quotas[0].notices == [.stale(last)] && compact.quotas[0].liveRemaining == nil
+                           && compact.quotas[1].notices.isEmpty && compact.quotaAccounts[0].quotas.isEmpty
+                           && compact.resetCards?.notices == [pending, .stale(last)] && compact.notices.isEmpty
+                           && offline.refreshFailures.count == 2 && offline.resetCards?.notices.last == reason,
+                           "quiet display lost freshness, safety warning, account status or diagnostic detail")
 
                 // 5) PanelActionButton 禁用态不画 hover 高亮；TokenBucketRow 短列标题不崩溃
                 let disabledBtn = PanelActionButton(frame: NSRect(x: 0, y: 0, width: 80, height: 24))

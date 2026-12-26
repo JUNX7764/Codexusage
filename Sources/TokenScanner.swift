@@ -1,5 +1,7 @@
 import Foundation
+import os
 import Darwin
+import CryptoKit
 
 // MARK: - 本地会话 token 统计（增量扫描 ~/.codex/sessions）
 //
@@ -85,7 +87,8 @@ enum TokenScanner {
     struct FileEntry: Codable {
         var device: UInt64?
         var inode: UInt64?
-        var boundary: Data?
+        var boundary: Data?   // 只用于读取旧 v5 缓存，不再保存会话尾部原文
+        var boundaryDigest: Data?
         var size: Int64 = 0
         var mtime: Double = 0
         var offset: UInt64 = 0
@@ -99,7 +102,7 @@ enum TokenScanner {
         // sumCached, sumCacheWrite, hist[8], timedOut），随 days 一起按 cutoff30 修剪。
         var turnStartTs: Double?
         var boundaryTs: Double?
-        // 0=未定；1=record 源；2=整文件零 record 时回退 token_count.info.last_token_usage（先到先得）
+        // 0=未定；1=record 源；2=整文件零 record 时回退 token_count.info.last_token_usage
         var usageSource: Int = 0
         var recordDaysByModel: [String: [String: [Double]]] = [:]
         // v5 兼容扩展，旧缓存只重读今天活跃过的文件。
@@ -124,6 +127,11 @@ enum TokenScanner {
         var isPartial = false
         var sampleDate: String?
         var dailyTotals: [String: Double] = [:]
+
+        // 扫描失败时，历史缓存只能证明它实际覆盖的日期。仅有昨天的桶不能推出今天为零。
+        func hasSample(on day: String) -> Bool {
+            sampleDate == day || dailyTotals[day] != nil || !today.runs.isEmpty
+        }
     }
     struct Stats {
         var input = 0.0
@@ -138,8 +146,8 @@ enum TokenScanner {
     static let sessionsRoot = NSHomeDirectory() + "/.codex/sessions"
     static let defaultStatePath = NSHomeDirectory()
         + "/Library/Application Support/CodexUsage/scan-state-v5.json"
-    private static let lock = NSLock()
-    private static var cache: State?
+    // 整轮扫描仍串行，避免两个增量扫描从同一个旧偏移量开始。
+    private static let cache = OSAllocatedUnfairLock<State?>(initialState: nil)
     // 逐行预筛常量（提升为静态只读，避免每个文件扫描重复构造 Data）
     private static let needle = Data("\"total_token_usage\"".utf8)
     private static let contextNeedle = Data("\"turn_context\"".utf8)
@@ -153,7 +161,7 @@ enum TokenScanner {
     private static func realPath(_ p: String, cache: inout [String: String]) -> String {
         if let hit = cache[p] { return hit }
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolved = realpath(p, &buf) != nil ? String(cString: buf) : p
+        let resolved = realpath(p, &buf) != nil ? buf.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } : p
         cache[p] = resolved
         return resolved
     }
@@ -162,13 +170,49 @@ enum TokenScanner {
         Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
     }
 
+    private static func boundaryDigest(_ fd: Int32, endingAt end: UInt64) -> Data? {
+        let count = Int(min(end, 64))
+        var bytes = [UInt8](repeating: 0, count: count)
+        if count > 0 {
+            let n = bytes.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(end - UInt64(count))) }
+            guard n == count else { return nil }
+        }
+        return Data(SHA256.hash(data: bytes))
+    }
+
+    private typealias RunUsage = (input: Double, cached: Double, write: Double, output: Double)
+
+    private static func runUsage(_ usage: [String: Any]) -> RunUsage? {
+        guard let input = CodexNumber.nonnegativeInteger(usage["input_tokens"]), input > 0,
+              let output = CodexNumber.nonnegativeInteger(usage["output_tokens"]),
+              let cached = CodexNumber.nonnegativeInteger(usage["cached_input_tokens"] ?? 0), cached <= input,
+              let write = CodexNumber.nonnegativeInteger(usage["cache_write_input_tokens"] ?? 0) else { return nil }
+        return (Double(input), Double(cached), Double(write), Double(output))
+    }
+
+    private static func validRunBucket(_ values: [Double]) -> Bool {
+        values.count == 15 && values.allSatisfy { $0.isFinite && $0 >= 0 }
+            && values[4] <= values[3] && values[14] <= values[2] && Int(exactly: values[0]) != nil
+    }
+
+    private static func validTotals(_ values: [Double]) -> Bool {
+        values.count == 3 && values.allSatisfy { $0 >= 0 && Int(exactly: $0) != nil }
+    }
+
     static func scan(root: String = sessionsRoot,
                      statePath: String = defaultStatePath,
                      now: Date = Date(),
                      legacyStatePath: String? = nil,
                      timeZone: TimeZone = .current) -> Result {
-        lock.lock(); defer { lock.unlock() }
-        let loaded = loadState(at: statePath, legacyStatePath: legacyStatePath)
+        cache.withLock { cached in
+            scanLocked(root: root, statePath: statePath, now: now, legacyStatePath: legacyStatePath,
+                       timeZone: timeZone, cache: &cached)
+        }
+    }
+
+    private static func scanLocked(root: String, statePath: String, now: Date, legacyStatePath: String?,
+                                   timeZone: TimeZone, cache: inout State?) -> Result {
+        let loaded = loadState(at: statePath, legacyStatePath: legacyStatePath, cache: &cache)
         var st = loaded.state
         var dirty = loaded.migrated
         if st.fileTimeZone != timeZone.identifier {
@@ -178,6 +222,7 @@ enum TokenScanner {
                 for path in st.files.keys { st.files[path]?.needsRebuild = true }
             } else {
                 st.files.removeAll()
+                st.sampleDate = nil
             }
             st.fileTimeZone = timeZone.identifier
             dirty = true
@@ -198,6 +243,15 @@ enum TokenScanner {
         var readFailed = false
         for path in Array(st.files.keys) {
             guard var entry = st.files[path] else { continue }
+            let legacyBoundary = entry.boundary
+            if let bytes = legacyBoundary {
+                entry.boundary = nil
+                entry.boundaryDigest = Data(SHA256.hash(data: bytes))
+                // 旧版有可能在读到 EOF 后把刚追加、尚未解析的行标成已扫描。
+                if !path.hasSuffix(".zst") && entry.offset < UInt64(max(0, entry.size)) {
+                    entry.needsRebuild = true
+                }
+            }
             let before = entry.days.count + entry.daysByModel.count + entry.recordDaysByModel.count
             entry.days = entry.days.filter { $0.key >= cutoff30 }
             entry.daysByModel = entry.daysByModel.filter { $0.key >= cutoff30 }
@@ -209,7 +263,7 @@ enum TokenScanner {
             let rebuild = entry.accountUsage == nil && entry.needsRebuild != true &&
                 (entry.days[todayKey] != nil || entry.recordDaysByModel[todayKey] != nil || recentRecord)
             if rebuild { entry.needsRebuild = true }
-            if expired || rebuild || before != entry.days.count + entry.daysByModel.count + entry.recordDaysByModel.count {
+            if legacyBoundary != nil || expired || rebuild || before != entry.days.count + entry.daysByModel.count + entry.recordDaysByModel.count {
                 dirty = true
                 st.files[path] = entry
             }
@@ -240,17 +294,17 @@ enum TokenScanner {
                 guard (pathStat.st_mode & S_IFMT) == S_IFREG else { continue }
                 let statSize = Int64(max(0, pathStat.st_size))
                 let statMtime = mtimeFromStat(pathStat)
-                let statDevice = UInt64(pathStat.st_dev)
+                let statDevice = UInt64(bitPattern: Int64(pathStat.st_dev))
                 let statInode = UInt64(pathStat.st_ino)
 
                 let cached = st.files[path]
                 let valid = cached.map { entry in
-                    entry.previous.count == 3 && entry.days.values.allSatisfy { $0.count == 3 }
+                    validTotals(entry.previous) && entry.days.values.allSatisfy(validTotals)
                         && entry.daysByModel.values.allSatisfy { models in
-                            models.values.allSatisfy { $0.count == 3 }
+                            models.values.allSatisfy(validTotals)
                         }
                         && entry.recordDaysByModel.values.allSatisfy { models in
-                            models.values.allSatisfy { $0.count == 15 }
+                            models.values.allSatisfy(validRunBucket)
                         }
                         && (compressed || entry.offset <= UInt64(max(0, entry.size)))
                 } ?? true
@@ -271,7 +325,7 @@ enum TokenScanner {
                     let isInactive = statMtime > 0 && abs(now.timeIntervalSince1970 - statMtime) >= 86400
                     if isInactive && e.size == statSize && e.mtime == statMtime
                         && e.device == statDevice && e.inode == statInode
-                        && (e.boundary != nil || (!compressed && e.offset == 0)) {
+                        && (e.boundaryDigest != nil || (!compressed && e.offset == 0)) {
                         continue
                     }
                 }
@@ -283,15 +337,12 @@ enum TokenScanner {
                       (fileStat.st_mode & S_IFMT) == S_IFREG else { readFailed = true; continue }
                 let fdSize = Int64(max(0, fileStat.st_size))
                 let fdMtime = mtimeFromStat(fileStat)
-                let device = UInt64(fileStat.st_dev), inode = UInt64(fileStat.st_ino)
+                let device = UInt64(bitPattern: Int64(fileStat.st_dev)), inode = UInt64(fileStat.st_ino)
                 var boundaryMatches = false
-                if let e = old, e.needsRebuild != true, e.device == device, e.inode == inode, let boundary = e.boundary {
+                if let e = old, e.needsRebuild != true, e.device == device, e.inode == inode, let digest = e.boundaryDigest {
                     let boundaryEnd = compressed ? UInt64(max(0, e.size)) : e.offset
-                    if boundaryEnd <= UInt64(max(0, fdSize)) && boundaryEnd >= UInt64(boundary.count) {
-                        var bytes = [UInt8](repeating: 0, count: boundary.count)
-                        let n = bytes.withUnsafeMutableBytes { pread(handle.fileDescriptor, $0.baseAddress, boundary.count, off_t(boundaryEnd - UInt64(boundary.count))) }
-                        boundaryMatches = n == boundary.count && Data(bytes) == boundary
-                    }
+                    boundaryMatches = boundaryEnd <= UInt64(fdSize)
+                        && boundaryDigest(handle.fileDescriptor, endingAt: boundaryEnd) == digest
                 }
                 if let e = old, e.needsRebuild != true, e.size == fdSize, e.mtime == fdMtime, boundaryMatches { continue }
                 var entry = old ?? FileEntry()
@@ -302,9 +353,7 @@ enum TokenScanner {
                 var consumed: UInt64 = 0
                 var accountUsage = entry.accountUsage ?? AccountUsageScanner(day: todayKey)
                 // v4 record 管线的逐文件暂存：与 token_count 差分完全独立
-                var sawRecord = false
-                var fallback: (input: Double, cached: Double, write: Double,
-                               output: Double, day: String, model: String)?
+                var fallback: (usage: RunUsage, day: String, model: String)?
                 func parseLine(_ line: Data) {
                     let isUsageLine = line.range(of: needle) != nil || line.range(of: contextNeedle) != nil
                         || line.range(of: recordNeedle) != nil || line.range(of: callOutputNeedle) != nil
@@ -329,10 +378,9 @@ enum TokenScanner {
                     // 请求起点：turn 内首请求取 task_started；跨 turn 边界不串（task_started 重置两者）
                     if type == "event_msg", payloadType == "task_started" {
                         accountUsage.cancelPending()
-                        if let ts = Fmt.parseDateValue(obj["timestamp"])?.timeIntervalSince1970 {
-                            entry.turnStartTs = ts
-                            entry.boundaryTs = ts
-                        }
+                        let ts = Fmt.parseDateValue(obj["timestamp"])?.timeIntervalSince1970
+                        entry.turnStartTs = ts
+                        entry.boundaryTs = ts
                         return
                     }
                     // 后续请求起点取最近一次 tool_call_output；早于 turn 起点的注入输出
@@ -347,12 +395,10 @@ enum TokenScanner {
                     }
                     if type == "token_usage_record" {
                         accountUsage.cancelPending()
-                        // usageSource==2：整文件已由 last_token_usage 回退取得所有权（先到先得），
-                        // 不混入 record 防双计；record 源文件（0/1）正常写入
+                        // 增量扫描首次遇到 record 时撤销之前的整文件回退，避免双计。
                         guard let usage = payload["usage"] as? [String: Any],
                               let date = Fmt.parseDateValue(obj["timestamp"]) else { return }
                         if date >= dayStart && date < dayEnd { accountUsage.record(payload, at: date) }
-                        sawRecord = true
                         if entry.usageSource == 2 { entry.recordDaysByModel = [:] }
                         entry.usageSource = 1
                         let ts = date.timeIntervalSince1970
@@ -362,23 +408,18 @@ enum TokenScanner {
                             startCandidate = max(startCandidate ?? turnStart, turnStart)
                         }
                         let dur = ts - (startCandidate ?? ts)
-                        let input = CodexNumber.finite(usage["input_tokens"]) ?? 0
-                        let output = CodexNumber.finite(usage["output_tokens"]) ?? 0
-                        let cached = CodexNumber.finite(usage["cached_input_tokens"]) ?? 0
-                        let write = CodexNumber.finite(usage["cache_write_input_tokens"]) ?? 0
-                        // 无效记录整条剔除（timing 与缓存都不进）：dur ≤ 0、dur > 900s（挂起/休眠污染）、input ≤ 0
-                        if dur > 0, dur <= 900, input > 0 {
+                        if dur > 0, dur <= 900, let sample = runUsage(usage) {
                             let dayKey = df.string(from: date)   // 事件本地日；时间戳已解析成功
                             let model = entry.currentModel ?? "未知模型"
                             var models = entry.recordDaysByModel[dayKey] ?? [:]
                             var bucket = models[model] ?? [Double](repeating: 0, count: 15)
                             bucket[0] += 1
                             bucket[1] += dur
-                            bucket[2] += output
-                            bucket[14] += output
-                            bucket[3] += input
-                            bucket[4] += cached
-                            bucket[5] += write
+                            bucket[2] += sample.output
+                            bucket[14] += sample.output
+                            bucket[3] += sample.input
+                            bucket[4] += sample.cached
+                            bucket[5] += sample.write
                             if let index = ModelRunStats.bucketUpperSeconds.firstIndex(where: { dur <= $0 }) {
                                 bucket[6 + index] += 1
                             }
@@ -401,20 +442,15 @@ enum TokenScanner {
                     }
                     // v4 回退候选：info.last_token_usage（逐请求口径，含 cached 字段）。
                     // 纯增量采集，不改下方差分语义；仅整文件零 record 时在文件级提交一次
-                    if let last = info["last_token_usage"] as? [String: Any],
-                       let lastInput = CodexNumber.finite(last["input_tokens"]), lastInput > 0 {
-                        fallback = (lastInput,
-                                    CodexNumber.finite(last["cached_input_tokens"]) ?? 0,
-                                    CodexNumber.finite(last["cache_write_input_tokens"]) ?? 0,
-                                    CodexNumber.finite(last["output_tokens"]) ?? 0,
-                                    eventDay(),
-                                    entry.currentModel ?? "未知模型")
+                    if entry.usageSource != 1, let last = info["last_token_usage"] as? [String: Any],
+                       let sample = runUsage(last) {
+                        fallback = (sample, eventDay(), entry.currentModel ?? "未知模型")
                     }
                     guard let usage = info["total_token_usage"] as? [String: Any],
-                          let input = CodexNumber.finite(usage["input_tokens"]), input >= 0,
-                          let output = CodexNumber.finite(usage["output_tokens"]), output >= 0,
-                          let total = CodexNumber.finite(usage["total_tokens"]), total >= 0 else { return }
-                    let values = [input, output, total]
+                          let input = CodexNumber.nonnegativeInteger(usage["input_tokens"]),
+                          let output = CodexNumber.nonnegativeInteger(usage["output_tokens"]),
+                          let total = CodexNumber.nonnegativeInteger(usage["total_tokens"]) else { return }
+                    let values = [Double(input), Double(output), Double(total)]
                     let day = eventDay()
                     let deltas = values.indices.map { max(0, values[$0] - entry.previous[$0]) }
                     var bucket = entry.days[day] ?? [0, 0, 0]
@@ -465,45 +501,32 @@ enum TokenScanner {
                 guard readOK else { readFailed = true; continue }
                 // Pending bytes are intentionally reread when the writer finishes that line.
                 entry.offset += consumed
-                var postStat = fileStat
-                if fstat(handle.fileDescriptor, &postStat) == 0 {
-                    entry.size = max(Int64(max(0, postStat.st_size)), compressed ? fdSize : Int64(entry.offset))
-                    entry.mtime = mtimeFromStat(postStat)
-                } else {
-                    entry.size = max(fdSize, compressed ? fdSize : Int64(entry.offset))
-                    entry.mtime = fdMtime
-                }
+                // 仅登记实际读到的字节。EOF 后、fstat 前追加的完整行留到下一轮读取。
+                // 压缩档按完整文件提交，读取期间发生变化时保留旧快照。
+                entry.size = compressed ? fdSize : Int64(entry.offset) + Int64(pending.count)
+                var postStat = stat()
+                guard fstat(handle.fileDescriptor, &postStat) == 0,
+                      entry.size >= fdSize, postStat.st_size >= entry.size,
+                      !compressed || (postStat.st_size == fdSize && mtimeFromStat(postStat) == fdMtime)
+                else { readFailed = true; continue }
+                entry.mtime = mtimeFromStat(postStat)
                 entry.device = device; entry.inode = inode
                 let boundaryEnd = compressed ? UInt64(max(0, entry.size)) : entry.offset
-                let count = Int(min(boundaryEnd, 64))
-                if count > 0 {
-                    var bytes = [UInt8](repeating: 0, count: count)
-                    let n = bytes.withUnsafeMutableBytes { pread(handle.fileDescriptor, $0.baseAddress, count, off_t(boundaryEnd - UInt64(count))) }
-                    guard n == count else { readFailed = true; continue }
-                    entry.boundary = Data(bytes)
-                } else {
-                    entry.boundary = Data()
-                }
-                // v4 统计源声明（先到先得）：文件内出现过 record → record 源；
+                guard let digest = boundaryDigest(handle.fileDescriptor, endingAt: boundaryEnd)
+                else { readFailed = true; continue }
+                entry.boundaryDigest = digest
+                // 文件内出现过 record → record 源；
                 // 整文件零 record 且存在 last_token_usage 候选才整文件级回退一份
                 //（旧格式只有累计 total 的贡献为 0；回退记录无耗时证据 → tok/s 与中位 —）
-                if entry.usageSource != 1 {
-                    if sawRecord {
-                        entry.usageSource = 1
-                    } else if let fb = fallback {
-                        entry.recordDaysByModel = [:]
-                        var models = entry.recordDaysByModel[fb.day] ?? [:]
-                        var bucket = models[fb.model] ?? [Double](repeating: 0, count: 15)
-                        bucket[0] += 1
-                        bucket[2] += fb.output
-                        bucket[3] += fb.input
-                        bucket[4] += fb.cached
-                        bucket[5] += fb.write
-                        // sumDur 与 histogram 保持 0：无耗时证据
-                        models[fb.model] = bucket
-                        entry.recordDaysByModel[fb.day] = models
-                        entry.usageSource = 2
-                    }
+                if entry.usageSource != 1, let fb = fallback {
+                    var bucket = [Double](repeating: 0, count: 15)
+                    bucket[0] = 1
+                    bucket[2] = fb.usage.output
+                    bucket[3] = fb.usage.input
+                    bucket[4] = fb.usage.cached
+                    bucket[5] = fb.usage.write
+                    entry.recordDaysByModel = [fb.day: [fb.model: bucket]]
+                    entry.usageSource = 2
                 }
                 entry.days = entry.days.filter { $0.key >= cutoff30 }
                 entry.daysByModel = entry.daysByModel.filter { $0.key >= cutoff30 }
@@ -522,7 +545,7 @@ enum TokenScanner {
             for path in Array(st.files.keys) where !seen.contains(path) { st.files.removeValue(forKey: path); dirty = true }
         }
         if enumed && !enumFailed && !readFailed && st.sampleDate != todayKey { st.sampleDate = todayKey; dirty = true }
-        if dirty { _ = saveState(st, to: statePath) }
+        if dirty { _ = saveState(st, to: statePath, cache: &cache) }
         var r = Result()
         r.sourceStatus = (!enumed || enumFailed || readFailed) ? (!rootExists && st.sampleDate == nil && st.files.isEmpty ? .absent : .failed) : .available
         r.isPartial = (enumFailed || readFailed) && (st.sampleDate != nil || !st.files.isEmpty)
@@ -581,7 +604,7 @@ enum TokenScanner {
 
     /// record 管线窗口聚合：15 值布局 → ModelRunStats（requests>0 才计入）
     private static func addRun(_ runs: inout [String: ModelRunStats], name: String, values: [Double]) {
-        guard values.count == 15, values[0] > 0 else { return }
+        guard validRunBucket(values), values[0] > 0 else { return }
         var stats = runs[name] ?? ModelRunStats()
         stats.requests += values[0]
         stats.sumDuration += values[1]
@@ -659,7 +682,7 @@ enum TokenScanner {
         } catch { return false }
     }
 
-    private static func loadState(at path: String, legacyStatePath: String? = nil) -> (state: State, migrated: Bool) {
+    private static func loadState(at path: String, legacyStatePath: String?, cache: inout State?) -> (state: State, migrated: Bool) {
         if path == defaultStatePath, let s = cache { return (s, false) }
         // v3 及更旧状态直接作废（整体重扫），不尝试迁移：record 管线字段必须全量重建
         if let data = FileManager.default.contents(atPath: path),
@@ -697,7 +720,7 @@ enum TokenScanner {
         return (State(), false)
     }
 
-    private static func saveState(_ s: State, to path: String) -> Bool {
+    private static func saveState(_ s: State, to path: String, cache: inout State?) -> Bool {
         guard let data = try? JSONEncoder().encode(s) else { return false }
         // 复用凭据链的原子写：UUID 临时名 + rename + 仅所有者权限
         // （状态文件含会话绝对路径与逐文件聚合，不应给其他用户留读面）

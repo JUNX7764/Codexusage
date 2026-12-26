@@ -145,6 +145,7 @@ final class PanelHoverTracking: NSResponder {
 /// v1 不支持多显示器镜像图标的悬停（镜像无真实 view）。
 /// 面板关闭后面板 tracking 保留在复用的内容视图上（无窗口时不触发）。
 /// 主线程专用（与全库惯例一致：AppKit 交互类不做显式 actor 标注）。
+@MainActor
 final class PanelHoverController {
     static let showDelay: TimeInterval = 0.2
     static let hideDelay: TimeInterval = 0.30

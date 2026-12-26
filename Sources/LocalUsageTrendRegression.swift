@@ -38,6 +38,8 @@ enum LocalUsageTrendRegression {
         let toolFile = tools.appendingPathComponent("assistant.jsonl")
         let log = try line(["timestamp": Fmt.isoFracStamp(now), "model": "gpt-5",
                             "usage": ["input_tokens": 5, "cache_read_input_tokens": 7, "output_tokens": 1]])
+            + line(["timestamp": Fmt.isoFracStamp(now), "model": "gpt-5", "type": "result",
+                    "usage": ["input": 12, "output": 1]])
             + line(["timestamp": Fmt.isoFracStamp(date(-6)), "model": "o3", "usage": ["input_tokens": 17]])
         try log.write(to: toolFile)
         try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: toolFile.path)
@@ -73,6 +75,16 @@ enum LocalUsageTrendRegression {
             }
         }
         try scan(now, source, expected: [156, 389, 616])
+        // 未变的文件也要一次性修正旧版把 result 汇总重复计入的缓存，Hermes 差分不受影响。
+        let externalState = folder.appendingPathComponent("external.json")
+        var old = try JSONDecoder().decode(ExternalTokenScanner.State.self, from: Data(contentsOf: externalState))
+        old.fileUsageRevision = nil
+        guard old.files.count == 1, let key = old.files.keys.first, old.files[key]?.days[today] == [12, 1] else {
+            throw CodexOfflineRegression.Failure(description: "missing external JSONL fixture")
+        }
+        old.files[key]?.days[today] = [24, 2]
+        try JSONEncoder().encode(old).write(to: externalState)
+        try scan(now, source, expected: [156, 389, 616])
         // 上次读取过的账本不能混入本次未授权的扫描。
         try scan(now, nil, expected: [137, 370, 597])
         try scan(date(1), source, expected: [127, 392, 642])
@@ -80,6 +92,74 @@ enum LocalUsageTrendRegression {
                                               now: now, isPartial: true)
         try check(partial.days.count == 2 && partial.total(last: 1) == 5 && partial.total(last: 7) == nil
                   && partial.total(last: 0) == nil && partial.total(last: 31) == nil, "partial days must stay missing")
+
+        // 模拟旧版读到 EOF 后、记录文件大小前追加第二行。大小和时间均已更新，
+        // 但旧 offset 和汇总仍只包含第一行。升级后须恢复漏行并清除原文边界。
+        let race = folder.appendingPathComponent("tail")
+        try FileManager.default.createDirectory(at: race, withIntermediateDirectories: true)
+        let file = race.appendingPathComponent("rollout-\(today)-tail.jsonl")
+        let cache = folder.appendingPathComponent("tail.json")
+        let first = try codex(0, 100) + line(["text": "private fixture text"])
+        try first.write(to: file)
+        func readTail() -> TokenScanner.Result {
+            TokenScanner.scan(root: race.path, statePath: cache.path, now: now)
+        }
+        try check(readTail().today.total == 100, "initial tail snapshot")
+        var legacy = try JSONDecoder().decode(TokenScanner.State.self, from: Data(contentsOf: cache))
+        guard let path = legacy.files.keys.first, var entry = legacy.files[path] else {
+            throw CodexOfflineRegression.Failure(description: "missing tail")
+        }
+        try check(entry.boundary == nil && entry.boundaryDigest?.count == 32, "cached raw session bytes")
+        let next = try codex(0, 250)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: next)
+        try handle.close()
+        var info = stat()
+        try check(stat(file.path, &info) == 0, "stat fixture")
+        entry.boundary = first.suffix(64)
+        entry.boundaryDigest = nil
+        entry.size = info.st_size
+        entry.mtime = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        legacy.files[path] = entry
+        try JSONEncoder().encode(legacy).write(to: cache)
+        try check(readTail().today.total == 250 && readTail().today.total == 250, "missed or duplicated tail")
+        let migrated = try JSONDecoder().decode(TokenScanner.State.self, from: Data(contentsOf: cache))
+        try check(migrated.files[path]?.boundary == nil && migrated.files[path]?.boundaryDigest?.count == 32,
+                  "raw legacy boundary survived migration")
+        try FileManager.default.moveItem(at: race, to: folder.appendingPathComponent("tail-offline"))
+        let tomorrow = LocalScanDay.key(date(1))
+        let offlineToday = readTail()
+        let offlineTomorrow = TokenScanner.scan(root: race.path, statePath: cache.path, now: date(1))
+        try check(offlineToday.isPartial && offlineToday.hasSample(on: today) && offlineToday.today.total == 250
+                  && offlineTomorrow.isPartial && !offlineTomorrow.hasSample(on: tomorrow)
+                  && offlineTomorrow.seven.total == 250, "offline history became today's zero or lost a same-day result")
+
+        // 同一个外部工具目录换了链接目标。离线时保留旧值，恢复后只汇总新位置。
+        let link = folder.appendingPathComponent("linked")
+        let offline = folder.appendingPathComponent("offline")
+        let replacement = folder.appendingPathComponent("replacement")
+        let linkedState = folder.appendingPathComponent("linked.json")
+        func linkedScan() -> ExternalTokenScanner.Result {
+            ExternalTokenScanner.scan(roots: [link.path], hermesDB: nil, statePath: linkedState.path, now: now)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: tools)
+        try check(linkedScan().today.total == 13, "linked directory initial total")
+        try FileManager.default.moveItem(at: tools, to: offline)
+        let missing = linkedScan()
+        try check(missing.sourceStatus["Proma"] == .failed && missing.tools["Proma"]?.first?.total == 13,
+                  "offline source lost its owner")
+        let later = ExternalTokenScanner.scan(roots: [link.path], hermesDB: nil, statePath: linkedState.path, now: date(1))
+        try check(missing.hasSample(on: today) && !later.hasSample(on: tomorrow)
+                  && later.seven.total == 13, "external history became today's zero or lost a same-day result")
+        try FileManager.default.moveItem(at: link, to: folder.appendingPathComponent("old-link"))
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+        try log.write(to: replacement.appendingPathComponent("copy.jsonl"))
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: replacement)
+        let restored = linkedScan()
+        try check(restored.error == nil && restored.today.total == 13 && restored.dailyTotals[today] == 13
+                  && restored.tools["Proma"]?.first?.total == 13 && restored.thirty.total == 30,
+                  "old link target counted after switching directories")
     }
 }
 

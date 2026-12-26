@@ -7,8 +7,14 @@ enum PanelPreview {
     #else
     static let emberApp = false
     #endif
-    static let emberSample = emberApp || CommandLine.arguments.contains("--visual-preview-ember-sample")
-        || CommandLine.arguments.contains("--visual-preview-ember-test")
+    static let emberSample: Bool = {
+        let args = CommandLine.arguments
+        // 独立预览包平时展示双账号样例。专项回归需要各自的过期账号和菜单行夹具。
+        if args.contains("--visual-preview-account-switcher-test") || args.contains("--visual-preview-quota-accounts-test") {
+            return false
+        }
+        return emberApp || args.contains("--visual-preview-ember-sample") || args.contains("--visual-preview-ember-test")
+    }()
     static let historyDate = emberSample ? TiboPreview.sessionStart : QuotaCyclePreviewFixture.now
     static let active = TiboPreview.demo || emberApp || CommandLine.arguments.contains { $0.hasPrefix("--visual-preview") }
     static let simulatesPanelEvents = CommandLine.arguments.contains("--visual-preview-events")

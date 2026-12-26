@@ -192,7 +192,7 @@ final class QuotaCycleChart: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     static func isCurrent(_ cycle: QuotaCycleRecord, snapshot: QuotaCycleSnapshot) -> Bool { snapshot.state.current?.id == cycle.id }
-    static func usedPercentage(_ value: Double) -> String {
+    nonisolated static func usedPercentage(_ value: Double) -> String {
         String(format: "%.1f", value).replacingOccurrences(of: ".0", with: "") + "%"
     }
     var percentageLabelsForPreview: [String] { state.browser.visible.map { Self.usedPercentage($0.lastObservedUsedPercent) } }

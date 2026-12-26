@@ -1,6 +1,6 @@
 # CodexUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-11-06。
+> 状态：当前发布清单。更新器离线核对日期为 2026-12-26。
 > 本文区分脚本已经自动执行的检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -17,10 +17,10 @@ Bundle、LaunchAgent、更新器和发布目标必须继续使用既有身份，
 
 ```bash
 git status --short
-./build.sh
+CODEX_USAGE_WARNINGS_AS_ERRORS=1 ./build.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --self-test
 python3 -m unittest discover -s tests -p '*_test.py'
-bash -n build.sh scripts/update.sh scripts/release.sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 ```
 
 发布前对照上一正式版核实变化，编写并提交 `release-notes/vX.Y.Z.md`；脚本拒绝缺失或空说明，已有 Release 的说明不一致时停止。确认工作区干净、HEAD 已推送且目标版本符合变更类型后，执行：
@@ -29,13 +29,19 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 scripts/release.sh vX.Y.Z
 ```
 
-脚本自动完成：远端与身份检查、标签创建、构建、二进制自检、ad-hoc 签名验证、DMG / ZIP 打包、DMG 校验、ZIP 完整性检查、SHA256 生成以及 GitHub Release 创建或补全。
+脚本在创建标签前核对远端、更新器、`Sources/AppUpdates.swift` 的更新地址和 `Sources/AppDelegate.swift` 的 LaunchAgent 标识。后续执行构建、二进制自检、ad-hoc 签名验证、DMG / ZIP 打包、DMG 校验、ZIP 完整性检查、SHA256 生成以及 GitHub Release 创建或补全。
 
 **脚本不会自动执行 Python 回归、真实面板更新、崩溃回滚或最低系统版本验收。**这些项目不得被“脚本跑完”替代。
 
 ## 3. 更新链路验收
 
-更新器或更新控制器变化后，至少在真实安装副本上验收：
+先执行[升级提醒离线回归](../DEVELOPMENT.md#升级提醒离线回归)。两个样式都应在内容第一行显示唯一的更新按钮，点击后先展示说明，取消后恢复原按钮，下载和安装进度在原位置替换。
+
+更新器只接受目标版本的唯一 ZIP 及同名 SHA256 附件，跳过未上传完成、大小为零或下载地址不匹配的条目。下载后在临时目录执行 `shasum -a 256 CodexUsage.zip`，与发布脚本生成的单行清单逐字节对照。包名、可执行文件声明、Bundle ID、构建版本和签名检查通过后才运行新版自检，自检上限为 120 秒。
+
+暂存副本通过签名检查后，再次核对安装版本、其他副本和自启任务。更新超过 10 分钟时，进度行提示「更新仍在进行中」，继续等待脚本结束，保持单次更新。更新失败时保留面板原有的 8 秒提示，具体原因只弹窗一次。换包前由应用弹窗，日志行首出现 `==> 4/5 ` 或 `==> 5/5 ` 后由独立脚本负责。新版稳定启动后，清理失败的备份留在原位置并记录路径。新版启动失败时，先移开失败的包，再恢复旧版。
+
+更新器或更新控制器变化后，至少在真实安装副本上验收以下项目。
 
 1. 从上一个正式 Release 安装旧版；
 2. 通过面板点击更新并观察下载、安装和重启状态；
@@ -64,7 +70,7 @@ scripts/release.sh vX.Y.Z
 
 - 仅使用 ad-hoc 签名，README 需要指导用户处理 Gatekeeper；这不是 Developer ID 公证。
 - ZIP 与 SHA256 来自同一 Release，尚无独立发布者签名验证。
-- 尚无 CI 和 macOS 13 / 14 / 15 的完整兼容性矩阵。
+- [CI](../../.github/workflows/ci.yml) 在 macOS 26 上运行，尚未覆盖 macOS 13 / 14 / 15 的实机兼容性。
 - 完整面板点击升级尚未成为每个版本的固定验收证据。
 
 在上述限制未解决前，发布说明应准确描述验证范围，不宣称“全链路可靠”或“所有系统均已验证”。

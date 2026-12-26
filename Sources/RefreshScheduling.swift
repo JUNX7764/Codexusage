@@ -1,10 +1,12 @@
 import Foundation
+import os
 
 /// Main-thread request broker: active quota requests bypass the background
 /// limit and reuse a matching in-flight request. Background work never joins
 /// the main refresh group and queued work is discarded on sleep or changes.
+@MainActor
 final class AccountQuotaScheduler<Input, Output> {
-    typealias Start = (Input, @escaping (Output) -> Void) -> Void
+    typealias Start = @MainActor (Input, @escaping @MainActor @Sendable (Output) -> Void) -> Void
     private final class Flight {
         let key: String
         let input: Input
@@ -156,23 +158,27 @@ struct RefreshSchedule {
 /// Optional `volatileKeys` (e.g. `lastAttemptAt`) are excluded from the deduplication
 /// digest so idle polls do not rewrite disk; a full snapshot is still persisted
 /// whenever any non-volatile field changes or `heartbeatInterval` elapses.
-final class StatusSnapshotWriter {
-    typealias Snapshot = [String: Any]
+final class StatusSnapshotWriter: Sendable {
+    typealias Snapshot = [String: any Sendable]
+    // 每轮额度成功都会推进两个时间字段，只有时间变化时跟随五分钟心跳落盘。
+    static let pollingTimestamps: Set<String> = ["lastAttemptAt", "quotaLastSuccess"]
     private let queue = DispatchQueue(label: "com.local.codex-usage.status", qos: .utility)
-    private let lock = NSLock()
-    private var pending: Snapshot?
-    private var running = false
-    private var savedDigest: Data?
-    private var lastWrittenAt: Date?
+    private struct State: Sendable {
+        var pending: Snapshot?
+        var running = false
+        var savedDigest: Data?
+        var lastWrittenAt: Date?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
     private let volatileKeys: Set<String>
     private let heartbeatInterval: TimeInterval
-    private let now: () -> Date
-    private let write: (Data) throws -> Void
+    private let now: @Sendable () -> Date
+    private let write: @Sendable (Data) throws -> Void
 
     init(volatileKeys: Set<String> = [],
          heartbeatInterval: TimeInterval = 300,
-         now: @escaping () -> Date = Date.init,
-         write: @escaping (Data) throws -> Void) {
+         now: @escaping @Sendable () -> Date = { Date() },
+         write: @escaping @Sendable (Data) throws -> Void) {
         self.volatileKeys = volatileKeys
         self.heartbeatInterval = heartbeatInterval
         self.now = now
@@ -180,24 +186,29 @@ final class StatusSnapshotWriter {
     }
 
     func submit(_ snapshot: Snapshot) {
-        lock.lock()
-        pending = snapshot
-        let start = !running
-        running = true
-        lock.unlock()
-        if start { queue.async { self.drainPending() } }
+        state.withLock { state in
+            state.pending = snapshot
+            guard !state.running else { return }
+            state.running = true
+            // 一次完成标记和入队，防止另一个提交者提前返回，退出时先于写任务排空队列。
+            queue.async { self.drainPending() }
+        }
+    }
+
+    private func takePending() -> (Snapshot, Data?, Date?)? {
+        state.withLock { state in
+            guard let next = state.pending else {
+                state.running = false
+                return nil
+            }
+            state.pending = nil
+            return (next, state.savedDigest, state.lastWrittenAt)
+        }
     }
 
     private func drainPending() {
-        while true {
-            lock.lock()
-            guard let snapshot = pending else {
-                running = false
-                lock.unlock()
-                return
-            }
-            pending = nil
-            lock.unlock()
+        // 只在锁内取出待写快照或登记写入结果。编码及磁盘阻塞不会卡住主线程提交。
+        while let (snapshot, savedDigest, lastWrittenAt) = takePending() {
             do {
                 let digest: Data
                 let preEncoded: Data?
@@ -219,8 +230,10 @@ final class StatusSnapshotWriter {
                 if digest != savedDigest || heartbeatDue {
                     let data = try preEncoded ?? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys, .prettyPrinted])
                     try write(data)
-                    savedDigest = digest
-                    lastWrittenAt = timestamp
+                    state.withLock {
+                        $0.savedDigest = digest
+                        $0.lastWrittenAt = timestamp
+                    }
                 }
             } catch {
                 NSLog("[CodexUsage] status write failed: %@", error.localizedDescription)

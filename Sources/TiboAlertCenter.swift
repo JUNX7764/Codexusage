@@ -1,6 +1,7 @@
 import AppKit
 
 /// The feed is public. One inbox per installation, independent of account switches.
+@MainActor
 final class TiboAlertCenter: NSObject {
     enum Option: String, CaseIterable {
         case system, bell, banner, oneHour

@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Network
 import Security
+import os
 
 // MARK: - 账号切换：托管账号存储 + App 内登录
 //
@@ -49,8 +50,8 @@ struct ManagedAccount: Equatable {
 /// 托管账号凭据存储：~/Library/Application Support/CodexUsage/accounts-v1.json（0600，目录 0700）。
 /// 本 App 是唯一写者：文件只在首次访问时读一次，此后读走内存、写立即落盘；所有入口都在锁内，
 /// 401 续期回调来自 URLSession 队列也能安全写入。身份不落盘，加载后由凭据现算。
-final class ManagedAccountStore {
-    typealias Writer = (_ data: Data, _ path: String) throws -> Void
+final class ManagedAccountStore: Sendable {
+    typealias Writer = @Sendable (_ data: Data, _ path: String) throws -> Void
 
     private struct StoredAccount: Codable {
         var key: String
@@ -79,7 +80,16 @@ final class ManagedAccountStore {
     enum StoreError: Error {
         /// 文件由更新版本的 CodexUsage 写入：本版本只读，不用旧格式覆盖
         case newerFormat
+        case unreadable
         case writeFailed
+
+        var message: String {
+            switch self {
+            case .newerFormat: return "账号数据来自更新版本，请升级 CodexUsage"
+            case .unreadable: return "无法读取账号文件，已保留原文件。请检查 accounts-v1.json 后重启应用"
+            case .writeFailed: return "账号凭据保存失败，请重试"
+            }
+        }
     }
 
     static func defaultPath() -> String {
@@ -91,13 +101,25 @@ final class ManagedAccountStore {
         SHA256.hash(data: Data(("managed-account-v1|" + identity).utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    private let lock = NSLock()
+    private struct State: Sendable {
+        var document = Document()
+        var isLoaded = false
+        var loadFailure: StoreError?
+
+        var activeSource: AccountSource { AccountSource(encoded: document.active) }
+        var activeKey: String? {
+            if case .managed(let key) = activeSource { return key }
+            return nil
+        }
+
+        func account(key: String) -> ManagedAccount? {
+            document.accounts.first { $0.key == key }?.model
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
     private let path: String
     private let writer: Writer
-    private var document = Document()
-    private var isLoaded = false
-    private var isNewerFormat = false
-    private var accountListKnown = false
 
     init(path: String = ManagedAccountStore.defaultPath(),
          writer: @escaping Writer = { data, target in try AtomicJSONFile.replace(data, at: target) }) {
@@ -105,47 +127,51 @@ final class ManagedAccountStore {
         self.writer = writer
     }
 
-    // 调用方持锁
-    private func loadIfNeeded() {
-        guard !isLoaded else { return }
-        isLoaded = true
-        // 文件缺失或无法解析按空处理；损坏文件原样保留，直到下一次成功写入才被替换
+    // 首次加载、身份校验、凭据轮换和持久化在同一临界区完成。锁外只传递快照。
+    private func withLoadedState<T: Sendable>(_ body: @Sendable (inout State) throws -> T) rethrows -> T {
+        try state.withLock { state in
+            loadIfNeeded(&state)
+            return try body(&state)
+        }
+    }
+
+    private func loadIfNeeded(_ state: inout State) {
+        guard !state.isLoaded else { return }
+        state.isLoaded = true
+        // 只有文件确实不存在时才允许新建。读取失败后不能用空列表覆盖原有账号。
         let data: Data
         do { data = try Data(contentsOf: URL(fileURLWithPath: path)) }
         catch {
-            accountListKnown = (error as? CocoaError)?.code == .fileReadNoSuchFile
+            if (error as? CocoaError)?.code != .fileReadNoSuchFile { state.loadFailure = .unreadable }
             return
         }
         // 更新版本写的文件不能被本版本的旧格式覆盖：降级运行期间整个存储只读
         if let schema = (try? JSONDecoder().decode(Header.self, from: data))?.schema, schema != 1 {
-            isNewerFormat = true
+            state.loadFailure = .newerFormat
             return
         }
-        guard let decoded = try? JSONDecoder().decode(Document.self, from: data) else { return }
-        document = decoded
-        accountListKnown = true
-        if let key = activeKeyLocked, accountLocked(key: key) == nil {
-            document.active = AccountSource.cli.encoded
+        guard let decoded = try? JSONDecoder().decode(Document.self, from: data),
+              Set(decoded.accounts.map(\.key)).count == decoded.accounts.count,
+              decoded.accounts.allSatisfy({ account in
+                  guard !account.accessToken.isEmpty, let identity = account.model.identity,
+                        identity.hasPrefix("account:") else { return false }
+                  return account.key == Self.key(forIdentity: identity)
+              }) else {
+            state.loadFailure = .unreadable
+            return
         }
-    }
-
-    private var activeSourceLocked: AccountSource { AccountSource(encoded: document.active) }
-    private var activeKeyLocked: String? {
-        if case .managed(let key) = activeSourceLocked { return key }
-        return nil
-    }
-
-    private func accountLocked(key: String) -> ManagedAccount? {
-        document.accounts.first { $0.key == key }?.model
+        state.document = decoded
+        if let key = state.activeKey, state.account(key: key) == nil {
+            state.document.active = AccountSource.cli.encoded
+        }
     }
 
     /// 落盘失败只记日志（不含任何凭据内容）；返回是否写成功
     @discardableResult
-    private func persistLocked() -> Bool {
-        guard !isNewerFormat else { return false }
+    private func persistLocked(_ state: State) -> Bool {
+        guard state.loadFailure == nil else { return false }
         do {
-            try writer(try JSONEncoder().encode(document), path)
-            accountListKnown = true
+            try writer(try JSONEncoder().encode(state.document), path)
             excludeFromBackupLocked()
             return true
         } catch {
@@ -162,48 +188,40 @@ final class ManagedAccountStore {
         try? url.setResourceValues(values)
     }
 
-    var activeSource: AccountSource {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        return activeSourceLocked
-    }
+    var activeSource: AccountSource { withLoadedState { $0.activeSource } }
 
-    func account(key: String) -> ManagedAccount? {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        return accountLocked(key: key)
-    }
+    func account(key: String) -> ManagedAccount? { withLoadedState { $0.account(key: key) } }
 
     // 读取失败、损坏或新版存储不能视为单账号。无需生成和排序全部账号模型。
     var knownAccountCount: Int? {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        return accountListKnown ? document.accounts.count : nil
+        withLoadedState { $0.loadFailure == nil ? $0.document.accounts.count : nil }
     }
 
+    var loginBlocker: StoreError? { withLoadedState { $0.loadFailure } }
+
     var all: [ManagedAccount] {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        return document.accounts.map { $0.model }.sorted { $0.addedAt < $1.addedAt }
+        withLoadedState { state in
+            state.document.accounts.map { $0.model }.sorted { $0.addedAt < $1.addedAt }
+        }
     }
 
     /// 用户发起的列表和选择变更以写盘成功为准。调用方持锁，凭据轮换另有失败处理。
-    private func commitLocked(_ next: Document) -> Bool {
-        let previous = document
-        document = next
-        guard persistLocked() else { document = previous; return false }
+    private func commitLocked(_ next: Document, in state: inout State) -> Bool {
+        let previous = state.document
+        state.document = next
+        guard persistLocked(state) else { state.document = previous; return false }
         return true
     }
 
     @discardableResult
     func setActive(_ source: AccountSource) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        if case .managed(let key) = source, accountLocked(key: key) == nil { return false }
-        guard source != activeSourceLocked else { return true }
-        var next = document
-        next.active = source.encoded
-        return commitLocked(next)
+        withLoadedState { state in
+            if case .managed(let key) = source, state.account(key: key) == nil { return false }
+            guard source != state.activeSource else { return true }
+            var next = state.document
+            next.active = source.encoded
+            return commitLocked(next, in: &state)
+        }
     }
 
     /// 登录成功后入库：按稳定身份定键，同身份覆盖旧凭据（重新登录）并清除失效标记。
@@ -212,35 +230,35 @@ final class ManagedAccountStore {
     @discardableResult
     func upsert(tokens: CodexAuth.Tokens, activate: Bool = false, now: Date = Date()) throws -> ManagedAccount? {
         let identity = CodexAuth.identity(CodexAuth.Snapshot(tokens: tokens))
-        guard let identity, identity.hasPrefix("account:") else { return nil }
+        guard !tokens.accessToken.isEmpty, let identity, identity.hasPrefix("account:") else { return nil }
         let key = Self.key(forIdentity: identity)
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        var next = document
-        var stored = StoredAccount(key: key, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
-            idToken: tokens.idToken, accountID: tokens.accountID, addedAt: now, needsReauth: false)
-        if let index = next.accounts.firstIndex(where: { $0.key == key }) {
-            stored.addedAt = next.accounts[index].addedAt
-            next.accounts[index] = stored
-        } else {
-            next.accounts.append(stored)
+        return try withLoadedState { state in
+            if let loadFailure = state.loadFailure { throw loadFailure }
+            var next = state.document
+            var stored = StoredAccount(key: key, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
+                idToken: tokens.idToken, accountID: tokens.accountID, addedAt: now, needsReauth: false)
+            if let index = next.accounts.firstIndex(where: { $0.key == key }) {
+                stored.addedAt = next.accounts[index].addedAt
+                next.accounts[index] = stored
+            } else {
+                next.accounts.append(stored)
+            }
+            if activate { next.active = AccountSource.managed(key).encoded }
+            guard commitLocked(next, in: &state) else { throw StoreError.writeFailed }
+            return stored.model
         }
-        guard !isNewerFormat else { throw StoreError.newerFormat }
-        if activate { next.active = AccountSource.managed(key).encoded }
-        guard commitLocked(next) else { throw StoreError.writeFailed }
-        return stored.model
     }
 
     /// 移除托管账号；移除的正是当前账号时回落到 Codex CLI 账号。返回是否真的移除了
     @discardableResult
     func remove(key: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        guard let index = document.accounts.firstIndex(where: { $0.key == key }) else { return false }
-        var next = document
-        next.accounts.remove(at: index)
-        if activeKeyLocked == key { next.active = AccountSource.cli.encoded }
-        return commitLocked(next)
+        withLoadedState { state in
+            guard let index = state.document.accounts.firstIndex(where: { $0.key == key }) else { return false }
+            var next = state.document
+            next.accounts.remove(at: index)
+            if state.activeKey == key { next.active = AccountSource.cli.encoded }
+            return commitLocked(next, in: &state)
+        }
     }
 
     /// 401 续期使用某个账号的读写句柄：只读写该账号，绝不触碰 ~/.codex/auth.json
@@ -258,29 +276,29 @@ final class ManagedAccountStore {
     // 句柄入口（同样持锁）
     fileprivate func rotate(key: String, expected: CodexAuth.Tokens, accessToken: String,
                             refreshToken: String?, idToken: String?) -> (access: String, wrote: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        guard let index = document.accounts.firstIndex(where: { $0.key == key }) else { return ("", false) }
-        // 与 auth.json 写回同一纪律：只改 token 字段，比对失败即放弃（另一路续期已先完成）
-        guard CodexAuth.sameAuth(expected, document.accounts[index].model.tokens) else {
-            return (document.accounts[index].accessToken, false)
+        withLoadedState { state in
+            guard let index = state.document.accounts.firstIndex(where: { $0.key == key }) else { return ("", false) }
+            // 与 auth.json 写回同一纪律：只改 token 字段，比对失败即放弃（另一路续期已先完成）
+            guard CodexAuth.sameAuth(expected, state.document.accounts[index].model.tokens) else {
+                return (state.document.accounts[index].accessToken, false)
+            }
+            state.document.accounts[index].accessToken = accessToken
+            if let refreshToken, !refreshToken.isEmpty { state.document.accounts[index].refreshToken = refreshToken }
+            if let idToken, !idToken.isEmpty { state.document.accounts[index].idToken = idToken }
+            state.document.accounts[index].needsReauth = false
+            // 写盘失败时内存仍保留新凭据（本进程可继续用），重启后读到旧凭据会经 invalid_grant 转为需重新登录
+            return (accessToken, persistLocked(state))
         }
-        document.accounts[index].accessToken = accessToken
-        if let refreshToken, !refreshToken.isEmpty { document.accounts[index].refreshToken = refreshToken }
-        if let idToken, !idToken.isEmpty { document.accounts[index].idToken = idToken }
-        document.accounts[index].needsReauth = false
-        // 写盘失败时内存仍保留新凭据（本进程可继续用），重启后读到旧凭据会经 invalid_grant 转为需重新登录
-        return (accessToken, persistLocked())
     }
 
     fileprivate func markNeedsReauth(key: String, expected: CodexAuth.Tokens) {
-        lock.lock(); defer { lock.unlock() }
-        loadIfNeeded()
-        guard let index = document.accounts.firstIndex(where: { $0.key == key }),
-              !document.accounts[index].needsReauth,
-              CodexAuth.sameAuth(expected, document.accounts[index].model.tokens) else { return }
-        document.accounts[index].needsReauth = true
-        persistLocked()
+        withLoadedState { state in
+            guard let index = state.document.accounts.firstIndex(where: { $0.key == key }),
+                  !state.document.accounts[index].needsReauth,
+                  CodexAuth.sameAuth(expected, state.document.accounts[index].model.tokens) else { return }
+            state.document.accounts[index].needsReauth = true
+            persistLocked(state)
+        }
     }
 }
 
@@ -325,6 +343,10 @@ struct AccountSummary: Equatable {
     var reset7d: Date?
     var resetCredits: Int?
 
+    func isStale(at now: Date) -> Bool {
+        CodexFreshness.isStale(lastSuccess: fetchedAt, hasData: true, now: now, after: QuotaOverview.staleAfter)
+    }
+
     init(_ result: QuotaData, cliIdentity: String? = nil, now: Date = Date()) {
         self.cliIdentity = cliIdentity
         planType = result.planType
@@ -368,28 +390,51 @@ struct AccountRowModel: Equatable {
     var status: Status
     var background: AccountSummary?
     var duplicatesCurrentIdentity = false
-    var elapsed5h = false
-    var elapsed7d = false
-    var elapsedOther = false
+    var state5h: WindowState = .fresh
+    var state7d: WindowState = .fresh
+    var stateOther: WindowState = .fresh
 
-    /// 未提供的窗口不列出；已到重置时间的窗口保留位置，但不再报出上一轮的余量。
+    enum WindowState {
+        case fresh, elapsed, stale
+        init(reset: Date?, stale: Bool, now: Date) {
+            if let reset, reset <= now { self = .elapsed }
+            else { self = stale ? .stale : .fresh }
+        }
+    }
+
+    /// 未提供的窗口不列出。已重置或过期的窗口保留位置，菜单和旁白都不再报旧余量。
     struct MenuWindow {
         let label: String
         let spokenPrefix: String
-        let remaining: Int?
-        var valueText: String { remaining.map { "\($0)%" } ?? "待确认" }
+        let value: Int
+        let state: WindowState
+        var remaining: Int? { state == .fresh ? value : nil }
+        var valueText: String {
+            switch state {
+            case .fresh: return "\(value)%"
+            case .elapsed: return "待确认"
+            case .stale: return "已过期"
+            }
+        }
+        var spokenText: String {
+            switch state {
+            case .fresh: return "剩余 " + valueText
+            case .elapsed: return "已到重置时间，等待确认"
+            case .stale: return "额度已过期"
+            }
+        }
     }
 
     var menuWindows: [MenuWindow] {
         var result: [MenuWindow] = []
         if let remaining5h {
-            result.append(.init(label: "5h", spokenPrefix: "5 小时", remaining: elapsed5h ? nil : remaining5h))
+            result.append(.init(label: "5h", spokenPrefix: "5 小时", value: remaining5h, state: state5h))
         }
         if let remaining7d {
-            result.append(.init(label: "7d", spokenPrefix: "7 天", remaining: elapsed7d ? nil : remaining7d))
+            result.append(.init(label: "7d", spokenPrefix: "7 天", value: remaining7d, state: state7d))
         }
         if let otherLabel, let otherRemaining {
-            result.append(.init(label: otherLabel, spokenPrefix: otherLabel + " ", remaining: elapsedOther ? nil : otherRemaining))
+            result.append(.init(label: otherLabel, spokenPrefix: otherLabel + " ", value: otherRemaining, state: stateOther))
         }
         return result
     }
@@ -402,8 +447,7 @@ struct AccountRowModel: Equatable {
         switch status {
         case .ok:
             for window in menuWindows {
-                let status = window.remaining == nil ? "已到重置时间，等待确认" : "剩余 " + window.valueText
-                parts.append(window.spokenPrefix + status)
+                parts.append(window.spokenPrefix + window.spokenText)
             }
         case .loading: parts.append("额度加载中")
         case .needsReauth: parts.append("需要重新登录")
@@ -421,6 +465,7 @@ enum AccountSwitcherRows {
     /// `live` 是当前账号的面板实时值；非当前账号取 5 分钟摘要。
     static func build(cliSnapshot: CodexAuth.Snapshot?, cliUsesAPIKey: Bool, managed: [ManagedAccount],
                       summaries: [String: AccountSummary], active: AccountSource, live: AccountSummary,
+                      liveStale: (five: Bool, seven: Bool, other: Bool) = (false, false, false),
                       now: Date = Date()) -> [AccountRowModel] {
         let cliIdentity = CodexAuth.identity(cliSnapshot)
         let cached = summaries[AccountSource.cli.summaryKey]
@@ -460,10 +505,12 @@ enum AccountSwitcherRows {
         }
         // 一次打开菜单用同一时刻判断各窗口，保留后台原始读数给额度面板显示重置状态。
         for index in rows.indices where rows[index].status == .ok {
-            let summary = rows[index].isCurrent ? live : rows[index].background
-            rows[index].elapsed5h = summary?.reset5h.map { $0 <= now } == true
-            rows[index].elapsed7d = summary?.reset7d.map { $0 <= now } == true
-            rows[index].elapsedOther = summary?.otherWindow?.reset.map { $0 <= now } == true
+            let current = rows[index].isCurrent
+            guard let summary = current ? live : rows[index].background else { continue }
+            let stale = !current && summary.isStale(at: now)
+            rows[index].state5h = .init(reset: summary.reset5h, stale: current ? liveStale.five : stale, now: now)
+            rows[index].state7d = .init(reset: summary.reset7d, stale: current ? liveStale.seven : stale, now: now)
+            rows[index].stateOther = .init(reset: summary.otherWindow?.reset, stale: current ? liveStale.other : stale, now: now)
         }
         // 同一邮箱可登录不同工作区。菜单、用量概览与用卡确认共用区分后的名称。
         let names = Dictionary(grouping: rows.indices, by: { rows[$0].title.lowercased() })
@@ -555,6 +602,7 @@ struct AccountMenuMetrics: Equatable {
     static let current = measure()
 }
 
+@MainActor
 enum AccountMenuLayout {
     static let minWidth: CGFloat = 248
     static let maxWidth: CGFloat = 372
@@ -665,7 +713,7 @@ final class AccountMenuEntry: NSObject {
     let normal: NSAttributedString
     let highlighted: NSAttributedString
 
-    init(row: AccountRowModel, contentWidth: CGFloat) {
+    @MainActor init(row: AccountRowModel, contentWidth: CGFloat) {
         self.row = row
         normal = AccountMenuLayout.attributedTitle(row, contentWidth: contentWidth, highlighted: false)
         highlighted = AccountMenuLayout.attributedTitle(row, contentWidth: contentWidth, highlighted: true)
@@ -793,18 +841,22 @@ enum AccountLogin {
 
 /// 本地回调监听：只绑 127.0.0.1，只服务本次登录。端口从前往后试，被占用（如同时有
 /// codex login 在跑）换下一个。所有状态只在私有队列上读写，对外回调统一回主线程。
-final class AccountLoginListener {
+final class AccountLoginListener: Sendable {
     private let queue = DispatchQueue(label: "com.local.codex-usage.account-login", qos: .userInitiated)
     private let state: String
-    private let onReady: (UInt16) -> Void
-    private let onFinish: (Result<String, AccountLogin.Failure>) -> Void
-    // 以下仅 queue 上访问
-    private var listener: NWListener?
-    private var connections: [NWConnection] = []
-    private var finished = false
+    private let onReady: @MainActor @Sendable (UInt16) -> Void
+    private let onFinish: @MainActor @Sendable (Result<String, AccountLogin.Failure>) -> Void
 
-    init(state: String, onReady: @escaping (UInt16) -> Void,
-         onFinish: @escaping (Result<String, AccountLogin.Failure>) -> Void) {
+    // queue 保证事件次序，锁保护状态转移。Network 操作和对外回调均在锁外。
+    private struct Lifecycle: Sendable {
+        var listener: NWListener?
+        var connections: [NWConnection] = []
+        var finished = false
+    }
+    private let lifecycle = OSAllocatedUnfairLock(initialState: Lifecycle())
+
+    init(state: String, onReady: @escaping @MainActor @Sendable (UInt16) -> Void,
+         onFinish: @escaping @MainActor @Sendable (Result<String, AccountLogin.Failure>) -> Void) {
         self.state = state
         self.onReady = onReady
         self.onFinish = onFinish
@@ -820,7 +872,7 @@ final class AccountLoginListener {
     }
 
     private func bind(_ ports: [UInt16], index: Int) {
-        guard !finished, index < ports.count else {
+        guard !lifecycle.withLock({ $0.finished }), index < ports.count else {
             finish(.portInUse)
             return
         }
@@ -832,20 +884,22 @@ final class AccountLoginListener {
                                                                port: port == 0 ? .any : NWEndpoint.Port(rawValue: port)!)
         do {
             let listener = try NWListener(using: parameters)
-            self.listener = listener
-            listener.stateUpdateHandler = { [weak self] state in
-                self?.listenerStateChanged(state, ports: ports, index: index)
+            lifecycle.withLock { $0.listener = listener }
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let listener else { return }
+                self?.listenerStateChanged(state, from: listener, ports: ports, index: index)
             }
             listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
             listener.start(queue: queue)
         } catch {
-            self.listener = nil
+            lifecycle.withLock { $0.listener = nil }
             bind(ports, index: index + 1)
         }
     }
 
-    private func listenerStateChanged(_ state: NWListener.State, ports: [UInt16], index: Int) {
-        guard !finished, let listener else { return }
+    private func listenerStateChanged(_ state: NWListener.State, from listener: NWListener,
+                                      ports: [UInt16], index: Int) {
+        guard lifecycle.withLock({ !$0.finished && $0.listener === listener }) else { return }
         switch state {
         case .ready:
             listener.stateUpdateHandler = nil
@@ -855,7 +909,7 @@ final class AccountLoginListener {
             // 端口被占用（如同时有 codex login 在跑）或暂不可用：换下一个端口，全部失败才报错
             listener.stateUpdateHandler = nil
             listener.cancel()
-            self.listener = nil
+            lifecycle.withLock { $0.listener = nil }
             bind(ports, index: index + 1)
         case .setup, .cancelled:
             break
@@ -868,11 +922,12 @@ final class AccountLoginListener {
     private static let maximumConnections = 32
 
     private func accept(_ connection: NWConnection) {
-        guard !finished, connections.count < Self.maximumConnections else {
-            connection.cancel()
-            return
+        let accepted = lifecycle.withLock { state in
+            guard !state.finished, state.connections.count < Self.maximumConnections else { return false }
+            state.connections.append(connection)
+            return true
         }
-        connections.append(connection)
+        guard accepted else { connection.cancel(); return }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
@@ -886,7 +941,7 @@ final class AccountLoginListener {
 
     private func drop(_ connection: NWConnection) {
         connection.stateUpdateHandler = nil
-        connections.removeAll { $0 === connection }
+        lifecycle.withLock { $0.connections.removeAll { $0 === connection } }
     }
 
     private func receive(_ connection: NWConnection, buffer: Data) {
@@ -931,7 +986,7 @@ final class AccountLoginListener {
             + "\r\nConnection: close\r\nContent-Length: \(html.utf8.count)\r\n\r\n"
         let content = Data((head + html).utf8)
         connection.send(content: content, contentContext: NWConnection.ContentContext(identifier: "response"),
-                        isComplete: true, completion: .contentProcessed { [weak self] _ in
+                        isComplete: true, completion: .contentProcessed { [weak self, outcome] _ in
             if let outcome { self?.finish(outcome, keeping: connection) }
         })
         // 被忽略的请求、或对端读完结果页后不断开的情况：稍后回收连接
@@ -947,40 +1002,43 @@ final class AccountLoginListener {
     }
 
     private func finish(_ result: Result<String, AccountLogin.Failure>, keeping served: NWConnection? = nil) {
-        guard !finished else { return }
-        finished = true
-        listener?.stateUpdateHandler = nil
-        listener?.cancel()
-        listener = nil
-        for connection in connections where connection !== served {
+        let previous = lifecycle.withLock { state -> Lifecycle? in
+            guard !state.finished else { return nil }
+            let previous = state
+            state.finished = true
+            state.listener = nil
+            state.connections.removeAll { $0 !== served }
+            return previous
+        }
+        guard let previous else { return }
+        previous.listener?.stateUpdateHandler = nil
+        previous.listener?.cancel()
+        for connection in previous.connections where connection !== served {
             connection.stateUpdateHandler = nil
             connection.cancel()
         }
-        connections.removeAll { $0 !== served }
         if let served { queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.drop(served) } }
         DispatchQueue.main.async { self.onFinish(result) }
     }
 }
 
+@MainActor
 enum AccountLoginFlow {
-    typealias Exchange = (_ request: URLRequest?, _ completion: @escaping (CodexAuth.Tokens?, String?) -> Void) -> Void
+    typealias Exchange = (_ request: URLRequest?, _ completion: @escaping @Sendable (CodexAuth.Tokens?, String?) -> Void) -> Void
 
-    private final class ListenerBox {
+    @MainActor private final class ListenerBox {
         var listener: AccountLoginListener?
     }
 
     /// 回调只生效一次：超时、取消与真实回调可能先后到达
-    private final class Once {
-        private let lock = NSLock()
+    @MainActor private final class Once {
         private var done = false
         private let body: (Result<CodexAuth.Tokens, AccountLogin.Failure>) -> Void
         init(_ body: @escaping (Result<CodexAuth.Tokens, AccountLogin.Failure>) -> Void) { self.body = body }
         func call(_ result: Result<CodexAuth.Tokens, AccountLogin.Failure>) {
-            lock.lock()
-            let first = !done
+            guard !done else { return }
             done = true
-            lock.unlock()
-            if first { body(result) }
+            body(result)
         }
     }
 

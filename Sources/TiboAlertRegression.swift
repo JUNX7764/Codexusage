@@ -1,13 +1,28 @@
-import Foundation
+import AppKit
 
 enum TiboAlertRegression {
     struct Failure: Error, CustomStringConvertible {
         let description: String
     }
 
-    static func run() throws {
+    @MainActor static func run() throws {
         func expect(_ value: Bool, _ context: String) throws {
             if !value { throw Failure(description: "Tibo alerts: \(context)") }
+        }
+        // 不初始化系统通知中心，独立检查投递来源和两个入口的标识边界。
+        let notificationCenter = NSObject(), unrelatedCenter = NSObject()
+        func destination(_ id: String, immediate: Bool = true, from sender: NSObject) -> TiboNotifications.Destination? {
+            TiboNotifications.Destination(id: id, immediate: immediate,
+                source: ObjectIdentifier(sender), registered: ObjectIdentifier(notificationCenter))
+        }
+        try expect(destination("tibo.event.1", from: notificationCenter) == .tibo("event.1") &&
+                   destination("reset-expiry.2", from: notificationCenter) == .expiry("reset-expiry.2"), "notification routing")
+        for id in ["tibo.", "reset-expiry.", "", "other.tibo.event"] {
+            try expect(destination(id, from: notificationCenter) == nil, "accepted an invalid notification")
+        }
+        for id in ["tibo.1", "reset-expiry.2"] {
+            try expect(destination(id, immediate: false, from: notificationCenter) == nil &&
+                       destination(id, from: unrelatedCenter) == nil, "accepted unrelated notification")
         }
         let now = ISO8601DateFormatter().date(from: "2026-12-19T16:00:00+08:00")!
         let start = now + 36_000
@@ -25,6 +40,17 @@ enum TiboAlertRegression {
         // Exercise the actual preferences keys and state restoration without touching the app domain.
         let defaults = MemoryDefaults(suiteName: "TiboRegression.\(UUID().uuidString)")!
         let inbox = TiboAlertCenter(defaults: defaults)
+        func enabledOptions(_ center: TiboAlertCenter) -> Set<TiboAlertCenter.Option> {
+            Set(center.settingsMenu().items.compactMap { item in
+                item.state == .on ? item.representedObject as? TiboAlertCenter.Option : nil
+            })
+        }
+        try expect(enabledOptions(inbox) == [.system, .bell, .banner], "changed alert defaults")
+        let customized = MemoryDefaults(suiteName: "TiboRegression.\(UUID().uuidString)")!
+        customized.set(false, forKey: TiboAlertCenter.Option.system.defaultsKey)
+        customized.set(true, forKey: TiboAlertCenter.Option.oneHour.defaultsKey)
+        try expect(enabledOptions(TiboAlertCenter(defaults: customized)) == [.bell, .banner, .oneHour],
+                   "overrode saved notification choices")
         inbox.ingest([preview, history], now: now)
         let restored = TiboAlertCenter(defaults: defaults)
         try expect(restored.banner == initial.first && restored.bell == initial.first, "restore unread")

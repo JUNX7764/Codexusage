@@ -1,7 +1,7 @@
 # CodexUsage 开发说明
 
 > **当前工程事实源**。构建、测试、发布或权限行为发生变化时，应在同一个提交中更新本文。
-> 暖光面板与构建流程于 2026-12-21 核对。
+> 最近一次离线审查见 [2026-12-26 项目审查与修复记录](project/19-audit-2026-12-26.md)。
 
 ## 文档入口与效力
 
@@ -13,6 +13,8 @@
 | `docs/project/07-standards.md` | 修改、测试、凭据和文档约定 | 当前维护约定 |
 | `docs/project/10-release.md` | 发布资产、门禁和回滚边界 | 当前发布清单 |
 | `docs/project/11-15`（PRD、核验、交接、评审） | 用量总览专项的设计与验收过程记录 | **历史记录**；11 号 PRD 的基础卡片样式仍适用，周期扩展见 17 号文档 |
+| [额度周期历史](project/17-quota-cycle-history.md) | 周期计算与历史记录 | 当前维护说明 |
+| [账号切换](project/18-account-switcher.md) | 账号隔离、菜单和今日估算 | 当前维护说明 |
 | `PLAN.md` | 初始任务书及历次设计记录 | **历史资料，不代表当前行为** |
 | `VISUAL_OPTIMIZATION_PLAN.md`、`docs/features/` | 已完成专项的实施记录 | **历史资料，不代表当前行为** |
 
@@ -20,13 +22,33 @@
 
 ## 构建
 
-需要 macOS 13 或更新版本和 Xcode Command Line Tools。`build.sh` 产出 arm64 + x86_64 的 universal 双架构（在 Apple Silicon 上交叉编译 x86_64，无需 Intel 机器）；x86_64 切片可用 Rosetta 跑 `--self-test` 验证。
+构建需要带 macOS 26 或更新 SDK 的 Xcode 或 Command Line Tools。应用的部署目标仍为 macOS 13。`build.sh` 产出 arm64 + x86_64 的通用应用，Apple Silicon 上可通过 Rosetta 运行 x86_64 切片的 `--self-test`。
 
 ```bash
 ./build.sh
 ```
 
-`build.sh` 会重建项目内的 `CodexUsage.app`，替换已有构建产物，并执行 ad-hoc 签名验证。版本号来自 `git describe`；多文件拆分后必须保留合法的 top-level 入口，并同步调整构建脚本。
+`build.sh` 会重建项目内的 `CodexUsage.app`，替换已有构建产物，并执行 ad-hoc 签名验证。版本号来自 `git describe`。编译器把临时目录里的 `main.swift` 作为唯一顶层入口，自动收集 `Sources/` 第一层的 Swift 文件。
+
+普通构建和暖光预览默认启用 `-strict-concurrency=complete -warn-concurrency`。本地执行 `CODEX_USAGE_WARNINGS_AS_ERRORS=1 ./build.sh` 可复现 CI 的零警告要求。检查包含完整编译和链接，单独执行 `-typecheck` 可能漏掉生成可执行文件时才出现的并发诊断。
+
+正式构建沿用工具链默认的 Swift 语言模式。Python 回归编译独立 Swift 测试程序时显式使用 `-swift-version 6`，并将警告视为错误。通知投递用例还会编译整个 `Sources/` 目录，以便及早发现模块间隔离问题。
+
+## 升级提醒离线回归
+
+在已登录桌面会话中分别运行两种样式。测试用假版本点击面板首行、检查说明并取消，再模拟下载、安装、重复失败和重试成功。每项约 10 秒，检查 7.1 秒时提示仍在、8.6 秒时已经消失。不会联网、下载或替换应用。
+
+```bash
+app=./CodexUsage.app/Contents/MacOS/CodexUsage
+"$app" --visual-preview-normal --visual-preview-update-test
+"$app" --visual-preview-ember --visual-preview-update-test
+"$app" --visual-preview-ember --visual-preview-update --visual-preview-hover-test
+"$app" --visual-preview-normal --visual-preview-updating --visual-preview-hover-test
+```
+
+后两条将面板高度限制为 380pt，用合成指针检查悬停打开时首行没有被滚过。上述开关只在对应预览进程内生效。
+
+通知投递由 `tests/notification_delivery_test.py` 使用独立测试入口、内存偏好和模拟通知中心检查。它用 Swift 6 编译实际模块，模拟授权、拒绝、迟到的回执、撤销和点击，不会向用户请求系统权限。系统通知在真实通知中心中的展示仍需另行验证。
 
 ## 暖光版离线预览
 
@@ -41,12 +63,15 @@ open ./CodexUsage-Ember.app
 
 这个目标启用编译条件 `EMBER_PREVIEW`，用独立标识 `com.local.codex-usage.ember-preview` 生成双架构预览包。它不附带更新脚本，从 Finder 打开时直接显示双账号样例。点击菜单栏的日出图标可以重新打开，使用 **⚙ → 退出暖光预览** 退出。预览使用内存中的演示数据，切换样式和账号都不保存。正式构建仍使用 `./build.sh`。
 
+独立预览包的回归会检查日出图标保持不变、账号菜单没有增删入口、设置中没有开机自启。正式包的预览仍检查铃铛变化、账号管理和开机自启。`--visual-preview-quota-accounts-test` 在经典版检查额度行展开，在暖光版检查五个账号与三个可见标签间的切换。
+
 下面的命令用于已完成普通构建的工作区。GUI 测试需要本机图形会话，逐条执行。第一项验证白色账号名、额度差值、切换账号、图表选日、明细开合和样式切回。随后检查布局设置、账号趋势、提醒和背景切换。
 
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
 "$app" --visual-preview-ember-test --visual-preview-scan-error  # 本机扫描过期和失败共用一个图标，恢复后消失
+"$app" --visual-preview-ember-test --visual-preview-scan-error --visual-preview-empty-failure  # 同时注入外部工具读取失败
 "$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-daily-collapsed
 "$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-details
 # 同名不同域名、5H 不适用、双窗口都剩 100%、三账号窄屏下长短标题居中、匿名悬停和账号切换
@@ -159,9 +184,15 @@ bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 
 | 文件 | 说明 |
 |---|---|
-| `CodexUsage.swift` | 唯一入口、AppKit UI、账号请求与更新控制 |
+| `CodexUsage.swift` | 唯一顶层入口，分派命令行模式并进入 AppKit 事件循环 |
+| `Sources/AppDelegate.swift` / `MainEvents.swift` / `MenuBar.swift` | 生命周期、刷新、系统事件、定时器与菜单栏 |
+| `Sources/CodexAuth.swift` / `AccountSwitcher.swift` / `Fetcher.swift` | 凭据读取和轮换、托管账号与网络请求 |
+| `Sources/UsageModels.swift` / `UsageFormatting.swift` / `StorageSupport.swift` / `UsageDiagnostics.swift` | 数据模型、格式化、原子写入和单次诊断 |
+| `Sources/UsagePanelController.swift` / `UsagePanelModel.swift` | 面板生命周期、渲染、交互、状态与预览回归 |
+| `Sources/PanelComponents.swift` / `QuotaViews.swift` / `PanelSections.swift` / `PanelFooter.swift` | 共享视图、额度、统计分区与页脚 |
+| `Sources/AppUpdates.swift` | 更新检查、下载和安装进度、失败处理及子进程脚本 |
 | `Sources/TokenScanner.swift` / `ExternalTokenScanner.swift` | Codex 本机会话扫描与外部工具用量扫描 |
-| `Sources/OfflineRegression.swift` | 随应用编译的离线自检与测试夹具 |
+| `Sources/OfflineRegression.swift` / `ConcurrencyRegression.swift` | 随应用编译的离线自检，包括主线程事件、并发轮换和重复扫描 |
 | `Sources/RefreshScheduling.swift` | 主刷新调度、后台账号请求合并和响应顺序检查 |
 | `Sources/ResetRedemptionStore.swift` | 重置卡请求按账号隔离、旧记录迁移及重试保护 |
 | `Sources/OfficialUsage.swift` | 账号用量只读请求、账号快照校验和严格解析 |
@@ -188,9 +219,15 @@ bash -n build.sh && bash -n scripts/update.sh && bash -n scripts/release.sh
 
 「用量情况」的 Codex 会话按 `token_count` 事件的本地日期统计，累计值按同一会话前后差额入账，并按最近一条 `turn_context.payload.model` 归入模型；缺少模型信息的旧记录归为「未知模型」。缺少事件时间的旧记录使用文件名日期。未修改文件复用缓存，活跃明文会话只读取新增内容，压缩归档发生变化时重新解压。
 
+Codex 的 `scan-state-v5.json` 使用最后一个已消费位置前最多 64 字节的 SHA-256 摘要判断文件边界。加载旧 v5 缓存时，把原文字节迁为摘要。明文只登记实际读取的长度，未换行的尾部在下次追加时重读。两类扫描共享采样时间与时区，读取期间发生换日或时区切换会重新排队。源目录不可读且只剩昨天的快照时，今天显示缺失。
+
+外部 JSONL 按文件增量读取，跳过 Proma 的 `result` 和 `modelUsage` 汇总。升级后旧缓存会一次性重读可用的文件，耗时取决于日志量。工具目录链接改指后仅计算当前目标，临时离线保留可归属的历史。Hermes 按累计计数做差，时间未知或计数异常时保留原基准。
+
+`status.json` 记录与菜单栏同一轮的窗口状态。窗口已到重置时间时，旧的余量记为 `-1`。仅 `lastAttemptAt` 和 `quotaLastSuccess` 推进时，每 5 分钟保留一次心跳。其余内容变化时直接提交，失败重试和写入合并仍由 `StatusSnapshotWriter` 负责。
+
 「模型响应」与「缓存命中」使用同一次扫描中的 `token_usage_record` 逐请求终值，旧文件仅以 `token_count.info.last_token_usage` 整文件回退，不与前一管线叠加。响应耗时按 `task_started`／工具输出到用量记录的边界重建，采用端到端口径；无有效缓存证据时命中率为空。两张卡片复用现有五分钟调度，不新增网络请求、定时器或数据源。
 
-官方用量通过 `GET /backend-api/wham/profiles/me` 只读请求，使用已有认证快照及 `ChatGPT-Account-ID`，查询本身不续期；401 等待额度链路按既有规则处理。请求结果接受前后核对账号身份和凭据，失败保留同账号上次成功值。官方数据及本机扫描随约五分钟调度，鼠标与控件交互只使用缓存。图表及比较遵循[官方客户端稀疏活动桶显示行为](https://github.com/openai/codex/blob/2c502d8b3d382dd609179164f31396d95deee55c/codex-rs/tui/src/analytics/activity_chart.rs)：非空官方日数组范围内缺桶按零，范围外与未知来源不外推；以本地今日为 D，缺少官方今日桶时，仅 CLI 且托管账号数确认为零才允许用本机合计补值。描边空心柱、浮层和比较提示区分补值来源，托管账号列表读取失败时禁用补值，源日期时区未确认不阻止相邻标签计算。缺失范围、空数据或查询过期时显示数据不足。
+官方用量通过 `GET /backend-api/wham/profiles/me` 只读请求，使用已有认证快照及 `ChatGPT-Account-ID`，查询本身不续期；401 等待额度链路按既有规则处理。请求结果接受前后核对账号身份和凭据，失败保留同账号上次成功值。官方数据及本机扫描随约五分钟调度，鼠标与控件交互只使用缓存。图表及比较遵循[官方客户端稀疏活动桶显示行为](https://github.com/openai/codex/blob/2c502d8b3d382dd609179164f31396d95deee55c/codex-rs/tui/src/analytics/activity_chart.rs)：非空官方日数组范围内缺桶按零，范围外与未知来源不外推；只有当天可归属到所选账号的 Codex 请求才参与估算。估算高于官方当日值或官方缺少今日时，可显示带来源提示的估算。官方追平后使用官方值。归属冲突、托管列表不明或证据过期时停用估算，详见[今日账号用量估算](project/18-account-switcher.md#今日账号用量估算)。缺失范围、空数据或查询过期时显示数据不足。
 
 构建时在专属临时目录生成合法 `main.swift` 并编译 `Sources/`；真实只读能力可通过 `--official-usage-check` 检查，该命令联网，只输出成功或失败类别及日／周比较是否可计算的布尔值，不输出日期、账号或个人用量。
 
@@ -240,7 +277,7 @@ mkdir -p .tmp
 
 `ResetExpiryHint` 按本地截止时间显示 72 小时和 24 小时两档提示。临期系统通知仅在当前账号明细核验成功、卡可用、用卡状态已确定、系统开关和已有授权都允许时投递。后台账号的摘要不包含到期时间。通知按账号、卡 ID 和截止时间的 SHA-256 摘要去重，`resetExpiry.history.v1` 只保存摘要、截止时间和随机通知 ID。失效或切号时撤回已投递通知，保留未过期的去重记录。从通知启动时等首次明细核验成功再定位，临时展示隐藏卡不改布局偏好。分批进入 24 小时时，仅新卡触发推送，内容按当前全部临期卡的总数和最早到期时间合并。演示包只投递模拟 Tibo 通知，离线自检用内存替身验证临期通知和点击，不调用系统通知服务。
 
-齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开优先展示额度，直接点击按卡片标识和视口相对位置恢复。固定、刷新或处理提醒保留悬停脱敏状态。点匿名行先进入账号菜单，点「核对账号」只解除当前面板脱敏，后续用卡仍走原确认流程。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。手动刷新失败时底部提示保留 5 秒，按板块计数。点击单项定位具体原因，目标隐藏、折叠或多项失败时展开详情，不更改卡片偏好。后台刷新不播放入场动画。
+齿轮菜单包含布局、背景、悬停展开、悬停隐藏邮箱、重置动态提醒、开机自启及退出。隐藏邮箱偏好为 `panel.hoverOpen.hideEmail`，默认开启。悬停打开通常优先展示额度。有更新入口、升级进度或多个板块报错时从第一行展示。直接点击按卡片标识和视口相对位置恢复。固定、刷新或处理提醒保留悬停脱敏状态。点匿名行先进入账号菜单，点「核对账号」只解除当前面板脱敏，后续用卡仍走原确认流程。重置卡与 Tibo 摘要不写入布局偏好。手动刷新立即防重入，超过 200 ms 才显示忙碌状态，50 秒仍有兜底复位。只比较同账号、同窗口的有效读数。手动刷新失败时底部提示保留 5 秒，按板块计数。点击单项定位具体原因，目标隐藏、折叠或多项失败时展开详情，不更改卡片偏好。后台刷新不播放入场动画。
 
 齿轮菜单在「外观与布局」中依次显示面板样式、背景样式、卡片显示与排序。前两行使用标准菜单项和右对齐制表位。名称、当前选项及高亮颜色由 `Sources/PanelSettingsMenu.swift` 提供，子菜单勾选来自各自的偏好。隐私项使用系统缩进，关闭悬停自动展开时只禁用子项，保留勾选。修改这里时分别跑 `--visual-preview-card-settings-test`、`--visual-preview-background-test` 和 `--visual-preview-hover-test`，再弹出原生菜单检查长短选项、浅深色、高亮、勾选和方向键导航。
 
@@ -248,13 +285,15 @@ mkdir -p .tmp
 
 `--visual-preview-polish-test` 验证页头热区、标题点击、快速刷新、失败详情、用卡警告、悬停脱敏及阅读位置。`--visual-preview-summary-test` 覆盖摘要与异常分支。`--visual-preview-events` 还检查日图固定基准、差值、缺失和刷新保留。
 
+普通读取错误保持低调。多个额度窗口或多个板块同时失败时，`presentingFailures(quotaVisible:)` 只在显示副本上收起重复报错，原始原因继续用于详情、悬停说明和手动刷新回执。旧额度标为 `.stale`，不能参与实时比较。Codex 和外部来源的读取问题共用本机用量旁的小图标。新版本、更新失败、用卡待核对、重置卡临期和 Tibo 动态保留原有提示和通知规则。可用 `--visual-preview-states` 配合 `--visual-preview-normal` 或 `--visual-preview-ember --visual-preview-details` 比较两种面板。
+
 可用多账号和周期历史组合验证长列表滚动、悬停和重新打开后的阅读位置。
 
 ```bash
 ./CodexUsage.app/Contents/MacOS/CodexUsage --visual-preview-normal --visual-preview-background=liquidGlass --visual-preview-long --visual-preview-tools --visual-preview-quota-history=25 --visual-preview-quota-accounts --visual-preview-polish-test
 ```
 
-账号切换（页头左上角图标菜单）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号摘要由独立队列处理，最多同时查询两个，主刷新不等待它们。仅用于菜单的结果不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
+账号切换（暖光右上角双人图标、经典左上角图标）只改变本应用显示的账号，不改写 `~/.codex/auth.json`。账号来源有两种：Codex CLI 当前登录（沿用 `CodexAuth` 读写与 401 续期）和 App 内登录的托管账号（`ManagedAccountStore`，凭据在 `~/Library/Application Support/CodexUsage/accounts-v1.json`，0600，本应用是唯一写者）。401 续期经 `CredentialStore` 抽象作用于当前账号自己的存储，托管账号的读写与续期不经过 `auth.json`；`invalid_grant` 把托管账号标记为需重新登录。切换沿用 `synchronizeAccount` 的身份与请求代次隔离，旧账号迟到的响应被丢弃；非当前账号摘要由独立队列处理，最多同时查询两个，主刷新不等待它们。仅用于菜单的结果不写周期历史。账号行是标准菜单项，摘要用制表位右对齐，度量用 `NSMenu.size` 差值在运行时量得。预览只认注入的账号夹具，没有夹具即空列表，不落到生产读取。口径、存储格式与已知边界见 [18 号文档](project/18-account-switcher.md)。
 
 更新脚本接收已确认的 Release 标签和正在运行的应用路径，校验包身份、构建版本和实际安装版本后仅处理目标进程。离线脚本测试使用临时应用、伪造进程和网络命令，**不能替代真实安装环境中的更新、回滚和面板点击验收**。
 
@@ -267,7 +306,7 @@ git status --short
 ./build.sh
 ./CodexUsage.app/Contents/MacOS/CodexUsage --self-test
 python3 -m unittest discover -s tests -p '*_test.py'
-bash -n build.sh scripts/update.sh scripts/release.sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 ```
 
 确认工作区干净、HEAD 已推送至 `main` 后，再运行：

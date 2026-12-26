@@ -2,10 +2,10 @@ import Foundation
 
 @main
 struct AccountQuotaSchedulerRegression {
-    static func main() {
+    @MainActor static func main() {
         let scheduler = AccountQuotaScheduler<Int, String>(limit: 2, matches: ==)
         var started: [String] = []
-        var callbacks: [String: (String) -> Void] = [:]
+        var callbacks: [String: @MainActor (String) -> Void] = [:]
         var received: [String] = []
         func start(_ name: String) -> AccountQuotaScheduler<Int, String>.Start {
             { input, done in started.append("\(name):\(input)"); callbacks[name] = done }
@@ -67,14 +67,15 @@ struct AccountQuotaSchedulerRegression {
         struct Result { let startedAt: Int; let ticket: AccountRequestFreshness.Ticket; let value: String }
         let timed = AccountQuotaScheduler<Int, Result>(matches: ==)
         var freshness = AccountRequestFreshness()
-        var fakeTime = 10
-        var timedCallbacks: [(Result) -> Void] = []
+        @MainActor final class TestClock { var now = 10 }
+        let clock = TestClock()
+        var timedCallbacks: [@MainActor (Result) -> Void] = []
         var tickets: [AccountRequestFreshness.Ticket] = []
         var observed: [(String, Int)] = []
         var completed = 0
         let timedStart: AccountQuotaScheduler<Int, Result>.Start = { _, done in
             let ticket = freshness.begin(key: "A", channel: .quota)
-            let started = fakeTime
+            let started = clock.now
             tickets.append(ticket)
             timedCallbacks.append { result in
                 precondition(result.startedAt == started)
@@ -82,7 +83,7 @@ struct AccountQuotaSchedulerRegression {
             }
         }
         timed.background(key: "A", input: 1, start: timedStart) { _ in }
-        fakeTime = 20
+        clock.now = 20
         timed.active(key: "A", input: 1, start: timedStart) { result in
             completed += 1
             if freshness.accepts(result.ticket, key: "A", channel: .quota) {
@@ -94,7 +95,7 @@ struct AccountQuotaSchedulerRegression {
         // Redemption completes while another account is selected.
         timed.invalidate(key: "A")
         freshness.invalidate(key: "A")
-        fakeTime = 30
+        clock.now = 30
         timed.active(key: "A", input: 1, start: timedStart) { result in
             completed += 1
             if freshness.accepts(result.ticket, key: "A", channel: .quota) {
@@ -102,7 +103,7 @@ struct AccountQuotaSchedulerRegression {
             }
         }
         let cardAt30 = freshness.begin(key: "A", channel: .cards)
-        fakeTime = 33
+        clock.now = 33
         // The delayed post-redemption read must start even if the first is slow.
         timed.invalidate(key: "A")
         freshness.invalidate(key: "A")
@@ -123,9 +124,9 @@ struct AccountQuotaSchedulerRegression {
                      !freshness.accepts(cardAt30, key: "A", channel: .cards) &&
                      freshness.accepts(cardAt33, key: "A", channel: .cards))
 
-        fakeTime = 40
+        clock.now = 40
         timed.background(key: "A", input: 1, start: timedStart) { _ in }
-        fakeTime = 50
+        clock.now = 50
         var acceptedStart = 0
         timed.active(key: "A", input: 1, start: timedStart) { result in
             if freshness.accepts(result.ticket, key: "A", channel: .quota) {

@@ -128,13 +128,16 @@ for expected in \
 done
 # 应用内硬编码的身份常量（更新检查仓库、LaunchAgent label）同样纳入发布期校验，
 # 防止脚本与应用单侧改动造成「应用检查旧仓库 / label 不一致」的静默漂移。
-# 锚定到具体赋值行，避免子串前缀碰撞漏报
-for expected in "api.github.com/repos/${REPO}/releases" "launchAgentLabel = \"${LABEL}\""; do
-    if ! /usr/bin/grep -Fq "$expected" "$DIR/CodexUsage.swift"; then
-        echo "!! CodexUsage.swift 身份常量缺失或不一致：${expected}"
-        exit 1
-    fi
-done
+# 分别核对定义所在文件的赋值，入口处的旧注释或相似前缀不能代替真实配置。
+if ! /usr/bin/grep -Fqx "    static let apiURL = URL(string: \"https://api.github.com/repos/${REPO}/releases?per_page=20\")!" \
+        "$DIR/Sources/AppUpdates.swift"; then
+    echo "!! AppUpdates.swift 更新仓库缺失或不一致，预期为 ${REPO}" >&2
+    exit 1
+fi
+if ! /usr/bin/grep -Fqx "    private let launchAgentLabel = \"${LABEL}\"" "$DIR/Sources/AppDelegate.swift"; then
+    echo "!! AppDelegate.swift 启动项标识缺失或不一致，预期为 ${LABEL}" >&2
+    exit 1
+fi
 
 TMP="$(mktemp -d)"
 read_plan
@@ -169,7 +172,7 @@ cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -volname "$EXECUTABLE $TAG" -srcfolder "$STAGING" -ov -format UDZO "$TMP/$EXECUTABLE.dmg" >/dev/null
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$TMP/$EXECUTABLE.zip"
-# zip 附带 SHA256 校验文件：update.sh 下载后 shasum -c 校验，缺失或不匹配即中止
+# update.sh 按相同相对文件名重新计算并逐字节比对单行清单。
 (cd "$TMP" && shasum -a 256 "$EXECUTABLE.zip" > "$EXECUTABLE.zip.sha256")
 hdiutil verify "$TMP/$EXECUTABLE.dmg" >/dev/null
 unzip -t "$TMP/$EXECUTABLE.zip" >/dev/null

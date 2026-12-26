@@ -308,6 +308,6 @@ Tibo 重置动态                  ← 现有完整板块
 - [官方账号接口只读核验报告](12-official-usage-verification.md)
 - [OpenAI App Server 文档](https://learn.chatgpt.com/docs/app-server#7-token-usage-chatgpt)
 - [Codex 登录说明](https://learn.chatgpt.com/docs/auth)
-- 当前实现依据：`CodexUsage.swift` 中账号读取、额度／重置卡／Tibo、两个 Scanner、`TokenSectionView`、`UsagePanelController` 与 `rebuildMenu()`；`README.md`、`docs/DEVELOPMENT.md`、`docs/project/02-architecture.md`、`docs/project/07-standards.md`。
+- 当前实现可从 `Sources/` 下的 `CodexAuth.swift`、`Fetcher.swift`、两个 Scanner、`PanelSections.swift`、`UsagePanelController.swift` 和 `AppDelegate.swift` 的 `rebuildMenu()` 核对。参见 `README.md`、`docs/DEVELOPMENT.md`、`docs/project/02-architecture.md`、`docs/project/07-standards.md`。
 
 2026-11-06 用户体验后的修订以本稿 v1.2 和最新截图为准；v0.8 原型保留为历史参考，当前行为仍以实际源码和测试为准。

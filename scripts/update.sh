@@ -126,7 +126,10 @@ rollback() {
     sleep 1
     if [ -d "$BACKUP" ]; then
         if [ -d "$INSTALLED" ]; then
-            rm -rf "$INSTALLED"
+            mv "$INSTALLED" "$WORK/failed" || {
+                echo "!! 无法移开启动失败的新版本，备份保留在：${BACKUP}"
+                return 1
+            }
         fi
         mv "$BACKUP" "$INSTALLED" || {
             echo "!! 旧包恢复失败，备份保留在：${BACKUP}"
@@ -172,12 +175,16 @@ function run(argv) {
     const zipName = argv[1] + ".zip";
     for (const release of releases) {
         if (release.tag_name !== argv[2] || release.draft || release.prerelease || !Array.isArray(release.assets)) { continue; }
-        let zip = null;
-        let checksum = null;
-        for (const asset of release.assets) {
-            if (asset.name === zipName) { zip = asset; }
-            if (asset.name === zipName + ".sha256") { checksum = asset; }
+        function ready(name) {
+            const matches = release.assets.filter(a => a && a.name === name);
+            if (matches.length !== 1) { return null; }
+            const asset = matches[0];
+            if ("state" in asset && asset.state !== "uploaded") { return null; }
+            if ("size" in asset && !(Number.isInteger(asset.size) && asset.size > 0)) { return null; }
+            return asset;
         }
+        const zip = ready(zipName);
+        const checksum = ready(zipName + ".sha256");
         if (zip && checksum && typeof release.tag_name === "string") {
             return [zip.browser_download_url, checksum.browser_download_url, release.tag_name].join("\t");
         }
@@ -218,7 +225,8 @@ if ! curl -fsSL --max-time 60 -o "${TMP}/CodexUsage.zip.sha256" "$SHA256_URL"; t
     echo "!! 校验文件下载失败（Release 缺少 SHA256 或网络异常），已中止"
     exit 1
 fi
-if ! (cd "$TMP" && shasum -a 256 -c CodexUsage.zip.sha256); then
+# 与 release.sh 生成的单行清单逐字节对照。只计算本次 ZIP，不让清单选择校验对象。
+if ! (cd "$TMP" && shasum -a 256 CodexUsage.zip | cmp -s - CodexUsage.zip.sha256); then
     echo "!! 发布包 SHA256 校验失败，已中止"
     exit 1
 fi
@@ -240,6 +248,8 @@ fi
 for bundle in "$NEW_APP" "$INSTALLED"; do
     BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist")" || { echo "!! 应用缺少身份标识"; exit 1; }
     [ "$BUNDLE_ID" = "$LABEL" ] || { echo "!! 应用身份标识不符"; exit 1; }
+    BUNDLE_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")" || { echo "!! 应用缺少可执行文件声明"; exit 1; }
+    [ "$BUNDLE_EXECUTABLE" = "$EXECUTABLE" ] || { echo "!! 应用可执行文件声明不符"; exit 1; }
 done
 OLD_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "${INSTALLED}/Contents/Info.plist")" || { echo "!! 当前应用缺少构建版本"; exit 1; }
 [ "$(version_newer "$NEW_VERSION" "$OLD_VERSION")" = yes ] || { echo "!! 目标版本必须高于当前应用"; exit 1; }
@@ -247,7 +257,7 @@ if ! codesign --verify --deep --strict "$NEW_APP"; then
     echo "!! 新版本签名校验未通过，已中止"
     exit 1
 fi
-# 自检是停机前唯一无界步骤：限时 120 秒，挂起即中止（后台运行 + 轮询 + 超时 kill）
+# 新版自检限时 120 秒。只终止此处创建的子进程，不中断现有应用。
 "$NEW_BINARY" --self-test &
 SELF_TEST_PID=$!
 SELF_TEST_RC=0
@@ -257,6 +267,8 @@ for _ in $(seq 1 120); do
 done
 if kill -0 "$SELF_TEST_PID" 2>/dev/null; then
     kill "$SELF_TEST_PID" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$SELF_TEST_PID" 2>/dev/null; then kill -KILL "$SELF_TEST_PID" 2>/dev/null || true; fi
     wait "$SELF_TEST_PID" 2>/dev/null || true
     echo "!! 新版本离线自检超时（120 秒未完成），已中止"
     exit 1
@@ -298,9 +310,28 @@ if ! codesign --verify --deep --strict "$STAGE"; then
     exit 1
 fi
 
+# 暂存期间用户可能已手动更新、修改自启或启动另一副本。仍在正常运行时就退出。
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "$INSTALLED/Contents/Info.plist")" != "$OLD_VERSION" ] ||
+   other_copy_running; then
+    echo "!! 暂存期间应用版本或运行副本已变化，取消换包"
+    exit 1
+fi
+if [ -f "$AGENT_PLIST" ]; then
+    [ "$AGENT" = 1 ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$AGENT_PLIST")" = "$BINARY" ] ||
+        { echo "!! 暂存期间自启配置已变化，取消换包"; exit 1; }
+elif [ "$AGENT" = 1 ]; then
+    echo "!! 暂存期间自启已关闭，取消换包"
+    exit 1
+fi
+if CURRENT_PROGRAM="$(loaded_program)"; then
+    [ "$LOADED" = 1 ] && [ "$CURRENT_PROGRAM" = "$BINARY" ] ||
+        { echo "!! 暂存期间 LaunchAgent 已变化，取消换包"; exit 1; }
+elif [ "$LOADED" = 1 ]; then
+    echo "!! 暂存期间 LaunchAgent 已停止，取消换包"
+    exit 1
+fi
 echo "==> 4/5 停止 ${LABEL} 并切换版本"
 if [ "$LOADED" = 1 ]; then
-    [ "$(loaded_program)" = "$BINARY" ] || { echo "!! 暂存期间 LaunchAgent 已变化，取消换包"; exit 1; }
     launchctl bootout "gui/${MYUID}/${LABEL}"
 fi
 STOPPED=1
@@ -325,9 +356,8 @@ fi
 
 echo "==> 5/5 启动并检查新版本"
 start_and_wait
-rm -rf "$BACKUP"
-BACKUP=""
-rm -rf "$WORK"
-WORK=""
+# 新进程已通过驻留检查。清理备份失败不能再回滚到可能已被部分清理的旧包。
+# EXIT 统一处理其余暂存目录，有残留备份时保留并打印位置。
 SUCCESS=1
+if rm -rf "$BACKUP"; then BACKUP=""; fi
 echo "✅ 更新完成：${INSTALLED}（版本 ${NEW_VERSION}）"

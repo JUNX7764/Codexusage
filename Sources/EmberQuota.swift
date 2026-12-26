@@ -230,7 +230,7 @@ final class EmberQuotaSection: NSView {
         if !notices.isEmpty {
             let messages = PanelUI.stack(spacing: 4)
             for (text, level) in notices {
-                let message = PanelUI.label(text, size: 11, color: level == .info ? EmberPalette.caption : EmberPalette.warning)
+                let message = PanelUI.label(text, size: 11, color: level == .warning ? EmberPalette.warning : EmberPalette.caption)
                 PanelUI.addFullWidth(message, to: messages)
             }
             PanelUI.addFullWidth(messages, to: root)

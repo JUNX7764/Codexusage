@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct OfficialUsageSnapshot: Equatable {
     enum SparsePolicy: Equatable { case unknown, officialActivity }
@@ -94,34 +95,51 @@ enum OfficialUsageReader {
         session.finishTasksAndInvalidate()
         guard let after = latest(), CodexAuth.sameAuth(expected.tokens, after.tokens),
               CodexAuth.identity(after) == identity else { return .failure(.identityMismatch) }
-        guard delegate.error == nil, !delegate.overflow else { return .failure(.unavailable) }
-        if delegate.status == 401 { return .failure(.unauthorized) }
-        if delegate.status == 403 || delegate.status == 404 { return .failure(.unsupported) }
-        guard delegate.status == 200,
-              let object = (try? JSONSerialization.jsonObject(with: delegate.data)) as? [String: Any],
+        let response = delegate.snapshot()
+        guard !response.failed, !response.overflow else { return .failure(.unavailable) }
+        if response.status == 401 { return .failure(.unauthorized) }
+        if response.status == 403 || response.status == 404 { return .failure(.unsupported) }
+        guard response.status == 200,
+              let object = (try? JSONSerialization.jsonObject(with: response.data)) as? [String: Any],
               let result = parse(object) else { return .failure(.invalid) }
         return .success(result)
     }
 }
 
 private final class BoundedProfileDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+    struct Response: Sendable {
+        var data = Data()
+        var failed = false
+        var overflow = false
+        var status = 0
+    }
+
+    private static let limit = 2 * 1024 * 1024
+    private let state = OSAllocatedUnfairLock(initialState: Response())
     let finished = DispatchSemaphore(value: 0)
-    var data = Data()
-    var error: Error?
-    var overflow = false
-    var status = 0
+    func snapshot() -> Response { state.withLock { $0 } }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        completionHandler(response.expectedContentLength > 2 * 1024 * 1024 ? .cancel : .allow)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        state.withLock { $0.status = status }
+        completionHandler(response.expectedContentLength > Self.limit ? .cancel : .allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if self.data.count + data.count > 2 * 1024 * 1024 { overflow = true; dataTask.cancel(); return }
-        self.data.append(data)
+        let exceeded = state.withLock { response in
+            if response.data.count + data.count > Self.limit {
+                response.overflow = true
+                return true
+            }
+            response.data.append(data)
+            return false
+        }
+        if exceeded { dataTask.cancel() }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        self.error = error; finished.signal()
+        state.withLock { $0.failed = error != nil }
+        finished.signal()
     }
 }

@@ -18,6 +18,8 @@ jobs:
         with:
           fetch-depth: 0
       - name: Build
+        env:
+          CODEX_USAGE_WARNINGS_AS_ERRORS: '1'
         run: ./build.sh
       - name: Offline self-test
         run: ./CodexUsage.app/Contents/MacOS/CodexUsage --self-test

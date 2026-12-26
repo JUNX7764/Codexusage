@@ -1,4 +1,40 @@
 import Foundation
+import os
+
+// 先让后台写入完成，再显式交付给主线程，可在两步之间切换账号。
+final class TestDelivery: Sendable {
+    private let pending = OSAllocatedUnfairLock(initialState: [QuotaCycleCoordinator.Delivery]())
+    private let received = OSAllocatedUnfairLock(initialState: [QuotaCycleSnapshot]())
+    var snapshots: [QuotaCycleSnapshot] { received.withLock { $0 } }
+    func reset() { received.withLock { $0.removeAll() } }
+    @MainActor func receive(_ snapshot: QuotaCycleSnapshot) {
+        precondition(Thread.isMainThread)
+        received.withLock { $0.append(snapshot) }
+    }
+    private let writeCount = OSAllocatedUnfairLock(initialState: 0)
+    let failing = OSAllocatedUnfairLock(initialState: false)
+    var writes: Int { writeCount.withLock { $0 } }
+
+    func write(_ data: Data, to url: URL) throws {
+        precondition(!Thread.isMainThread)
+        writeCount.withLock { $0 += 1 }
+        if failing.withLock({ $0 }) { throw NSError(domain: "failure", code: 1) }
+        try data.write(to: url, options: .atomic)
+    }
+
+    func schedule(_ action: @escaping QuotaCycleCoordinator.Delivery) {
+        pending.withLock { $0.append(action) }
+    }
+
+    func deliver() {
+        let jobs = pending.withLock { actions in
+            defer { actions.removeAll() }
+            return actions
+        }
+        MainActor.assumeIsolated { for job in jobs { job() } }
+    }
+}
+
 func check(_ value: @autoclosure () -> Bool, _ message: String) {
     guard value() else { fputs("FAIL: \(message)\n", stderr); exit(1) }
 }
@@ -201,28 +237,23 @@ case "store":
 case "coordinator":
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let lock = NSLock()
-    var pending: [() -> Void] = []
-    var snapshots: [QuotaCycleSnapshot] = []
-    var writes = 0
-    let coordinator = QuotaCycleCoordinator(root: root, writer: { data, url in
-        writes += 1; try data.write(to: url, options: .atomic)
-    }, schedule: { action in lock.lock(); pending.append(action); lock.unlock() }, deliver: { snapshots.append($0) })
+    let delivery = TestDelivery()
+    var snapshots: [QuotaCycleSnapshot] { delivery.snapshots }
+    var writes: Int { delivery.writes }
+    let coordinator = QuotaCycleCoordinator(root: root, writer: { try delivery.write($0, to: $1) },
+        schedule: { delivery.schedule($0) }, deliver: { delivery.receive($0) })
     func drain() {
         let signal = DispatchSemaphore(value: 0)
         coordinator.drain { signal.signal() }
         check(signal.wait(timeout: .now() + 5) == .success, "coordinator drain")
     }
-    func deliver() {
-        lock.lock(); let jobs = pending; pending = []; lock.unlock()
-        for job in jobs { job() }
-    }
+    func deliver() { delivery.deliver() }
     let a = "account:a|workspace", b = "account:b|workspace"
     coordinator.activate(accountIdentity: a, generation: 1); drain()
     coordinator.observe(sample(0, 91), identity: a, generation: 1); drain()
     coordinator.activate(accountIdentity: b, generation: 2); drain(); deliver()
     check(snapshots.allSatisfy { $0.state.current == nil }, "old account load/data never delivered")
-    snapshots = []
+    delivery.reset()
     coordinator.observe(sample(0, 20), identity: a, generation: 1)
     coordinator.observe(sample(0, 30), identity: b, generation: 2); drain(); deliver()
     check(snapshots.last?.state.current?.lastObservedUsedPercent == 30, "accepted current account")
@@ -233,7 +264,7 @@ case "coordinator":
     coordinator.observe(sample(310, 30), identity: b, generation: 2); drain(); deliver()
     check(writes == initialWrites + 1, "heartbeat write (initial=\(initialWrites), writes=\(writes), saved=\(snapshots.last?.isSaved as Any))")
     check(snapshots.last?.state.current?.evidence.count == 1, "duplicate evidence suppressed")
-    snapshots = []
+    delivery.reset()
     coordinator.activate(accountIdentity: b, generation: 3); drain(); deliver()
     check(!snapshots.contains(where: { $0.isLoading }) && snapshots.last?.state.current?.lastObservedUsedPercent == 30, "same identity generation preserves state")
     coordinator.observe(sample(320, 40), identity: b, generation: 2); drain(); deliver()
@@ -249,16 +280,16 @@ case "coordinator":
 case "slidingWrites":
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    var writes = 0
-    var latest: QuotaCycleSnapshot?
-    let c = QuotaCycleCoordinator(root: root, writer: { data, url in
-        writes += 1
-        try data.write(to: url, options: .atomic)
-    }, schedule: { $0() }, deliver: { latest = $0 })
+    let delivery = TestDelivery()
+    var latest: QuotaCycleSnapshot? { delivery.snapshots.last }
+    var writes: Int { delivery.writes }
+    let c = QuotaCycleCoordinator(root: root, writer: { try delivery.write($0, to: $1) },
+        schedule: { delivery.schedule($0) }, deliver: { delivery.receive($0) })
     func drain() {
         let signal = DispatchSemaphore(value: 0)
         c.drain { signal.signal() }
         check(signal.wait(timeout: .now() + 10) == .success, "drain sliding writes")
+        delivery.deliver()
     }
     let identity = "account:sliding|workspace"
     c.activate(accountIdentity: identity, generation: 1)
@@ -305,29 +336,31 @@ case "browser":
 case "coordinatorFailure":
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    var fail = true
-    var writes = 0
-    var latest: QuotaCycleSnapshot?
-    let c = QuotaCycleCoordinator(root: root, writer: { data, url in
-        writes += 1
-        if fail { throw NSError(domain: "failure", code: 1) }
-        try data.write(to: url, options: .atomic)
-    }, schedule: { $0() }, deliver: { latest = $0 })
-    func wait() { let sem = DispatchSemaphore(value: 0); c.drain { sem.signal() }; check(sem.wait(timeout: .now() + 5) == .success, "wait") }
+    let delivery = TestDelivery()
+    delivery.failing.withLock { $0 = true }
+    var latest: QuotaCycleSnapshot? { delivery.snapshots.last }
+    let c = QuotaCycleCoordinator(root: root, writer: { try delivery.write($0, to: $1) },
+        schedule: { delivery.schedule($0) }, deliver: { delivery.receive($0) })
+    func wait(_ coordinator: QuotaCycleCoordinator) {
+        let sem = DispatchSemaphore(value: 0)
+        coordinator.drain { sem.signal() }
+        check(sem.wait(timeout: .now() + 5) == .success, "wait")
+        delivery.deliver()
+    }
     let identity = "account:failure|workspace"
-    c.activate(accountIdentity: identity, generation: 1); wait()
-    c.observe(sample(0, 5), identity: identity, generation: 1); wait()
+    c.activate(accountIdentity: identity, generation: 1); wait(c)
+    c.observe(sample(0, 5), identity: identity, generation: 1); wait(c)
     check(latest?.isSaved == false && latest?.state.current != nil, "failed writer keeps in-memory state")
-    fail = false
-    c.observe(sample(10, 5), identity: identity, generation: 1); wait()
-    check(latest?.isSaved == true && writes == 2, "later retry recovers")
+    delivery.failing.withLock { $0 = false }
+    c.observe(sample(10, 5), identity: identity, generation: 1); wait(c)
+    check(latest?.isSaved == true && delivery.writes == 2, "later retry recovers")
     let key = QuotaCycleCoordinator.accountKey(identity)!
     let path = root.appendingPathComponent(key).appendingPathComponent("history-v1.json")
     let bad = Data("not JSON".utf8); try! bad.write(to: path)
-    let c2 = QuotaCycleCoordinator(root: root, writer: { _, _ in check(false, "corrupt partition must never be overwritten") }, schedule: { $0() }, deliver: { latest = $0 })
-    func wait2() { let sem = DispatchSemaphore(value: 0); c2.drain { sem.signal() }; check(sem.wait(timeout: .now() + 5) == .success, "wait2") }
-    c2.activate(accountIdentity: identity, generation: 2); wait2()
-    c2.observe(sample(20, 10), identity: identity, generation: 2); wait2()
+    let c2 = QuotaCycleCoordinator(root: root, writer: { _, _ in check(false, "corrupt partition must never be overwritten") },
+        schedule: { delivery.schedule($0) }, deliver: { delivery.receive($0) })
+    c2.activate(accountIdentity: identity, generation: 2); wait(c2)
+    c2.observe(sample(20, 10), identity: identity, generation: 2); wait(c2)
     check(latest?.isSaved == false && (try! Data(contentsOf: path)) == bad, "corrupt file preserved")
 case "planRecovery":
     reducer.ingest(sample(0, 70), into: &state)

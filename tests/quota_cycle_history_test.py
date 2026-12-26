@@ -11,7 +11,8 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.runner = pathlib.Path(cls.temp.name) / 'runner'
-        subprocess.run(['swiftc', '-target', f'{platform.machine()}-apple-macos13.0',
+        subprocess.run(['swiftc', '-swift-version', '6', '-strict-concurrency=complete', '-warn-concurrency', '-warnings-as-errors',
+                        '-target', f'{platform.machine()}-apple-macos13.0',
                         str(ROOT / 'Sources/QuotaCycleHistory.swift'), str(ROOT / 'Sources/QuotaCycleStore.swift'),
                         str(ROOT / 'Sources/QuotaCycleCoordinator.swift'),
                         str(ROOT / 'tests/fixtures/quota-cycle-history/main.swift'), '-o', str(cls.runner)],

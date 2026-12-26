@@ -120,8 +120,7 @@ enum QuotaOverview {
             } else if row.status == .failed {
                 item.statusText = "额度查询失败"
             } else if row.status == .ok, let summary = row.background {
-                let stale = CodexFreshness.isStale(lastSuccess: summary.fetchedAt,
-                    hasData: true, now: now, after: staleAfter)
+                let stale = summary.isStale(at: now)
                 item.plan = summary.planType
                 if stale {
                     item.statusText = "额度已过期"

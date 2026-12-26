@@ -15,7 +15,8 @@ class UIRefinementsTest(unittest.TestCase):
         sources = [ROOT / 'Sources' / name for name in
                    ('PanelVisuals.swift', 'DeltaChip.swift', 'DailyUsageComparison.swift', 'PanelCustomization.swift')]
         # 按宿主架构选 target：arm64 / x86_64 均可本机编译运行（universal 双架构约定）。
-        subprocess.run(['swiftc', '-target', f'{platform.machine()}-apple-macos13.0', *map(str, sources),
+        subprocess.run(['swiftc', '-swift-version', '6', '-strict-concurrency=complete', '-warn-concurrency', '-warnings-as-errors',
+                        '-target', f'{platform.machine()}-apple-macos13.0', *map(str, sources),
                         str(ROOT / 'tests/fixtures/ui-refinements/main.swift'), '-o', str(cls.runner)],
                        check=True, cwd=ROOT)
 

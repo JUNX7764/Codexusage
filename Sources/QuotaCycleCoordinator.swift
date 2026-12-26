@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 enum QuotaHistoryStartup {
     static func make(visualPreview: Bool, create: () -> QuotaCycleCoordinator) -> QuotaCycleCoordinator? {
@@ -14,10 +15,17 @@ struct QuotaCycleSnapshot: Equatable {
     var isEmpty: Bool { state.current == nil && state.closed.isEmpty }
 }
 
-// All state and I/O belong to queue. The lock guards activation synchronously, including
-// a second check after scheduling UI delivery, so stale callbacks cannot leak accounts.
-final class QuotaCycleCoordinator {
-    typealias Scheduler = (@escaping () -> Void) -> Void
+// 历史读写由串行队列排序。账号切换不等待磁盘，UI 接收前再次核对账号和代次。
+final class QuotaCycleCoordinator: Sendable {
+    typealias Delivery = @MainActor @Sendable () -> Void
+    typealias Scheduler = @Sendable (@escaping Delivery) -> Void
+
+    private struct Selection: Sendable {
+        var key: String?
+        var generation = 0
+        var activation = 0
+    }
+
     private struct Partition {
         var state = QuotaCycleState()
         var canWrite = true
@@ -26,19 +34,16 @@ final class QuotaCycleCoordinator {
         var savedSemantic: QuotaCycleState?
     }
     private let queue = DispatchQueue(label: "com.local.codex-usage.quota-history", qos: .utility)
-    private let lock = NSLock()
+    private let selection = OSAllocatedUnfairLock(initialState: Selection())
     private let store: QuotaCycleStore
     private let schedule: Scheduler
-    private let deliver: (QuotaCycleSnapshot) -> Void
+    private let deliver: @MainActor @Sendable (QuotaCycleSnapshot) -> Void
     private let reducer = QuotaCycleReducer(policy: QuotaCyclePolicy())
-    private var activeKey: String?
-    private var activeGeneration = 0
-    private var activation = 0
-    private var partitions: [String: Partition] = [:] // queue only
+    private let partitions = OSAllocatedUnfairLock(initialState: [String: Partition]())
 
     init(root: URL, writer: @escaping QuotaCycleStore.Writer,
          schedule: @escaping Scheduler = { DispatchQueue.main.async(execute: $0) },
-         deliver: @escaping (QuotaCycleSnapshot) -> Void) {
+         deliver: @escaping @MainActor @Sendable (QuotaCycleSnapshot) -> Void) {
         store = QuotaCycleStore(root: root, writer: writer)
         self.schedule = schedule; self.deliver = deliver
     }
@@ -53,8 +58,7 @@ final class QuotaCycleCoordinator {
         SHA256.hash(data: Data(("quota-redemption-v1|" + key).utf8)).map { String(format: "%02x", $0) }.joined()
     }
     private func accepts(_ key: String?, _ generation: Int, _ token: Int) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return activeKey == key && activeGeneration == generation && activation == token
+        selection.withLock { $0.key == key && $0.generation == generation && $0.activation == token }
     }
     private func publish(_ snapshot: QuotaCycleSnapshot, key: String?, generation: Int, token: Int) {
         schedule { [weak self] in
@@ -63,11 +67,12 @@ final class QuotaCycleCoordinator {
         }
     }
     private func partition(_ key: String) -> Partition {
-        if let existing = partitions[key] { return existing }
+        if let existing = partitions.withLock({ $0[key] }) { return existing }
         var result = Partition()
         do { result.state = try store.load(accountKey: key); result.savedSemantic = semantic(result.state) }
         catch { result.canWrite = false; result.saved = false }
-        partitions[key] = result
+        let loaded = result
+        partitions.withLock { $0[key] = loaded }
         return result
     }
     private func semantic(_ value: QuotaCycleState) -> QuotaCycleState {
@@ -94,11 +99,13 @@ final class QuotaCycleCoordinator {
     }
     func activate(accountIdentity: String?, generation: Int) {
         let key = Self.accountKey(accountIdentity)
-        lock.lock()
-        let changedAccount = key != activeKey
-        if changedAccount { activation += 1 }
-        activeKey = key; activeGeneration = generation; let token = activation
-        lock.unlock()
+        let (changedAccount, token) = selection.withLock { selected in
+            let changed = key != selected.key
+            if changed { selected.activation += 1 }
+            selected.key = key
+            selected.generation = generation
+            return (changed, selected.activation)
+        }
         guard let key = key else {
             publish(QuotaCycleSnapshot(state: QuotaCycleState(), isLoading: false, isSaved: true), key: nil, generation: generation, token: token)
             return
@@ -111,7 +118,7 @@ final class QuotaCycleCoordinator {
     }
     func observe(_ sample: QuotaObservation, identity: String, generation: Int) {
         guard let key = Self.accountKey(identity) else { return }
-        lock.lock(); let token = activation; lock.unlock()
+        let token = selection.withLock { $0.activation }
         guard accepts(key, generation, token) else { return }
         queue.async {
             guard self.accepts(key, generation, token) else { return }
@@ -120,18 +127,18 @@ final class QuotaCycleCoordinator {
             self.reducer.ingest(sample, into: &p.state)
             guard before != p.state else { return }
             self.save(&p, key: key, at: sample.observedAt)
-            self.partitions[key] = p
+            self.partitions.withLock { [p] in $0[key] = p }
             self.publish(QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved), key: key, generation: generation, token: token)
         }
     }
     // A confirmed operation remains a fact for its original partition after a switch.
     func recordRedemption(_ evidence: QuotaRedemptionEvidence, identity: String, generation: Int,
-                          completion: ((Bool) -> Void)? = nil) {
+                          completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         guard let key = Self.accountKey(identity) else {
             if let completion = completion { schedule { completion(false) } }
             return
         }
-        lock.lock(); let token = activation; lock.unlock()
+        let token = selection.withLock { $0.activation }
         queue.async {
             var p = self.partition(key)
             let before = p.state
@@ -140,16 +147,17 @@ final class QuotaCycleCoordinator {
             // event in memory. An unchanged, already-saved event is idempotent.
             if before != p.state || !p.saved {
                 self.save(&p, key: key, at: evidence.responseAt, force: true)
-                self.partitions[key] = p
+                self.partitions.withLock { [p] in $0[key] = p }
                 self.publish(QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved), key: key, generation: generation, token: token)
             }
             let recorded = p.state.redemptions.contains {
                 $0.operationHash == evidence.operationHash &&
                     ($0.status == .reset || ($0.status == evidence.status && $0.responseAt >= evidence.responseAt))
             }
-            if let completion = completion { self.schedule { completion(recorded && p.saved) } }
+            let saved = recorded && p.saved
+            if let completion { self.schedule { completion(saved) } }
         }
     }
     // Test synchronization only; no real sleeps or network.
-    func drain(_ completion: @escaping () -> Void) { queue.async(execute: completion) }
+    func drain(_ completion: @escaping @Sendable () -> Void) { queue.async(execute: completion) }
 }

@@ -16,7 +16,8 @@ class ResetRedemptionTest(unittest.TestCase):
             binary = Path(work) / name
             sources = [ROOT / "Sources" / (module + ".swift") for module in modules]
             fixture = ROOT / "tests" / "fixtures" / name / "main.swift"
-            subprocess.run(["swiftc", "-target", f"{platform.machine()}-apple-macos13.0",
+            subprocess.run(["swiftc", "-swift-version", "6", "-strict-concurrency=complete", "-warn-concurrency", "-warnings-as-errors",
+                            "-target", f"{platform.machine()}-apple-macos13.0",
                             *sources, fixture, "-o", binary], check=True)
             env = dict(os.environ, HOME=work, CFFIXED_USER_HOME=work, TMPDIR=work, RESET_TEST_ROOT=work)
             subprocess.run([binary], check=True, env=env, timeout=30)

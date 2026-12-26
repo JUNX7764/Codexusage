@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 import Darwin
 
@@ -41,10 +42,16 @@ enum ExternalTokenScanner {
         var nowledgeUnreportedCalls: [Int64]?
         var nowledgeSampleDay: String?
         var dailyTotals: [String: Double] = [:]
+
+        func hasSample(on day: String) -> Bool {
+            error == nil || isPartial || dailyTotals[day] != nil
+        }
     }
 
     /// 按文件增量扫描状态：offset 为已消费字节数，days 为按日聚合 [input, output]
     struct FileState: Codable, Equatable {
+        // 符号链接目标暂时离线时，仍能把已确认的日桶归回原工具。
+        var sourceRoot: String?
         var offset: UInt64 = 0
         var mtime: Double?
         var device: UInt64?
@@ -62,6 +69,7 @@ enum ExternalTokenScanner {
     struct State: Codable, Equatable {
         var files: [String: FileState] = [:]
         var fileTimeZone: String?
+        var fileUsageRevision: Int?
         var hermes: HermesState?
         // root/Hermes 最近一次成功观测时间：来源消失后在 31 天保留窗内报 failed（沿用缓存值），
         // 超窗视为已移除（absent），卸载来源不再永久失败
@@ -84,8 +92,6 @@ enum ExternalTokenScanner {
     static let defaultStatePath = NSHomeDirectory()
         + "/Library/Application Support/CodexUsage/external-scan-state-v6.json"
 
-    // 与 TokenScanner.scan 同款互斥：状态读改写不是原子的，防止未来调用方并发进入
-    private static let lock = NSLock()
     private static let usageNeedle = Data("\"usage\"".utf8)
 
     private struct FileFingerprint: Equatable {
@@ -98,7 +104,8 @@ enum ExternalTokenScanner {
         let fingerprint: FileFingerprint
         let state: State
     }
-    private static var stateCache: [String: CachedState] = [:]
+    // 与 TokenScanner.scan 同款互斥：状态读改写不是原子的，防止未来调用方并发进入
+    private static let stateCache = OSAllocatedUnfairLock(initialState: [String: CachedState]())
 
     // 只关心近 30 天窗口，日聚合保留 31 天余量
     private static let retainSeconds: TimeInterval = 31 * 86400
@@ -141,7 +148,17 @@ enum ExternalTokenScanner {
                      legacyStatePath: String? = nil,
                      nowledgeSource: NowledgeUsageReader.Source? = nil,
                      timeZone: TimeZone = .current) -> Result {
-        lock.lock(); defer { lock.unlock() }
+        stateCache.withLock { cached in
+            scanLocked(roots: roots, hermesDB: hermesDB, statePath: statePath, now: now,
+                       hermesFailAfterRows: hermesFailAfterRows, legacyStatePath: legacyStatePath,
+                       nowledgeSource: nowledgeSource, timeZone: timeZone, stateCache: &cached)
+        }
+    }
+
+    private static func scanLocked(roots: [String], hermesDB: String?, statePath: String, now: Date,
+                                   hermesFailAfterRows: Int?, legacyStatePath: String?,
+                                   nowledgeSource: NowledgeUsageReader.Source?, timeZone: TimeZone,
+                                   stateCache: inout [String: CachedState]) -> Result {
         var pathCache: [String: String] = [:]
         let legacyPath = legacyStatePath ?? (statePath == defaultStatePath ? statePath.replacingOccurrences(of: "-v6.json", with: "-v5.json") : nil)
         let stateExists = FileManager.default.fileExists(atPath: statePath)
@@ -156,21 +173,21 @@ enum ExternalTokenScanner {
         var primaryCorrupt = false
         var st: State
         if legacyIsNewer, let lp = legacyPath {
-            if let decoded = loadStateDecoded(at: lp) {
+            if let decoded = loadStateDecoded(at: lp, stateCache: &stateCache) {
                 st = decoded
                 usedLegacy = true
-            } else if let decoded = loadStateDecoded(at: statePath) {
+            } else if let decoded = loadStateDecoded(at: statePath, stateCache: &stateCache) {
                 st = decoded
             } else {
                 primaryCorrupt = stateExists
                 st = State()
             }
         } else {
-            if let decoded = loadStateDecoded(at: statePath) {
+            if let decoded = loadStateDecoded(at: statePath, stateCache: &stateCache) {
                 st = decoded
             } else {
                 primaryCorrupt = stateExists
-                if let lp = legacyPath, let decoded = loadStateDecoded(at: lp) {
+                if let lp = legacyPath, let decoded = loadStateDecoded(at: lp, stateCache: &stateCache) {
                     st = decoded
                     usedLegacy = true
                 } else {
@@ -182,12 +199,14 @@ enum ExternalTokenScanner {
         // 仅重建可重放的 JSONL。Hermes 累计基线和历史差分不可重建；Nowledge 自行校验时区。
         if let zone = st.fileTimeZone, zone != timeZone.identifier {
             st.files.removeAll()
-        } else if usedLegacy || st.fileTimeZone == nil {
+        } else if usedLegacy || st.fileTimeZone == nil || st.fileUsageRevision != 2 {
+            // 旧日桶可能混进 result 汇总。仅重放可读的 JSONL，保留离线目录及 Hermes 的差分历史。
             for key in st.files.keys {
                 st.files[key]?.device = nil; st.files[key]?.inode = nil; st.files[key]?.boundary = nil
             }
         }
         st.fileTimeZone = timeZone.identifier
+        st.fileUsageRevision = 2
         // Collapse old aliases before aggregation; keep the most advanced snapshot.
         var canonicalFiles: [String: FileState] = [:]
         for (path, entry) in st.files {
@@ -212,8 +231,9 @@ enum ExternalTokenScanner {
             hermes.daysByModel = hermes.daysByModel.filter { $0.key >= cutoffKey && $0.key <= maxKeepKey }
             st.hermes = hermes
         }
-        let files = scanFiles(roots: roots, now: now, cutoff: cutoff, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
-                              formatter: df, pathCache: &pathCache, into: &st)
+        let canonicalRoots = roots.map { stableRootPath($0, cache: &pathCache) }
+        let rootStatus = scanFiles(roots: roots, now: now, cutoff: cutoff, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
+                                   formatter: df, pathCache: &pathCache, into: &st)
         var hermesOK: Bool?   // nil = 未安装（state.db 不存在），不算失败
         if let db = hermesDB, FileManager.default.fileExists(atPath: db) {
             hermesOK = scanHermes(path: db, cutoffKey: cutoffKey, maxKeepKey: maxKeepKey,
@@ -226,18 +246,20 @@ enum ExternalTokenScanner {
                                                                 now: now, calendar: calendar)
             if nowledgeStatus != .failed || nowledge != nil { st.nowledge = nowledge }
         }
-        // 按本次允许读取的快照统计，不能直接纳入磁盘上的旧账本缓存。
-        var r = buckets(st, now: now, formatter: df, nowledge: nowledge)
-        // File cache already stores contributions by path; derive tool totals without
-        // rescanning or splitting pre-existing aggregate totals by guesswork.
+        // 同一份文件集合同时供总量与工具明细使用。目录改指新位置后，旧目标的
+        // 缓存不得再计入。暂不可读的目录仍沿用其已确认快照。
         let sourceNames = ["Proma", "Proma", "Claude Code"]
-        let canonicalRoots = roots.map { stableRootPath($0, cache: &pathCache) }
         var parts: [String: State] = [:]
         for (path, state) in st.files {
-            guard let owner = UsageAttribution.owner(path: realPath(path, cache: &pathCache), roots: canonicalRoots) else { continue }
+            guard let owner = UsageAttribution.owner(path: path, roots: canonicalRoots)
+                    ?? state.sourceRoot.flatMap({ roots.firstIndex(of: $0) }) else {
+                st.files.removeValue(forKey: path)
+                continue
+            }
             let name = owner < sourceNames.count ? sourceNames[owner] : "Other"
             parts[name, default: State()].files[path] = state
         }
+        var r = buckets(st, now: now, formatter: df, nowledge: nowledge)
         for (name, part) in parts {
             let values = buckets(part, now: now, formatter: df)
             r.tools[name] = [values.today, values.seven, values.thirty]
@@ -245,7 +267,7 @@ enum ExternalTokenScanner {
         var anyRootReadable = false
         for (index, root) in roots.enumerated() {
             let name = index < sourceNames.count ? sourceNames[index] : "Other"
-            var status = files.status[root] ?? .absent
+            var status = rootStatus[root] ?? .absent
             let stable = canonicalRoots[index]
             if status == .absent {
                 // 曾见过的 root 消失 → 保留窗内报 failed（缓存值继续沿用）；超窗视为已移除。
@@ -306,11 +328,11 @@ enum ExternalTokenScanner {
             // 绝不用空重置状态覆写已存在的 v5 回滚快照
             let preserveLegacy = primaryCorrupt && !usedLegacy && legacyExists
             if let lp = legacyPath, !preserveLegacy {
-                if saveState(st, at: lp) {
-                    _ = saveState(st, at: statePath)
+                if saveState(st, at: lp, stateCache: &stateCache) {
+                    _ = saveState(st, at: statePath, stateCache: &stateCache)
                 }
             } else {
-                _ = saveState(st, at: statePath)
+                _ = saveState(st, at: statePath, stateCache: &stateCache)
             }
         }
         return r
@@ -320,7 +342,7 @@ enum ExternalTokenScanner {
     private static func resolvedPath(_ p: String) -> String? {
         var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard realpath(p, &buf) != nil else { return nil }
-        return String(cString: buf)
+        return buf.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
     /// 全解析符号链接的绝对路径（单次扫描内缓存）；路径不存在时原样返回
@@ -359,19 +381,17 @@ enum ExternalTokenScanner {
 
     /// 增量扫描 roots 下的 jsonl：未变化文件只 stat，追加文件只读新增字节；
     /// 已被删除的文件从状态中剔除（枚举失败的 root 不动，避免目录临时不可用时误清）。
-    /// 返回 (已安装 root 数, 成功枚举 root 数)：目录不存在 = 未安装，不计入失败面。
+    /// 返回每个目录的读取状态，调用方再结合历史区分未安装和暂时离线。
     private static func scanFiles(roots: [String], now: Date, cutoff: Date, cutoffKey: String, maxKeepKey: String,
                                   formatter: DateFormatter, pathCache: inout [String: String],
-                                  into st: inout State) -> (installed: Int, enumerated: Int, status: [String: UsageSourceStatus]) {
-        var seen = Set<String>()
+                                  into st: inout State) -> [String: UsageSourceStatus] {
+        var seen: [String: String] = [:]
         var enumedRoots: [String] = []
-        var installed = 0
         var status: [String: UsageSourceStatus] = [:]
 
         for root in roots {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: root, isDirectory: &isDir) else { status[root] = .absent; continue }
-            installed += 1
             status[root] = .failed
             // 不是目录（异常）或枚举失败都算该 root 不可读；未枚举成功不入 enumedRoots
             var rootFailed = false
@@ -391,14 +411,15 @@ enum ExternalTokenScanner {
 
             for case let url as URL in enumerator where url.pathExtension == "jsonl" {
                 let path = realPath(url.path, cache: &pathCache)
-                guard seen.insert(path).inserted else { continue }
+                guard seen[path] == nil else { continue }
+                seen[path] = root
                 var pathStat = stat()
                 guard stat(path, &pathStat) == 0 else { rootFailed = true; continue }
                 // 仅处理普通文件，避免 FIFO/socket 等特殊文件阻塞 open
                 guard (pathStat.st_mode & S_IFMT) == S_IFREG else { continue }
                 let sizeU = UInt64(max(0, pathStat.st_size))
                 let mtimeU = mtimeFromStat(pathStat)
-                let statDev = UInt64(pathStat.st_dev)
+                let statDev = UInt64(bitPattern: Int64(pathStat.st_dev))
                 let statIno = UInt64(pathStat.st_ino)
                 var fs = st.files[path] ?? FileState()
 
@@ -426,7 +447,7 @@ enum ExternalTokenScanner {
                       (fileStat.st_mode & S_IFMT) == S_IFREG else { rootFailed = true; continue }
                 let fdSize = UInt64(max(0, fileStat.st_size))
                 let fdMtime = mtimeFromStat(fileStat)
-                let device = UInt64(fileStat.st_dev), inode = UInt64(fileStat.st_ino)
+                let device = UInt64(bitPattern: Int64(fileStat.st_dev)), inode = UInt64(fileStat.st_ino)
                 func boundaryHash(_ offset: UInt64) -> UInt64? {
                     let start = offset > 128 ? offset - 128 : 0
                     do {
@@ -508,14 +529,17 @@ enum ExternalTokenScanner {
             if rootFailed { enumedRoots.removeAll { $0 == resolvedRoot } }
         }
 
-        // 先快照再删：迭代中变更字典可能跳过条目（TokenScanner 同款写法）
-        let vanished = st.files.keys.filter { path in
-            !seen.contains(path) && enumedRoots.contains(where: { path.hasPrefix($0 + "/") })
+        for path in Array(st.files.keys) {
+            if let root = seen[path] {
+                // 普通文件直接由路径判断归属，只需为链接保存额外信息。
+                let origin = path.hasPrefix(root + "/") ? nil : root
+                if st.files[path]?.sourceRoot != origin { st.files[path]?.sourceRoot = origin }
+            } else if st.files[path]?.sourceRoot.flatMap({ status[$0] }) == .available
+                        || enumedRoots.contains(where: { path.hasPrefix($0 + "/") }) {
+                st.files.removeValue(forKey: path)
+            }
         }
-        for path in vanished {
-            st.files.removeValue(forKey: path)
-        }
-        return (installed, enumedRoots.count, status)
+        return status
     }
 
     /// 解析一批完整行，把 OpenAI 系模型的 usage 按日累加进 days。
@@ -542,7 +566,7 @@ enum ExternalTokenScanner {
         else { return }
         // Proma result 行的 modelUsage / 顶层 usage 是全会话累计汇总，
         // 逐条 assistant 行已含每次调用，跳过汇总行避免双算
-        if obj["modelUsage"] != nil { return }
+        if obj["modelUsage"] != nil || obj["type"] as? String == "result" { return }
         let t: Date
         if let ms = CodexNumber.finite(obj["_createdAt"]) {
             t = Date(timeIntervalSince1970: ms / 1000)
@@ -562,13 +586,13 @@ enum ExternalTokenScanner {
         // 一套——任一主键 finite 命中即整套生效，缺失才回退别名，防止两套同名含义双算
         let inputKeys = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
         let inputAliases = ["input", "cacheRead", "cacheWrite"]
-        var input: Double = 0
-        for k in inputKeys.contains(where: { CodexNumber.finite(usage[$0]) != nil }) ? inputKeys : inputAliases {
-            if let v = CodexNumber.finite(usage[k]), v >= 0 { input += v }
-        }
-        var output: Double = 0
-        if let v = CodexNumber.finite(usage["output_tokens"]) { output = max(0, v) }
-        else if let v = CodexNumber.finite(usage["output"]) { output = max(0, v) }
+        let keys = inputKeys.contains(where: { CodexNumber.finite(usage[$0]) != nil }) ? inputKeys : inputAliases
+        let counts = keys.compactMap { CodexNumber.nonnegativeInteger(usage[$0]) }
+        let outputValue = CodexNumber.finite(usage["output_tokens"]) ?? CodexNumber.finite(usage["output"])
+        let outputCount = CodexNumber.nonnegativeInteger(outputValue)
+        guard !counts.isEmpty || outputCount != nil else { return }
+        let input = counts.reduce(0.0) { $0 + Double($1) }
+        let output = Double(outputCount ?? 0)
         let dayKey = formatter.string(from: t)
         if dayKey >= cutoffKey && (maxKeepKey == nil || dayKey <= maxKeepKey!) {
             var day = st.days[dayKey].flatMap { $0.count == 2 ? $0 : nil } ?? [0, 0]
@@ -643,19 +667,32 @@ enum ExternalTokenScanner {
                 ? "v2:" + cols.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
                 : cols.joined(separator: "|")
             alive.insert(key)
-            let cumIn = Double(sqlite3_column_int64(stmt, 6))
-                + Double(sqlite3_column_int64(stmt, 8))
-                + Double(sqlite3_column_int64(stmt, 9))
-            let cumOut = Double(sqlite3_column_int64(stmt, 7))
+            // 无效行保留此前基准，不能先把异常值记进快照，等字段恢复时再多算或漏算。
+            func count(_ index: Int32) -> Double? {
+                switch sqlite3_column_type(stmt, index) {
+                case SQLITE_NULL: return 0
+                case SQLITE_INTEGER:
+                    let value = sqlite3_column_int64(stmt, index)
+                    return value >= 0 ? Double(value) : nil
+                case SQLITE_FLOAT: return CodexNumber.nonnegativeInteger(sqlite3_column_double(stmt, index)).map(Double.init)
+                case SQLITE_TEXT: return CodexNumber.nonnegativeInteger(col(index)).map(Double.init)
+                default: return nil
+                }
+            }
+            guard let input = count(6), let cumOut = count(7),
+                  let read = count(8), let write = count(9) else { continue }
+            let cumIn = input + read + write
             let rawLastSeen = sqlite3_column_double(stmt, 10)
             let lastSeen = rawLastSeen > 10_000_000_000 ? rawLastSeen / 1000.0 : rawLastSeen
+            guard lastSeen.isFinite, lastSeen > 0, lastSeen < Date.distantFuture.timeIntervalSince1970 else { continue }
             let old = hs.rows[key].flatMap { $0.count == 2 ? $0 : nil } ?? [0, 0]
-            var dIn = cumIn - old[0], dOut = cumOut - old[1]
-            if dIn < 0 || dOut < 0 { dIn = max(dIn, 0); dOut = max(dOut, 0) }
-            hs.rows[key] = [cumIn, cumOut]
-            guard dIn > 0 || dOut > 0, lastSeen > 0 else { continue }
+            guard cumIn != old[0] || cumOut != old[1] else { continue }
             let dayKey = df.string(from: Date(timeIntervalSince1970: lastSeen))
-            if dayKey >= cutoffKey && dayKey <= maxKeepKey {
+            guard dayKey <= maxKeepKey else { continue }
+            let dIn = max(0, cumIn - max(0, old[0])), dOut = max(0, cumOut - max(0, old[1]))
+            hs.rows[key] = [cumIn, cumOut]
+            guard dIn > 0 || dOut > 0 else { continue }
+            if dayKey >= cutoffKey {
                 var day = hs.days[dayKey].flatMap { $0.count == 2 ? $0 : nil } ?? [0, 0]
                 day[0] += dIn; day[1] += dOut
                 hs.days[dayKey] = day
@@ -746,7 +783,7 @@ enum ExternalTokenScanner {
         models[name] = stats
     }
 
-    private static func loadStateDecoded(at path: String) -> State? {
+    private static func loadStateDecoded(at path: String, stateCache: inout [String: CachedState]) -> State? {
         guard let fp = fingerprint(at: path) else {
             stateCache.removeValue(forKey: path)
             return nil
@@ -763,7 +800,7 @@ enum ExternalTokenScanner {
         return s
     }
 
-    @discardableResult private static func saveState(_ s: State, at path: String) -> Bool {
+    @discardableResult private static func saveState(_ s: State, at path: String, stateCache: inout [String: CachedState]) -> Bool {
         guard let data = try? JSONEncoder().encode(s) else { return false }
         // 复用凭据链的原子写：UUID 临时名 + rename + 仅所有者权限（与 TokenScanner 同口径）
         do {

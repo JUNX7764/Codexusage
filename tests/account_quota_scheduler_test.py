@@ -15,7 +15,8 @@ class AccountQuotaSchedulerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="scheduler-", dir=scratch) as work:
             binary = pathlib.Path(work) / "account-quota-scheduler-test"
             subprocess.run([
-                "swiftc", "-target", f"{platform.machine()}-apple-macos13.0",
+                "swiftc", "-swift-version", "6", "-strict-concurrency=complete", "-warn-concurrency", "-warnings-as-errors",
+                "-target", f"{platform.machine()}-apple-macos13.0",
                 ROOT / "Sources" / "RefreshScheduling.swift",
                 ROOT / "tests" / "fixtures" / "account_quota_scheduler.swift",
                 "-o", binary,

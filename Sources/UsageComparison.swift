@@ -9,6 +9,10 @@ enum UsageComparison {
             case .unchanged: return "持平"
             case .fromZero(let value): return "由 0 增至 " + Fmt.tokensAbbr(value)
             case .percent(let value):
+                if value != 0 && abs(value) <= 0.5 {
+                    if abs(value) < 0.01 { return value > 0 ? "增幅<0.01%" : "降幅<0.01%" }
+                    return String(format: "%@%.2f%%", value > 0 ? "+" : "−", abs(value))
+                }
                 // 只有本期确实为 0 才显示 −100%。保留小额用量与零用量的区别。
                 if value > -100 && value <= -99.5 {
                     return value < -99.99 ? "降幅>99.99%" : String(format: "−%.2f%%", -value)
@@ -28,6 +32,7 @@ enum UsageComparison {
         if prior == 0 { return current == 0 ? .unchanged : .fromZero(current) }
         if current == prior { return .unchanged }
         let change = (current - prior) / prior * 100
+        guard change.isFinite else { return .insufficient }
         // 量级相差超过 Double 精度时，减法也可能把非零用量舍掉。
         return .percent(current > 0 ? max(change, (-100.0).nextUp) : -100)
     }

@@ -5,6 +5,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -99,6 +100,8 @@ case "$out" in
     *.sha256)
         if [ "${MOCK_SHA256_BAD:-0}" = 1 ]; then
             printf '%064d  %s\n' 0 "${MOCK_EXECUTABLE_NAME}.zip" > "$out"
+        elif [ "${MOCK_OTHER_MANIFEST:-0}" = 1 ]; then
+            (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 releases.json > "$out")
         else
             (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 "$(basename "${out%.sha256}")" > "$out")
         fi
@@ -167,9 +170,10 @@ if [ "$1" = "-R" ]; then exit 0; fi
 if [ "${MOCK_UNHEALTHY_ONCE:-0}" = 1 ] && [ ! -e "$MOCK_UNHEALTHY_MARKER" ]; then : > "$MOCK_UNHEALTHY_MARKER"; exit 0; fi
 : > "$MOCK_STATE"
 ''')
+        # Never return a valid macOS PID to the updater's shell-builtin kill.
         self._mock("ps", r'''
-if [ -e "$MOCK_STATE" ]; then echo "99999 $MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE"; fi
-if [ "${MOCK_OTHER_COPY:-0}" = 1 ]; then echo "99998 /other/${MOCK_APP_NAME}/Contents/MacOS/$MOCK_EXECUTABLE"; fi
+if [ -e "$MOCK_STATE" ]; then echo "2147483646 $MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE"; fi
+if [ "${MOCK_OTHER_COPY:-0}" = 1 ]; then echo "2147483645 /other/${MOCK_APP_NAME}/Contents/MacOS/$MOCK_EXECUTABLE"; fi
 ''')
         self._mock("pgrep", '[ -e "$MOCK_STATE" ]\n')
         self._mock("pkill", 'echo "pkill $*" >> "$MOCK_LOG"\nrm -f "$MOCK_STATE"\n')
@@ -182,6 +186,12 @@ if [ "${MOCK_CP_FAIL:-0}" = 1 ]; then
     case "$*" in *"/new/"*) exit 43 ;; esac
 fi
 if [ "${MOCK_JOB_CHANGED_DURING_STAGE:-0}" = 1 ]; then echo "/other/CodexUsage" > "$MOCK_STATE.job"; fi
+if [ "${MOCK_PLIST_CHANGED_DURING_STAGE:-0}" = 1 ]; then
+    /usr/libexec/PlistBuddy -c 'Set :ProgramArguments:0 /other/CodexUsage' "$MOCK_PLIST"
+fi
+if [ "${MOCK_VERSION_CHANGED_DURING_STAGE:-0}" = 1 ]; then
+    /usr/libexec/PlistBuddy -c 'Set :CUBuildVersion v3.0.0' "$MOCK_TARGET/Contents/Info.plist"
+fi
 exec "$REAL_CP" "$@"
 ''')
         self._mock("mv", r'''
@@ -264,6 +274,10 @@ case "${1:-}" in
     --self-test)
         echo "self-test" >> "$MOCK_LOG"
         [ "${MOCK_SELF_TEST_FAIL:-0}" = 1 ] && exit 51
+        if [ -n "${MOCK_STUCK_TEST:-}" ]; then
+            trap '' TERM
+            exec "$MOCK_STUCK_TEST" -c 'import time,sys; time.sleep(8); open(sys.argv[1], "a").write("late completion\n")' "$MOCK_LOG"
+        fi
         ;;
 esac
 exit 0
@@ -287,6 +301,7 @@ exit 0
             plistlib.dump({"ProgramArguments": [str(installed / "Contents" / "MacOS" / EXECUTABLE)]}, handle)
         self.state.write_text("old process")
         self.env.update({"MOCK_AGENT_ACTIVE": "1", "MOCK_PAYLOAD": str(payload), "MOCK_TARGET": str(installed), "MOCK_EXECUTABLE": EXECUTABLE})
+        self.env["MOCK_PLIST"] = str(plist)
         return installed
 
     def run_update(self, installed=None, target="v2.0.0", **overrides):
@@ -362,6 +377,25 @@ exit 0
         self.assertFalse(any(line.startswith("mv ") for line in self.log_lines()))
         self.assertTrue(self.state.exists())
 
+    def test_checksum_must_describe_this_zip(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_OTHER_MANIFEST="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("SHA256", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(s.startswith(("unzip ", "launchctl bootout", "mv ")) for s in self.log_lines()))
+
+    def test_incomplete_upload_stops_before_download(self):
+        installed = self.prepare_update()
+        for invalid in [{"state": "starter"}, {"size": 0}]:
+            with self.subTest(invalid=invalid):
+                releases = json.loads(self.env["MOCK_RELEASES_JSON"])
+                releases[0]["assets"][0].update(invalid)
+                result = self.run_update(MOCK_RELEASES_JSON=json.dumps(releases))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(any("/releases/download/" in s for s in self.log_lines()))
+                self.assertEqual(self.marker(installed), "old")
+
     def test_translocated_install_aborts_before_network(self):
         translocated = self.base / "trans" / "AppTranslocation" / "51B81EF9-6DC0-4347-A923-59C0F946670D" / "d"
         installed = self.make_app(translocated, "v1.0.0", "old")
@@ -418,6 +452,33 @@ exit 0
         self.assertFalse(any(line.startswith("mv ") for line in self.log_lines()))
         self.assertTrue(self.state.exists())
 
+    def test_stuck_self_test_cannot_hold_update_open_after_timeout(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_STUCK_TEST=sys.executable)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("自检超时", result.stdout)
+        self.assertNotIn("late completion", self.log_lines())
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(line.startswith(("mv ", "launchctl bootout")) for line in self.log_lines()))
+
+    def test_backup_cleanup_failure_keeps_verified_new_app(self):
+        installed = self.prepare_update()
+        # Simulate a backup which cannot be removed. Keep temporary directories
+        # inside the test fixture and let TemporaryDirectory handle cleanup.
+        self._mock("rm", r'''
+case "$2" in
+    */old/"$MOCK_APP_NAME") exit 59 ;;
+    "$MOCK_STATE") exec "$REAL_MV" "$2" "$2.stopped" ;;
+esac
+exit 0
+''')
+        result = self.run_update(TMPDIR=str(self.base))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("备份保留", result.stdout)
+        self.assertEqual(self.marker(installed), "new")
+        self.assertTrue(self.state.exists())
+        self.assertEqual(sum(s.startswith("launchctl bootout") for s in self.log_lines()), 1)
+
     def test_bootstrap_failure_rolls_back_and_reports(self):
         installed = self.prepare_update()
         result = self.run_update(MOCK_BOOTSTRAP_FAIL="1")
@@ -435,6 +496,28 @@ exit 0
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.marker(installed), "old")
         self.assertTrue(self.state.exists())
+        self.assertFalse(any(s.startswith(("launchctl bootout", "mv ")) for s in self.log_lines()))
+
+    def test_job_appearing_while_staging_is_not_replaced(self):
+        installed = self.prepare_update()
+        self.state.unlink()
+        result = self.run_update(MOCK_AGENT_ACTIVE="0", MOCK_JOB_CHANGED_DURING_STAGE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(s.startswith(("launchctl bootout", "launchctl bootstrap", "mv ")) for s in self.log_lines()))
+
+    def test_changed_login_target_aborts_before_stopping(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_PLIST_CHANGED_DURING_STAGE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(s.startswith(("launchctl bootout", "mv ")) for s in self.log_lines()))
+
+    def test_installed_version_is_rechecked_after_staging(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_VERSION_CHANGED_DURING_STAGE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
         self.assertFalse(any(s.startswith(("launchctl bootout", "mv ")) for s in self.log_lines()))
 
     def test_bootstrap_conflict_preserves_other_job_on_rollback(self):
@@ -467,7 +550,7 @@ exit 0
         self.assertFalse(any("/new/" in line for line in self.log_lines() if line.startswith("mv ")))
 
     def test_app_update_wrapper_survives_parent_exit_and_keeps_failure_log(self):
-        source = (ROOT / "CodexUsage.swift").read_text()
+        source = (ROOT / "Sources/AppUpdates.swift").read_text()
         wrapper = re.search(r'let wrapperText = """\n(.*?)\n\s*"""', source, re.S).group(1)
         runner = self.base / "run.sh"
         runner.write_text(textwrap.dedent(wrapper))
@@ -482,6 +565,25 @@ exit 0
         self.assertEqual((self.base / "result").read_text(), "7")
         self.assertEqual((self.base / "log").read_text(), "v2.0.0|/Applications/An App.app\n")
         self.assertNotIn("launchctl", wrapper)
+
+    def test_update_failure_dialog_only_after_install_phase_marker(self):
+        source = (ROOT / "Sources/AppUpdates.swift").read_text()
+        wrapper = re.search(r'let wrapperText = """\n(.*?)\n\s*"""', source, re.S).group(1)
+        # Replace the absolute path before running. The mock only records a delivery.
+        self.assertEqual(wrapper.count("/usr/bin/osascript"), 1)
+        runner = self.base / "run.sh"
+        runner.write_text(textwrap.dedent(wrapper).replace("/usr/bin/osascript", '"$1/notify"'))
+        (self.base / "notify").write_text('#!/bin/bash\necho dialog >> "$MOCK_LOG"\n')
+        (self.base / "notify").chmod(0o755)
+        (self.base / "update.sh").write_text('echo "$1"\necho "!! 模拟失败"\nexit 7\n')
+        for line, count in [("下载重试 4/5", 0), ("日志中包含 ==> 4/5 字样", 0),
+                            ("==> 4/5 停止旧版", 1), ("==> 5/5 启动新版", 1)]:
+            with self.subTest(line=line):
+                self.log.write_text("")
+                result = subprocess.run(["/bin/bash", str(runner), str(self.base), line, "fixture"],
+                                        env=self.env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 7)
+                self.assertEqual(self.log_lines().count("dialog"), count)
 
     def test_unhealthy_new_app_rolls_back_and_restarts_old_app(self):
         installed = self.prepare_update()
@@ -521,6 +623,17 @@ exit 0
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.marker(installed), "old")
         self.assertFalse(any("bootout" in line for line in self.log_lines()))
+
+    def test_wrong_bundle_executable_is_rejected(self):
+        installed = self.prepare_update()
+        info_path = self.base / "payload" / APP_NAME / "Contents" / "Info.plist"
+        info = plistlib.loads(info_path.read_bytes())
+        info["CFBundleExecutable"] = "DifferentApp"
+        info_path.write_bytes(plistlib.dumps(info))
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(s.startswith(("self-test", "launchctl bootout", "mv ")) for s in self.log_lines()))
 
     def test_downgrade_and_other_copy_are_rejected(self):
         installed = self.prepare_update()
@@ -636,6 +749,9 @@ exit 0
         shutil.copy2(UPDATE, project / "scripts" / "update.sh")
         # release.sh 会对应用源码中的身份常量做交叉校验，沙箱项目须包含同一份源码
         shutil.copy2(ROOT / "CodexUsage.swift", project / "CodexUsage.swift")
+        (project / "Sources").mkdir()
+        for name in ("AppUpdates.swift", "AppDelegate.swift"):
+            shutil.copy2(ROOT / "Sources" / name, project / "Sources" / name)
         template = self.make_app(self.base / "release-template", "v9.9.9", "release")
         build = project / "build.sh"
         build.write_text(f'''#!/bin/bash
@@ -782,13 +898,29 @@ echo "build" >> "$MOCK_LOG"
         self.assertFalse(any(line.startswith("git tag") for line in self.log_lines()))
         self.assertFalse(any(line.startswith("git push") for line in self.log_lines()))
 
+    def test_release_checks_actual_swift_definitions_before_tagging(self):
+        project = self.prepare_release()
+        # 入口仍保留旧值时也必须拒绝真实定义的漂移。
+        (project / "CodexUsage.swift").write_text(
+            f'// https://api.github.com/repos/{REPO}/releases\n// launchAgentLabel = "{LABEL}"\n')
+        for name, value in (("AppUpdates.swift", REPO), ("AppDelegate.swift", LABEL)):
+            source = project / "Sources" / name
+            original = source.read_text()
+            with self.subTest(name=name):
+                source.write_text(original.replace(value, value + ".other"))
+                result = self.run_release(project)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(name, result.stdout)
+                self.assertFalse(any(line.startswith(("git tag", "git push", "build")) for line in self.log_lines()))
+            source.write_text(original)
+
     def test_menu_bar_appearance_never_hides_status_item(self):
-        source = (ROOT / "CodexUsage.swift").read_text()
+        source = "\n".join((ROOT / "Sources" / name).read_text() for name in ("MenuBar.swift", "AppDelegate.swift"))
         self.assertNotIn("statusItem.isVisible = false", source)
         self.assertNotIn("lastBarNudge", source)
         self.assertIn("img.cacheMode = .never", source)
         render_bar = source.split("private func renderBar() {", 1)[1].split("\n    }", 1)[0]
-        render_bar_image = source.split("private func renderBarImage() {", 1)[1].split("\n    }", 1)[0]
+        render_bar_image = source.split("private func renderBarImage(lines:", 1)[1].split("\n    }", 1)[0]
         self.assertNotIn("appearance:", render_bar)
         self.assertNotIn("appearance:", render_bar_image)
 
@@ -813,6 +945,9 @@ exit 2
         shutil.copy2(ROOT / "vendor" / "zstd_bridge.h", project / "vendor" / "zstd_bridge.h")
         (project / "vendor" / "zstd_bridge.c").write_text("int codex_zstd_stub(void) { return 0; }\n")
         (project / f"{EXECUTABLE}.swift").write_text("// swiftc is mocked\n")
+        (project / "Sources").mkdir()
+        for name in ("AppUpdates.swift", "AppDelegate.swift"):
+            (project / "Sources" / name).write_text("// swiftc is mocked\n")
         return project
 
     def test_ember_build_keeps_bundles_separate(self):
@@ -831,6 +966,22 @@ exit 2
             self.assertEqual((bundle / "Resources/update.sh").exists(), bundle == ordinary)
         compiles = [line for line in self.log_lines() if line.startswith("swiftc ")]
         self.assertEqual(["-D EMBER_PREVIEW" in line for line in compiles], [False, False, True, True])
+        for line in compiles:
+            for flag in ("-strict-concurrency=complete", "-warn-concurrency", "/main.swift",
+                         "/Sources/AppDelegate.swift", "/Sources/AppUpdates.swift"):
+                self.assertIn(flag, line)
+
+    def test_ci_rejects_compiler_warnings_on_both_architectures(self):
+        project = self._build_fixture()
+        result = subprocess.run(["bash", str(project / "build.sh")], cwd=project,
+                                env={**self.env, "CODEX_USAGE_WARNINGS_AS_ERRORS": "1"}, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        compiles = [line for line in self.log_lines() if line.startswith("swiftc ")]
+        self.assertEqual(len(compiles), 2)
+        for arch, line in zip(("arm64", "x86_64"), compiles):
+            self.assertIn(f"-target {arch}-apple-macos13.0", line)
+            self.assertIn("-warnings-as-errors", line)
 
     def test_codesign_failure_blocks_build(self):
         project = self._build_fixture()

@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 enum LocalChartRegression {
     static func run() throws {
         func check(_ condition: Bool, _ message: String) throws {

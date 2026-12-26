@@ -1,6 +1,7 @@
 import AppKit
 
 /// 标准菜单项保留原生子菜单、勾选和键盘行为。自定义颜色在高亮时须跟随系统文字色。
+@MainActor
 protocol NativeMenuTitles {
     var normal: NSAttributedString { get }
     var highlighted: NSAttributedString { get }
@@ -8,6 +9,7 @@ protocol NativeMenuTitles {
 
 extension AccountMenuEntry: NativeMenuTitles {}
 
+@MainActor
 struct PanelSettingsMenu: NativeMenuTitles {
     let normal: NSAttributedString
     let highlighted: NSAttributedString

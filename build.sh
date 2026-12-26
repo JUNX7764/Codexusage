@@ -4,7 +4,11 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$DIR/CodexUsage.app"
-SWIFT_FLAGS=(-O)
+# 两个架构、普通版和暖光预览都检查完整并发隔离。CI 额外阻止新增编译警告。
+SWIFT_FLAGS=(-O -strict-concurrency=complete -warn-concurrency)
+if [[ "${CODEX_USAGE_WARNINGS_AS_ERRORS:-0}" == "1" ]]; then
+    SWIFT_FLAGS+=(-warnings-as-errors)
+fi
 if [[ "${1:-}" == "--ember-preview" ]]; then
     APP="$DIR/CodexUsage-Ember.app"
     SWIFT_FLAGS+=(-D EMBER_PREVIEW)
@@ -81,7 +85,7 @@ esac
 /usr/libexec/PlistBuddy -c "Add :CUBuildVersion string ${VERSION_DESCRIBE}" "$APP/Contents/Info.plist"
 
 # 就地更新脚本随包内置：app 菜单点击更新时由后台作业运行（从 GitHub Releases 下载
-# 发布包替换，不依赖 clone 目录），见 CodexUsage.swift onUpdateApp
+# 发布包替换，不依赖 clone 目录），见 Sources/AppDelegate.swift 中的 onUpdateApp
 if [[ "${1:-}" == "--ember-preview" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.codex-usage.ember-preview" \
         -c "Set :CFBundleName CodexUsage-Ember" -c "Set :CFBundleDisplayName CodexUsage 暖光预览" "$APP/Contents/Info.plist"
