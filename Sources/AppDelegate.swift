@@ -338,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        panelController.stopMotion()
         stopPeriodicTimers()
         updateTimer?.invalidate()
         updateTimer = nil
@@ -2535,12 +2536,19 @@ extension AppDelegate {
         withAnchoredPreview { [weak self] in
             guard let self else { return }
             if arguments.contains("--visual-preview-motion-test") {
-                guard let anchor = self.statusItem.button, PanelMotionRegression.run(self.panelController, anchor: anchor) else {
-                    fputs("CodexUsage panel motion: FAIL\n", stderr)
-                    exit(1)
+                // 回归内部会泵动 RunLoop 取样。先让出当前主队列任务，避免阻塞 CA 完成回调。
+                RunLoop.main.perform {
+                    MainActor.assumeIsolated {
+                        guard let anchor = self.statusItem.button,
+                              PanelMotionRegression.run(self.panelController, anchor: anchor) else {
+                            fputs("CodexUsage panel motion: FAIL\n", stderr)
+                            exit(1)
+                        }
+                        print("CodexUsage panel motion: PASS")
+                        exit(0)
+                    }
                 }
-                print("CodexUsage panel motion: PASS")
-                exit(0)
+                return
             }
             if arguments.contains("--visual-preview-ember-test") {
                 guard self.verifyEmberMenuBarForPreview(), self.verifyPartialQuotaForPreview(),

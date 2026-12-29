@@ -16,6 +16,43 @@ enum PanelMotion {
     static var enabled: Bool { !simplified && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     static var contrast: Bool { simplified || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static var opaque: Bool { simplified || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
+    static var allowsLight: Bool { enabled && !contrast && !opaque }
+
+    /// 每个转折点是一次到位或回弹。固定键替换在途动画，不改变模型层和响应时机。
+    static func frames(_ layer: CALayer, _ path: String, _ values: [Any], at times: [NSNumber],
+                       duration: Double, key: String, delay: Double = 0, ease: Bool = true) {
+        let name = "panel." + key
+        guard enabled else { layer.removeAnimation(forKey: name); return }
+        let animation = CAKeyframeAnimation(keyPath: path)
+        animation.values = values
+        animation.keyTimes = times
+        animation.duration = duration
+        if ease {
+            animation.timingFunctions = times.dropFirst().map { _ in .init(name: .easeInEaseOut) }
+        }
+        if delay > 0 {
+            animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+            animation.fillMode = .backwards
+        }
+        layer.add(animation, forKey: name)
+    }
+
+    /// 仅移动底色或光影。长距离有上限，刚开始就反向时按实际剩余路程缩小回弹。
+    static func settle(_ layer: CALayer, _ path: String, from start: CGFloat, to end: CGFloat,
+                       limit: CGFloat, key: String) {
+        let overshoot = max(-limit, min(limit, (end - start) * 0.076))
+        frames(layer, path, [start, end + overshoot, end - overshoot * 0.27, end],
+               at: [0, 0.54, 0.8, 1], duration: travel, key: key)
+    }
+
+    /// 同一次事务的第二次操作可能早于首个呈现帧。此时首帧值仍是用户看到的位置。
+    static func shown(_ layer: CALayer, key: String, value: (CALayer) -> CGFloat) -> CGFloat {
+        if let animation = layer.animation(forKey: "panel." + key) as? CAKeyframeAnimation,
+           animation.beginTime == 0, let start = animation.values?.first as? NSNumber {
+            return CGFloat(start.doubleValue)
+        }
+        return value(layer.presentation() ?? layer)
+    }
 
     static func animate(_ layer: CALayer, _ path: String, from: Any, to: Any, duration: Double,
                         key: String, additive: Bool = false, delay: Double = 0) {
@@ -124,7 +161,7 @@ enum PanelMotion {
     }
 
     static func press(_ view: NSView) {
-        guard enabled, !contrast, view.window != nil else { return }
+        guard enabled, !contrast, view.window != nil, (view as? NSControl)?.isEnabled != false else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
         // 先取样再接管淡入。按下后短暂压暗，再恢复到按钮自身的透明度，不累乘连按。
@@ -139,6 +176,9 @@ enum PanelMotion {
         pulse.timingFunctions = [.init(name: .easeOut), .init(name: .easeInEaseOut)]
         pulse.duration = quick
         layer.add(pulse, forKey: "panel.press")
+        if let button = view as? PanelActionButton {
+            PanelDepth.press(button, from: PanelDepth.pressState(button))
+        }
     }
 
     static func stop(in layer: CALayer?) {
@@ -147,6 +187,7 @@ enum PanelMotion {
             layer.removeAnimation(forKey: name)
         }
         layer.sublayers?.forEach { stop(in: $0) }
+        if layer.name?.hasPrefix("panel.fx.") == true { layer.removeFromSuperlayer() }
     }
 }
 

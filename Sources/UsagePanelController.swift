@@ -422,6 +422,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let switching = revealNextAccount || previous?.email != model.email ||
             (oldSource != nil && newSource != nil && oldSource != newSource)
         if switching {
+            PanelDepth.Edge.clear(in: stack)
             quotaReset = nil
             invalidateRefreshFeedback()
             pinnedQuota = nil
@@ -765,6 +766,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func rebuildContent() {
+        PanelDepth.Edge.clear(in: stack)
         buildWithStyle { buildContent() }
     }
 
@@ -975,7 +977,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         func icon(_ button: NSView?) -> NSImageView? {
             button?.subviews.compactMap { $0 as? PanelButtonLabel }.first?.icon
         }
-        let offset = PanelMotion.disclosureOffset(icon(detailsButton()))
+        let oldButton = detailsButton()
+        let offset = PanelMotion.disclosureOffset(icon(oldButton))
+        let pressure = PanelDepth.pressState(oldButton)
+        let edge = PanelDepth.Edge(renderedCards[.tokens], id: .tokens, in: stack)
         let before = PanelPositions(renderedCards, in: scrollView.contentView)
         let hadChart = activeDailyChart != nil
         if emberDetails { previousDetailPosition = readingPosition() }
@@ -983,13 +988,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         refreshPanelLayout()
         restore(emberDetails ? previousDetailPosition : nil)
         before.apply(renderedCards, in: scrollView.contentView)
+        edge?.move(to: renderedCards[.tokens], in: stack, ember: true)
         if let card = renderedCards[.tokens] {
             if !hadChart { activeDailyChart?.introduce() }
             if let table = descendants(card).first(where: { $0 is TokenSectionView }) {
                 PanelMotion.cascade((table.subviews.first as? NSStackView)?.arrangedSubviews ?? [table], ember: true)
             }
         }
-        if let button = detailsButton() {
+        if let button = detailsButton() as? PanelActionButton {
+            PanelDepth.press(button, from: pressure)
             PanelMotion.highlight(button, color: EmberPalette.ink.withAlphaComponent(0.24), key: "details")
             if let arrow = icon(button) {
                 PanelMotion.rotate(arrow, expanding: emberDetails, reversing: offset, halfTurn: true)
@@ -1793,6 +1800,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func refreshPanelLayout(animating id: PanelCardID? = nil, sourceChanged: Bool = false, bucket: Int? = nil) {
         let visibleHeight = id.flatMap { renderedCards[$0] }.flatMap { $0.visibleRect.isEmpty ? nil : $0.bounds.height }
+        let edge = sourceChanged ? nil : id.flatMap { PanelDepth.Edge(renderedCards[$0], id: $0, in: stack) }
+        PanelDepth.Edge.clear(in: stack)
         let before = id != nil ? PanelPositions(renderedCards, in: scrollView.contentView) : nil
         let bucketPositions = bucket != nil ? renderedCards[.tokens].map {
             PanelPositions(tokenRows(), in: $0)
@@ -1826,6 +1835,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             revealExpansion(in: card, bucket: bucket)
         }
         before?.apply(renderedCards, in: scrollView.contentView)
+        edge?.move(to: card, in: stack, ember: usesEmber)
         let tint = usesEmber ? EmberPalette.ink : PanelAccent.codex.color
         if let bucket, let bucketPositions {
             let rows = tokenRows()
@@ -2304,7 +2314,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private func introducePanel() {
         guard isOpen, PanelMotion.enabled else { return }
         PanelMotion.reveal(headerContainer.subviews.first { $0 is PanelHeaderView || $0 is EmberHeader } ?? headerContainer)
-        PanelMotion.cascade(stack.arrangedSubviews.filter { !($0 is EmberQuotaSection) }, ember: usesEmber)
+        PanelDepth.open(stack.arrangedSubviews, ember: usesEmber)
         PanelMotion.reveal(footerContainer, duration: PanelMotion.travel, from: 0.48, delay: PanelMotion.step * 2)
         introduceQuota()
         activeDailyChart?.introduce()
@@ -2339,7 +2349,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
     }
 
-    private func stopMotion() {
+    func stopMotion() {
         activeDailyChart?.plot.finish()
         activeCycles?.plot.finish()
         PanelMotion.stop(in: contentController.view.layer)

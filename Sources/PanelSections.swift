@@ -133,15 +133,19 @@ enum PanelSectionHeading {
 final class PanelPeriodSelector: NSStackView {
     private let ember = PanelUI.ember
     private let selection = CALayer()
-    var selectionFrame: CGRect { selection.presentation()?.frame ?? selection.frame }
+    var selectionFrame: CGRect {
+        let x = PanelMotion.shown(selection, key: "period") { $0.position.x }
+        let width = PanelMotion.shown(selection, key: "periodWidth") { $0.bounds.width }
+        return CGRect(x: x - width / 2, y: selection.frame.minY, width: width, height: selection.bounds.height)
+    }
     var isSliding: Bool { selection.animation(forKey: "panel.period") != nil }
 
     func slide(from frame: CGRect) {
         guard frame.width > 0, selection.frame.width > 0, frame != selection.frame else { return }
-        PanelMotion.animate(selection, "position.x", from: frame.midX, to: selection.position.x,
-                            duration: PanelMotion.travel, key: "period")
-        PanelMotion.animate(selection, "bounds.size.width", from: frame.width, to: selection.bounds.width,
-                            duration: PanelMotion.travel, key: "periodWidth")
+        PanelMotion.settle(selection, "position.x", from: frame.midX, to: selection.position.x,
+                           limit: 1.6, key: "period")
+        PanelMotion.settle(selection, "bounds.size.width", from: frame.width, to: selection.bounds.width,
+                           limit: 0.65, key: "periodWidth")
     }
 
     override func layout() {

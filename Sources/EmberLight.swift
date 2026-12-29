@@ -3,8 +3,10 @@ import AppKit
 /// 只绘制额度区域右侧的光和品牌图。动画复用图层，不逐帧重算玻璃像素。
 final class EmberLight: NSView {
     private let mark = CALayer()
+    private let contour = CAGradientLayer()
     private let reflection = CAGradientLayer()
     private let bloom = CAGradientLayer()
+    private var sequence = 0
     private var percent: Int?
     private var image: NSImage?
     override var isFlipped: Bool { true }
@@ -20,17 +22,34 @@ final class EmberLight: NSView {
         image = percent.flatMap { EmberMark.image(remaining: $0) }
         mark.contents = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         mark.contentsGravity = .resizeAspect
+        // 直接复用玻璃图的透明通道，中心孔和六瓣之间的间隙始终透空。
+        let silhouette = CALayer()
+        silhouette.contents = mark.contents
+        silhouette.contentsGravity = .resizeAspect
+        contour.name = "ember.contour"
+        contour.mask = silhouette
+        contour.type = .radial
+        contour.startPoint = CGPoint(x: 0.5, y: 0.46)
+        contour.endPoint = CGPoint(x: 1, y: 0.96)
+        contour.colors = [PanelVisuals.rgb(0xFF852D, alpha: 0).cgColor, PanelVisuals.rgb(0xFF922F).cgColor,
+                          PanelVisuals.rgb(0xFFFCE2).cgColor, PanelVisuals.rgb(0xFFCA71, alpha: 0.72).cgColor,
+                          PanelVisuals.rgb(0xFFB967, alpha: 0).cgColor]
+        contour.opacity = 0
         bloom.type = .radial
         bloom.startPoint = CGPoint(x: 0.5, y: 0.5)
         bloom.endPoint = CGPoint(x: 1, y: 1)
         bloom.colors = [PanelVisuals.rgb(0xFFD28C, alpha: 0.55).cgColor, PanelVisuals.rgb(0xFFAE51, alpha: 0).cgColor]
         bloom.opacity = 0
-        reflection.colors = [0.0, 0.44, 1.0, 0.44, 0.0].map { EmberPalette.gold.withAlphaComponent($0).cgColor }
-        reflection.startPoint = CGPoint(x: 0, y: 0.5)
-        reflection.endPoint = CGPoint(x: 1, y: 0.5)
+        reflection.name = "ember.reflection"
+        reflection.type = .radial
+        reflection.colors = [PanelVisuals.rgb(0xFFFEEA).cgColor, EmberPalette.gold.cgColor,
+                             PanelVisuals.rgb(0xFFAC4E, alpha: 0).cgColor]
+        reflection.startPoint = CGPoint(x: 0.5, y: 0.5)
+        reflection.endPoint = CGPoint(x: 1, y: 1)
         reflection.opacity = 0
         layer?.addSublayer(bloom)
         layer?.addSublayer(mark)
+        layer?.addSublayer(contour)
         layer?.addSublayer(reflection)
     }
     required init?(coder: NSCoder) { nil }
@@ -43,27 +62,43 @@ final class EmberLight: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         mark.frame = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        contour.frame = mark.frame
+        contour.mask?.frame = contour.bounds
         bloom.frame = mark.frame.insetBy(dx: -side * 0.35, dy: -side * 0.18)
-        reflection.frame = CGRect(x: base.x - side * 0.32, y: base.y - 1, width: side * 0.64, height: 2)
+        reflection.frame = CGRect(x: base.x - side * 0.32, y: base.y - 4, width: side * 0.64, height: 8)
         CATransaction.commit()
     }
 
     func illuminate() {
-        guard PanelMotion.enabled, !PanelMotion.contrast, !PanelMotion.opaque, let percent, percent > 0 else { return }
-        // 标记、环境光和底部反光分开驱动。图形轻抬，光晕从核心向外散开。
-        PanelMotion.animate(mark, "position.y", from: 9, to: 0, duration: PanelMotion.travel,
-                            key: "rise", additive: true)
-        PanelMotion.animate(mark, "transform.scale", from: 0.86, to: 1, duration: PanelMotion.travel, key: "focus")
-        PanelMotion.animate(bloom, "transform.scale", from: 0.46, to: 1.26, duration: PanelMotion.glow, key: "expand")
-        for (target, peak) in [(bloom, 0.95), (reflection, 1.0)] {
-            let pulse = CAKeyframeAnimation(keyPath: "opacity")
-            pulse.values = [0, peak * sqrt(Double(percent) / 100), 0]
-            pulse.keyTimes = [0, target === bloom ? 0.36 : 0.51, 1]
-            pulse.duration = PanelMotion.glow
-            pulse.calculationMode = .cubic
-            target.add(pulse, forKey: "panel.light")
+        guard PanelMotion.allowsLight, let percent, percent > 0, mark.contents != nil,
+              window != nil, !visibleRect.isEmpty else { return }
+        let power = sqrt(Double(percent) / 100)
+        let duration = PanelMotion.glow
+        // 透明终态的合成层可能被系统延后回收。只清理本轮，不碰再次打开后的新动画。
+        sequence &+= 1
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, sequence] in
+            guard let self, self.sequence == sequence else { return }
+            for light in [self.bloom, self.contour, self.reflection] { PanelMotion.stop(in: light) }
         }
-        PanelMotion.animate(reflection, "transform.scale.x", from: 0.12, to: 1.65, duration: PanelMotion.glow, key: "shine")
+        // 先点亮内六边，再沿固定遮罩向外掠过。光心略高于图心，最后抵达下沿。
+        // 不移动图标或余量分界，不重算玻璃像素。
+        let rings: [[NSNumber]] = [
+            [0, 0.06, 0.14, 0.20, 0.27], [0.12, 0.22, 0.29, 0.33, 0.42],
+            [0.54, 0.66, 0.73, 0.78, 0.85], [0.77, 0.87, 0.93, 0.97, 1], [0.82, 0.91, 0.96, 0.99, 1]
+        ]
+        PanelMotion.frames(contour, "locations", rings, at: [0, 0.16, 0.48, 0.68, 1],
+                           duration: duration, key: "trace", ease: false)
+        PanelMotion.frames(contour, "opacity", [0, power, power, 0, 0], at: [0, 0.13, 0.53, 0.72, 1],
+                           duration: duration, key: "light")
+        PanelMotion.frames(bloom, "opacity", [0, 0.14 * power, 0.86 * power, 0], at: [0, 0.18, 0.52, 1],
+                           duration: duration, key: "light")
+        // 轮廓落到底部才接上反光，横向铺开后收回中心。
+        let times: [NSNumber] = [0, 0.57, 0.75, 1]
+        PanelMotion.frames(reflection, "opacity", [0, 0, power, 0], at: times, duration: duration, key: "light")
+        PanelMotion.frames(reflection, "transform.scale.x", [0.12, 0.12, 1.72, 0.38], at: times,
+                           duration: duration, key: "shine")
+        CATransaction.commit()
     }
 
     func fadeOut(from previous: EmberLight) {

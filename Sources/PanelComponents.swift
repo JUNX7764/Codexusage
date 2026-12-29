@@ -215,7 +215,10 @@ final class PanelActionButton: NSButton {
     override var wantsUpdateLayer: Bool { true }
     override var isEnabled: Bool {
         didSet {
-            if !isEnabled { hovered = false }
+            if !isEnabled {
+                hovered = false
+                PanelMotion.stop(in: layer)
+            }
             alphaValue = isEnabled ? 1.0 : 0.6
             needsDisplay = true
         }

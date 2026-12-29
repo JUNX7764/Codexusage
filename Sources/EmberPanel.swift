@@ -267,7 +267,7 @@ final class EmberAccountBar: NSView {
     private var selectedContent: NSStackView?
     private var selectedRing: NSView?
     private var selectedIndex: Int? { tabs.firstIndex(where: \.current) }
-    var lensPosition: CGFloat { lens.presentation()?.position.x ?? lens.position.x }
+    var lensPosition: CGFloat { PanelMotion.shown(lens, key: "choice") { $0.position.x } }
     var isSliding: Bool { lens.animation(forKey: "panel.choice") != nil }
 
     init(tabs: [EmberAccountTab], width: CGFloat, select: @escaping (AccountSource) -> Void) {
@@ -396,8 +396,7 @@ final class EmberAccountBar: NSView {
         layoutSubtreeIfNeeded()
         let x = old.lensPosition
         if abs(x - lens.position.x) > 0.5 {
-            PanelMotion.animate(lens, "position.x", from: x, to: lens.position.x,
-                                duration: PanelMotion.travel, key: "choice")
+            PanelMotion.settle(lens, "position.x", from: x, to: lens.position.x, limit: 2.5, key: "choice")
         }
         if switching {
             PanelMotion.animate(rim, "transform.scale.x", from: 0.12, to: 1,

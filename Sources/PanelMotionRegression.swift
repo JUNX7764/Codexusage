@@ -38,15 +38,100 @@ enum PanelMotionRegression {
         RunLoop.main.run(until: Date() + seconds)
     }
 
-    private static func pressDuringReveal(_ button: NSButton) -> Bool {
+    private static func layers(in view: NSView) -> [CALayer] {
+        func collect(_ layer: CALayer) -> [CALayer] { [layer] + (layer.sublayers ?? []).flatMap(collect) }
+        return view.layer.map(collect) ?? []
+    }
+
+    private static func resting(_ view: NSView) -> Bool {
+        let active = layers(in: view).filter {
+            $0.name?.hasPrefix("panel.fx.") == true ||
+            $0.animationKeys()?.contains(where: { $0.hasPrefix("panel.") }) == true
+        }
+        for layer in active {
+            print("Still attached", layer.name ?? "-", layer.animationKeys() ?? [], layer.presentation()?.opacity ?? -1)
+        }
+        return active.isEmpty
+    }
+
+    private static func depth(in root: NSView) -> Bool {
+        let faces = layers(in: root).filter { $0.name == "panel.fx.depth" }
+        guard PanelMotion.allowsLight else { return faces.isEmpty }
+        let samples = faces.compactMap { $0.presentation() }
+        let widths = samples.map { $0.bounds.width }
+        let opacity = samples.map { $0.opacity }
+        print("Opening depth (pt)", widths, "light", opacity)
+        return samples.count >= 2 && (opacity.max() ?? 0) - (opacity.min() ?? 0) > 0.08 &&
+            samples.contains { $0.bounds.width < ($0.superlayer?.bounds.width ?? 0) - 1 } &&
+            samples.allSatisfy { CATransform3DIsIdentity($0.superlayer?.transform ?? CATransform3DIdentity) }
+    }
+
+    /// 在同一组图层上采样三次。光环通过玻璃内孔后移向外缘，底部反光须最后亮起。
+    private static func illumination(_ view: EmberLight) -> Bool {
+        let sublayers = view.layer?.sublayers ?? []
+        guard let trace = sublayers.first(where: { $0.name == "ember.contour" }) as? CAGradientLayer,
+              let reflection = sublayers.first(where: { $0.name == "ember.reflection" }),
+              trace.mask?.contents != nil, trace.mask?.frame == trace.bounds else { return false }
+        guard PanelMotion.allowsLight else { return trace.opacity == 0 && reflection.opacity == 0 }
+        func sample() -> (radius: Double, light: Float, bounce: Float)? {
+            guard let ring = trace.presentation(), let radius = ring.locations?[2].doubleValue,
+                  let base = reflection.presentation() else { return nil }
+            print("Ember contour radius", radius, "light", ring.opacity, "reflection", base.opacity)
+            return (radius, ring.opacity, base.opacity)
+        }
+        guard let inner = sample() else { return false }
+        waitFrame(0.175)
+        guard let outer = sample() else { return false }
+        waitFrame(0.22)
+        guard let base = sample() else { return false }
+        waitFrame(0.34)
+        guard trace.presentation()?.opacity == 0, reflection.presentation()?.opacity == 0 else { return false }
+        return inner.radius > 0.16 && outer.radius > inner.radius + 0.20 &&
+            min(inner.light, outer.light) > 0.1 && max(inner.bounce, outer.bounce) < 0.05 &&
+            base.light < 0.10 && base.bounce > 0.10 && resting(view)
+    }
+
+    /// 快速反向时比较同一视口内的位置，不能直接比较新旧文档的 y 坐标。
+    private static func fold(in root: NSView, id: PanelCardID, toggle: () -> Bool) -> Bool {
+        guard PanelMotion.allowsLight else { return true }
+        func edge() -> CALayer? {
+            layers(in: root).first { $0.name == "panel.fx.edge." + id.rawValue }
+        }
+        guard toggle(), let forward = edge(), let stack = descendants(root).compactMap({ $0 as? NSStackView })
+            .first(where: { $0.layer === forward.superlayer }) else { return false }
+        func distance(_ y: CGFloat) -> CGFloat {
+            stack.isFlipped ? y - stack.visibleRect.minY : stack.visibleRect.maxY - y
+        }
+        let destination = distance(forward.position.y)
+        waitFrame(0.063)
+        guard let first = forward.presentation(), first.opacity > 0.18 else { return false }
+        let before = distance(first.position.y)
+        guard toggle(), let reverse = edge(), forward.superlayer == nil,
+              let movement = reverse.animation(forKey: "panel.edge") as? CAKeyframeAnimation,
+              let start = movement.values?.first as? NSNumber else { return false }
+        let resumed = distance(CGFloat(start.doubleValue))
+        waitFrame(0.085)
+        guard let returning = reverse.presentation(), returning.opacity > 0.15 else { return false }
+        let after = distance(returning.position.y)
+        print("Fold", id.rawValue, "target", destination, "interrupted", before, "resumed", resumed, "back", after)
+        waitFrame(PanelMotion.travel)
+        return before < destination && abs(resumed - min(before, stack.visibleRect.height)) < 6 &&
+            after < resumed && edge() == nil
+    }
+
+    private static func pressDuringReveal(_ button: PanelActionButton) -> Bool {
         guard PanelMotion.enabled, !PanelMotion.contrast else { return true }
         guard let layer = button.layer else { return false }
         PanelMotion.reveal(button, duration: PanelMotion.travel, from: 0.20)
         for delay in [0.030, 0.110] {
             waitFrame(delay)
             guard let shown = layer.presentation()?.opacity, shown < layer.opacity else { return false }
+            let previous = PanelDepth.pressState(button)
             PanelMotion.press(button)
             PanelMotion.reveal(button)
+            let resumed = PanelDepth.pressState(button)
+            guard abs(previous.scale - resumed.scale) < 0.02,
+                  abs(previous.opacity - resumed.opacity) < 0.08 else { return false }
             guard let pulse = layer.animation(forKey: "panel.press") as? CAKeyframeAnimation,
                   let start = pulse.values?.first as? Float, abs(start - shown) < 0.04,
                   layer.animation(forKey: "panel.reveal") == nil else { return false }
@@ -54,9 +139,43 @@ enum PanelMotionRegression {
         }
         waitFrame(0.045)
         guard let dip = layer.presentation()?.opacity, dip < 0.75 * layer.opacity else { return false }
+        if PanelMotion.allowsLight {
+            let compressed = PanelDepth.pressState(button)
+            waitFrame(0.12)
+            let spring = PanelDepth.pressState(button)
+            waitFrame(0.09)
+            let settle = PanelDepth.pressState(button)
+            print("Press scale", compressed.scale, spring.scale, settle.scale)
+            guard compressed.scale < 0.96, spring.scale > 1.01, settle.scale < 1,
+                  settle.scale > compressed.scale, spring.opacity > 0.4 else { return false }
+        }
         waitFrame(PanelMotion.quick)
         print("Press minimum sample", dip, "restored", layer.presentation()?.opacity ?? -1)
-        return layer.presentation()?.opacity == layer.opacity
+        guard layer.presentation()?.opacity == layer.opacity, resting(button) else { return false }
+        PanelMotion.press(button)
+        button.isEnabled = false
+        defer { button.isEnabled = true }
+        PanelMotion.press(button)
+        return abs(button.alphaValue - 0.6) < 0.001 && resting(button)
+    }
+
+    private static func reverseAccount(in root: NSView) -> Bool {
+        guard PanelMotion.enabled, PanelPreview.emberSample else { return true }
+        func bar() -> EmberAccountBar? { descendants(root).compactMap { $0 as? EmberAccountBar }.first }
+        func switchTab(_ id: String, expected: [String]) -> Bool {
+            guard let target = descendants(root).first(where: { $0.identifier?.rawValue == id }) as? NSButton,
+                  let action = target.action, NSApp.sendAction(action, to: target.target, from: target) else { return false }
+            let rows = descendants(root).compactMap { $0 as? EmberReading }
+            return rows.map { $0.value.stringValue } == expected && rows.allSatisfy { !$0.meter.isTransitioning }
+        }
+        guard let original = bar()?.lensPosition, switchTab("quota-account-cli", expected: ["72%"]) else { return false }
+        waitFrame(0.074)
+        guard let shown = bar()?.lensPosition,
+              switchTab("quota-account-managed:preview-team", expected: ["86%", "64%"]),
+              let resumed = bar()?.lensPosition else { return false }
+        waitFrame(PanelMotion.travel + 0.06)
+        print("Account selection (pt)", original, "interrupted", shown, "resumed", resumed, "rest", bar()?.lensPosition ?? -1)
+        return shown > original + 1 && abs(shown - resumed) < 5 && bar()?.lensPosition == original
     }
 
     private static func reverseDetails(_ panel: UsagePanelController, button: () -> NSButton?) -> Bool {
@@ -118,6 +237,13 @@ enum PanelMotionRegression {
         }
         guard toggleTwice(), PanelMotion.$simplified.withValue(true, operation: toggleTwice) else { return false }
         guard PanelMotion.enabled else { return true }
+        if name == "重置卡" {
+            title()?.scrollToVisible(title()?.bounds ?? .zero)
+            guard fold(in: root, id: .resetCards, toggle: {
+                guard let button = title(), let action = button.action else { return false }
+                return NSApp.sendAction(action, to: button.target, from: button)
+            }) else { return false }
+        }
         var interrupted = false
         for delay in [0.02, 0.06, 0.03, PanelMotion.content + 0.04] {
             guard let button = title() else { return false }
@@ -181,6 +307,7 @@ enum PanelMotionRegression {
             guard width > 0, width < fill.bounds.width, chart.plot.isRunning,
                   chart.plot.fraction(0, of: 30) > chart.plot.fraction(29, of: 30) else { return fail("opening frame") }
         }
+        guard depth(in: root) else { return fail("card depth") }
         control.setHoveredForPreview(false)
         control.setHoveredForPreview(true)
         guard (control.layer?.animation(forKey: "panel.hover") != nil) == PanelMotion.enabled else {
@@ -190,9 +317,17 @@ enum PanelMotionRegression {
         guard capture("motion"), panel.showChartHoverForPreview(index: 24), !chart.plot.isRunning else {
             return fail("inspect while animating")
         }
+        if ember {
+            guard let mark = views(EmberLight.self).first, illumination(mark) else { return fail("contour") }
+        }
         guard pressDuringReveal(control) else { return fail("press continuity") }
         if ember {
-            guard EmberRegression.clickVisibleCenter(control, after: 0.035), let next = button(),
+            let selected = chart.selectedIndexForPreview
+            guard fold(in: root, id: .tokens, toggle: {
+                panel.toggleEmberDetails()
+                return views(DailyUsageChart.self).first === chart && chart.selectedIndexForPreview == selected
+            }) else { return fail("chart continuity") }
+            guard EmberRegression.clickVisibleCenter(button(), after: 0.035), let next = button(),
                   next.accessibilityLabel() == "收起明细", centered(next, details: true),
                   let icon = next.subviews.compactMap({ $0 as? PanelButtonLabel }).first?.icon,
                   (icon.layer?.animation(forKey: "panel.disclosure") != nil) == PanelMotion.enabled,
@@ -204,6 +339,7 @@ enum PanelMotionRegression {
             guard let back = button(), window.firstResponder === back, back.accessibilityLabel() == "查看明细",
                   centered(back, details: true) else { return fail("details keyboard") }
             guard reverseDetails(panel, button: button) else { return fail("details reversal") }
+            guard reverseAccount(in: root) else { return fail("account reversal") }
         }
         func period(_ index: Int) -> ToolPeriodButton? {
             views(ToolPeriodButton.self).first { $0.tag == index && $0.accessibilityLabel()?.hasPrefix("工具明细") == true }
@@ -223,12 +359,27 @@ enum PanelMotionRegression {
             else { return fail("rapid period selection") }
         }
         guard capture("period"), let closing = views(DailyUsageChart.self).first else { return false }
+        if PanelMotion.enabled {
+            guard let selected = period(0), let selector = selected.superview as? PanelPeriodSelector else { return false }
+            let end = selected.frame.midX
+            waitFrame(0.17)
+            let overshoot = selector.selectionFrame.midX - end
+            waitFrame(0.09)
+            let rebound = selector.selectionFrame.midX - end
+            waitFrame(0.12)
+            print("Period displacement (pt)", overshoot, rebound, selector.selectionFrame.midX - end)
+            guard overshoot < 0, rebound > 0, selector.selectionFrame.midX == end, !selector.isSliding else {
+                return fail("period damping")
+            }
+        }
         closing.scrollToVisible(closing.bounds)
         closing.clearSelectionForAccountChange()
         closing.introduce()
+        if let control = button() { PanelMotion.press(control) }
+        views(EmberLight.self).first?.illuminate()
         guard closing.plot.isRunning == PanelMotion.enabled else { return fail("chart restart") }
         panel.close()
-        guard !closing.plot.isRunning, !meter.isIntroducing else { return fail("close") }
+        guard !closing.plot.isRunning, !meter.isIntroducing, resting(root) else { return fail("close") }
         return PanelMotion.$simplified.withValue(true) {
             panel.show(anchoredTo: anchor)
             defer { panel.close() }
@@ -236,7 +387,7 @@ enum PanelMotionRegression {
                   views(DailyUsageChart.self).allSatisfy({ !$0.plot.isRunning }),
                   descendants(root).allSatisfy({ $0.layer?.animationKeys()?.contains(where: { $0.hasPrefix("panel.") }) != true })
             else { return fail("reduced motion") }
-            guard capture("reduced") else { return false }
+            guard resting(root), capture("reduced") else { return false }
             if ember {
                 let summary = panel.showingEmberSummary
                 guard EmberRegression.clickVisibleCenter(button(), after: 0.03), panel.showingEmberSummary != summary,
