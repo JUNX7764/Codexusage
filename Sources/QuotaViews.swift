@@ -392,8 +392,8 @@ final class QuotaWindowView: NSView {
     init(model: UsagePanelModel.Quota, accountStale: Bool = false, isCurrent: Bool = true) {
         let elapsed = model.resetPresentation?.phase == .elapsed
         let lastRemaining = model.remaining
-        let shownRemaining = elapsed ? nil : lastRemaining
-        let muted = accountStale || model.notices.contains { $0.level != .info }
+        let shownRemaining = model.displayableRemaining
+        let muted = accountStale || model.liveRemaining == nil
         progress = QuotaProgressView(model: model, remaining: shownRemaining, muted: muted)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false

@@ -30,10 +30,11 @@ struct UsagePanelModel: Equatable {
         var resetPresentation: QuotaOverview.ResetPresentation? = nil
         var allowance: String? = nil
         var kind: QuotaPace? = nil
+        var unavailable = false
 
         // 到期后不沿用上轮数值。有警告时仍能显示上次余量，但不做匀速比较。
         var displayableRemaining: Int? {
-            guard resetPresentation?.phase != .elapsed, let remaining, (0...100).contains(remaining) else { return nil }
+            guard !unavailable, resetPresentation?.phase != .elapsed, let remaining, (0...100).contains(remaining) else { return nil }
             return remaining
         }
 
@@ -47,7 +48,7 @@ struct UsagePanelModel: Equatable {
         }
 
         var markerFraction: Double? {
-            guard let pace, pace.isFinite, (0...1).contains(pace) else { return nil }
+            guard !unavailable, let pace, pace.isFinite, (0...1).contains(pace) else { return nil }
             return pace
         }
     }

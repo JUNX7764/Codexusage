@@ -361,13 +361,27 @@ final class TokenBucketRow: NSButton {
         return bounds.contains(convert(point, from: parent)) ? self : nil
     }
 
-    func verifyHoverForPreview() -> Bool {
+    func verifyHoverForPreview(expandedInEmber: Bool = false) -> Bool {
         updateTrackingAreas()
-        hovered = true; updateLayer()
-        let highlighted = layer?.backgroundColor?.alpha ?? 0
-        hovered = false; updateLayer()
-        let cleared = layer?.backgroundColor?.alpha ?? 0
-        return highlighted > cleared && !trackingAreas.isEmpty
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window?.windowNumber ?? 0, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)
+        }
+        guard let area = hoverTrackingArea, trackingAreas.contains(area),
+              let enter = event(.mouseEntered), let exit = event(.mouseExited) else { return false }
+        mouseEntered(with: enter)
+        updateLayer()
+        let highlighted = layer?.backgroundColor?.alpha
+        mouseExited(with: exit)
+        updateLayer()
+        guard let highlighted, abs(highlighted - 0.12) < 0.001,
+              let cleared = layer?.backgroundColor else { return false }
+        if !expandedInEmber { return cleared.alpha == 0 }
+        var matches = false
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            matches = cleared == EmberPalette.ink.withAlphaComponent(0.07).cgColor
+        }
+        return matches
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

@@ -219,7 +219,7 @@ final class EmberQuotaSection: NSView {
                 self.updateHint()
             }
         }
-        if let primary = readings.first {
+        if let primary = readings.first, !primary.quota.unavailable {
             let art = EmberLight(percent: primary.quota.liveRemaining)
             light = art
             addSubview(art, positioned: .below, relativeTo: root)
@@ -325,8 +325,16 @@ final class EmberQuotaSection: NSView {
             .draw(from: .zero, to: CGPoint(x: 0, y: tabs.isEmpty ? 22 : 44), options: [])
     }
 
-    func transition(from previous: EmberQuotaSection, switching: Bool, manual: Bool) {
-        guard PanelMotion.enabled, previous !== self, window != nil else { return }
+    func transition(from previous: EmberQuotaSection, switching: Bool, manual: Bool,
+                    boundaries: [String: QuotaTransition.Boundary]) {
+        if previous === self {
+            // 周期回调只改变 ID 时会复用原卡。停止上一轮仍在进行的补间，不重放重置高光。
+            for row in readings where boundaries[row.quota.title] != nil && row.meter.isTransitioning {
+                PanelMotion.stop(in: row.meter.layer)
+            }
+            return
+        }
+        guard PanelMotion.enabled, window != nil else { return }
         layoutSubtreeIfNeeded()
         if let old = previous.accountBar { accountBar?.slide(from: old, switching: switching) }
         if switching {
@@ -336,7 +344,8 @@ final class EmberQuotaSection: NSView {
         }
         for (index, row) in readings.enumerated() {
             guard let old = previous.readings.first(where: { $0.quota.title == row.quota.title }) else { continue }
-            switch QuotaTransition.resolve(from: old.quota, to: row.quota, sameAccount: true, manual: manual) {
+            switch QuotaTransition.resolve(from: old.quota, to: row.quota, sameAccount: true, manual: manual,
+                                           boundary: boundaries[row.quota.title]) {
             case .value:
                 row.meter.transition(from: old.meter)
                 PanelMotion.enter(row.value)

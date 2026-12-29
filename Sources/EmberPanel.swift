@@ -109,7 +109,7 @@ struct EmberAccountTab {
     private static func summary(_ account: Account) -> (text: String, ring: Int?) {
         if let status = account.statusText { return (status, nil) }
         // 只看窗口类型，不按数组下标或套餐猜测。旧值、缺失和真实的 0% 分开处理。
-        let live = account.quotas.filter { $0.notices.isEmpty && $0.displayableRemaining != nil }
+        let live = account.quotas.filter { $0.liveRemaining != nil }
         let five = live.first { $0.kind == .fiveHour }?.remaining
         let week = live.first { $0.kind == .sevenDay }?.remaining
         if five != nil || week != nil {

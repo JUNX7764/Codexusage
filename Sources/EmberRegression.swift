@@ -72,6 +72,16 @@ enum EmberRegression {
         window.notices = [.init(text: "说明", level: .info)]
         try check(window.liveRemaining == 0 && QuotaOverview.comparison(for: window)?.remaining == 0,
                   "informational notice hid a live reading")
+        var missing = window
+        missing.unavailable = true
+        try check(missing.displayableRemaining == nil && missing.liveRemaining == nil &&
+                  missing.markerFraction == nil && QuotaOverview.comparison(for: missing) == nil &&
+                  !PanelRefreshResult.comparable([missing], [window]) &&
+                  !PanelRefreshResult.comparable([window], [missing]), "missing window compared as a live reading")
+        var drift = window
+        drift.resetPresentation = QuotaOverview.resetPresentation(now + 610, now: now)
+        try check(PanelRefreshResult.comparable([window], [drift]) && transition(drift) == .replace,
+                  "deadline jitter and balance changes conflated")
         window.notices = [.init(text: "旧数据", level: .warning)]
         try check(window.liveRemaining == nil && window.displayableRemaining == 0 &&
                   QuotaOverview.comparison(for: window) == nil, "stale window scored")
@@ -119,6 +129,8 @@ enum EmberRegression {
         pair[0].quotas[0].remaining = 0
         pair[0].quotas[1].notices = [.init(text: "已过期", level: .warning)]
         pair[1].quotas[0].notices = [.init(text: "暂不可用", level: .info)]
+        pair[1].quotas[0].unavailable = true
+        pair[1].quotas[1].notices = [.init(text: "普通说明", level: .info)]
         pair[1].quotas[1].remaining = 100
         try check(EmberAccountTab.make(pair, plan: nil).map(\.subtitle) == ["5H 0% · 7D —", "5H 100% · 7D —"],
                   "zero and missing windows must differ")
@@ -257,6 +269,14 @@ enum EmberRegression {
         guard !message.isHidden, message.stringValue.contains("已固定"), chart.cancelComparison(), message.isHidden
         else { return fail("repeated detail comparison") }
         chart.clearSelectionForAccountChange()
+        guard let firstRow = views(TokenBucketRow.self).first, firstRow.verifyHoverForPreview() else {
+            return fail("ordinary bucket hover")
+        }
+        firstRow.performClick(nil)
+        let buckets = views(TokenBucketRow.self)
+        guard buckets.count == 3, buckets[0].verifyHoverForPreview(expandedInEmber: true),
+              buckets[1].verifyHoverForPreview() else { return fail("expanded bucket hover") }
+        buckets[0].performClick(nil)
         let local = panel.dailyReadingForPreview
         guard let expand = views(NSButton.self).first(where: { $0.accessibilityLabel() == "展开工具明细" }) else {
             return fail("tools disclosure")

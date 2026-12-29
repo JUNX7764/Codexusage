@@ -25,8 +25,11 @@ extension UsagePanelModel {
             return failures.count > 1 || (first.card == .quota && first.reasons.count > 1)
         }
 
+        var accountOnly: Bool {
+            card == .tokens && reasons.allSatisfy { $0.hasPrefix("账号用量 · ") }
+        }
         var title: String {
-            if card == .tokens && reasons.allSatisfy({ $0.hasPrefix("账号用量 · ") }) { return "账号用量" }
+            if accountOnly { return "账号用量" }
             return card == .tibo ? "Tibo" : card.title
         }
         var details: [String] { reasons }
@@ -132,23 +135,29 @@ struct PanelRefreshResult: Equatable {
         return Self(text: "\(subject)未更新 ›", changedWindow: nil, failures: items)
     }
 
+    // 回执按余额比较。允许同轮的时钟抖动，进度条补间仍要求截止时刻完全一致。
+    static func comparable(_ before: [UsagePanelModel.Quota], _ after: [UsagePanelModel.Quota]) -> Bool {
+        guard !before.isEmpty, before.count == after.count else { return false }
+        return zip(before, after).allSatisfy { old, new in
+            guard old.title == new.title, old.kind == new.kind,
+                  let a = old.liveRemaining, let b = new.liveRemaining,
+                  let prior = old.resetPresentation, let end = new.resetPresentation else { return false }
+            // 七天用量回落可能先于历史确认，不提前把回补当成本轮消费变化。
+            return !(new.kind == .sevenDay && b > a) &&
+                abs(end.resetAt.timeIntervalSince(prior.resetAt)) <= QuotaCyclePolicy().resetJitter
+        }
+    }
+
     static func comparing(_ before: [UsagePanelModel.Quota], _ after: UsagePanelModel) -> Self? {
         guard after.quotaErrorLine == nil, after.refreshFailures.isEmpty,
-              before.map(\.title) == after.quotas.map(\.title), !before.isEmpty,
-              before.allSatisfy({ $0.resetPresentation?.phase != .elapsed }),
-              after.quotas.allSatisfy({ $0.notices.isEmpty && $0.remaining != nil &&
-                  $0.resetPresentation?.phase != .elapsed }) else { return nil }
+              comparable(before, after.quotas) else { return nil }
         let changes = zip(before, after.quotas).compactMap { old, new -> Self? in
-            guard QuotaTransition.resolve(from: old, to: new, sameAccount: true, manual: true) == .value,
-                  let a = old.liveRemaining, let b = new.liveRemaining else { return nil }
+            guard let a = old.liveRemaining, let b = new.liveRemaining, a != b else { return nil }
             let title = new.title.replacingOccurrences(of: "窗口", with: "")
             return Self(text: "\(title) \(a)% → \(b)%", changedWindow: new.title)
         }
         if changes.count == 1 { return changes[0] }
-        let same = zip(before, after.quotas).allSatisfy {
-            QuotaTransition.resolve(from: $0, to: $1, sameAccount: true, manual: true) == .unchanged
-        }
-        return Self(text: same ? "额度无变化" : "额度已更新", changedWindow: nil)
+        return Self(text: changes.isEmpty ? "额度无变化" : "额度已更新", changedWindow: nil)
     }
 }
 
@@ -156,9 +165,16 @@ struct PanelRefreshResult: Equatable {
 enum QuotaTransition: Equatable {
     case replace, unchanged, value, renewed, expired, restored
 
+    enum Boundary { case uncertain, confirmed }
+
     static func resolve(from old: UsagePanelModel.Quota, to new: UsagePanelModel.Quota,
-                        sameAccount: Bool, manual: Bool) -> Self {
+                        sameAccount: Bool, manual: Bool, boundary: Boundary? = nil) -> Self {
         guard sameAccount, old.title == new.title, old.kind == new.kind else { return .replace }
+        if let boundary {
+            guard boundary == .confirmed, let current = new.liveRemaining,
+                  let previous = old.liveRemaining, current > previous else { return .replace }
+            return .renewed
+        }
         guard let end = new.resetPresentation, let prior = old.resetPresentation else {
             return new.liveRemaining == nil && old.liveRemaining != nil ? .expired : .replace
         }
@@ -171,6 +187,7 @@ enum QuotaTransition: Equatable {
                 current > previous && current == 100 ? .renewed : .replace
         }
         guard current != previous else { return .unchanged }
+        if new.kind == .sevenDay && current > previous { return .replace }
         return manual ? .value : .replace
     }
 }

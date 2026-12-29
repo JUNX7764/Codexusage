@@ -329,7 +329,7 @@ final class QuotaCycleChart: NSView {
         guard event.keyCode == 123 || event.keyCode == 124 else { super.keyDown(with: event); return }
         let records = state.browser.records
         guard !records.isEmpty else { return }
-        let index = records.firstIndex { $0.id == state.browser.selectedCycleID } ?? records.count - 1
+        let index = records.firstIndex { $0.id == state.current } ?? records.count - 1
         let target = max(0, min(records.count - 1, index + (event.keyCode == 123 ? -1 : 1)))
         let id = records[target].id
         if !state.browser.visible.contains(where: { $0.id == id }) {

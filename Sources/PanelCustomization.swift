@@ -376,8 +376,7 @@ final class PanelCardSettingsView: NSView {
         view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
-    private func rebuildRows() {
-        let before = design == .ember && window != nil ? PanelPositions(rows, in: rowsStack) : nil
+    private func rebuildRows(highlighting moved: PanelCardID? = nil) {
         cancelDragIfNeeded()
         finishButton.nextKeyView = nil
         resetButton.nextKeyView = nil
@@ -404,9 +403,14 @@ final class PanelCardSettingsView: NSView {
         }
         tagToID = displayedOrder.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
         refreshRowStates()
-        if let before {
-            window?.contentView?.layoutSubtreeIfNeeded()
-            before.apply(rows, in: rowsStack, limit: rowsStack.bounds.height)
+        // 行内控件必须始终画在命中位置。拖动和键盘排序只在目标行淡出高光。
+        if design == .ember, let moved, let row = rows[moved], PanelMotion.enabled {
+            row.wantsLayer = true
+            row.layer?.cornerRadius = 5
+            if let layer = row.layer {
+                PanelMotion.animate(layer, "backgroundColor", from: NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor,
+                                    to: NSColor.clear.cgColor, duration: PanelMotion.travel, key: "reorder")
+            }
         }
     }
 
@@ -504,7 +508,7 @@ final class PanelCardSettingsView: NSView {
         }
         guard let insertion, layout.move(drag.id, toInsertionIndex: insertion, design: design) else { return }
         layoutBeforeReset = nil
-        rebuildRows()
+        rebuildRows(highlighting: drag.id)
         if let checkbox = rows[drag.id]?.checkbox, checkbox.window?.makeFirstResponder(checkbox) == true {
             checkbox.scrollToVisible(checkbox.bounds)
         }
@@ -601,7 +605,38 @@ final class PanelCardSettingsView: NSView {
               send(.leftMouseDown, at: title), send(.leftMouseUp, at: title),
               layout.hidden == [.quota], commits == 3,
               send(.leftMouseDown, at: title), send(.leftMouseUp, at: title) else { return false }
-        return layout == .default && commits == 4
+        guard layout == .default, commits == 4 else { return false }
+        guard design == .ember else { return true }
+
+        // 从首行拖至末行，在动效期间用实际显示位置检查复选框和上下移按钮。
+        guard let last = rows[.cache] else { return false }
+        let bottom = position(last, fromTop: 0.75)
+        guard send(.leftMouseDown, at: handleAtTop), send(.leftMouseDragged, at: bottom),
+              send(.leftMouseUp, at: bottom), displayedOrder.last == .quota,
+              let destination = rows[.quota], let head = rows[.tokens],
+              window.firstResponder === destination.checkbox,
+              (destination.layer?.animation(forKey: "panel.reorder") != nil) == PanelMotion.enabled else { return false }
+        window.contentView?.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        let dropped = Date()
+        for delay in [0.040, 0.086, 0.150] {
+            RunLoop.main.run(until: dropped + delay)
+            for row in rows.values {
+                let target = row.layer?.position.y ?? 0
+                let delta = (row.layer?.presentation()?.position.y ?? target) - target
+                for button in [row.checkbox, row.up, row.down] where button.isEnabled {
+                    var point = position(button)
+                    point.y += rowsStack.isFlipped ? -delta : delta
+                    guard window.contentView?.hitTest(point) === button else {
+                        print("Settings visual hit mismatch", delay, row.id, point, delta)
+                        return false
+                    }
+                }
+            }
+        }
+        let back = position(head, fromTop: 0.25)
+        return send(.leftMouseDown, at: position(destination.handle)) && send(.leftMouseDragged, at: back) &&
+            send(.leftMouseUp, at: back) && layout == .default && commits == 6
     }
 
     @objc private func toggleVisible(_ sender: NSButton) {
@@ -624,7 +659,7 @@ final class PanelCardSettingsView: NSView {
         guard let id = id else { return }
         layout.move(id, direction: direction, design: design)
         layoutBeforeReset = nil
-        rebuildRows()
+        rebuildRows(highlighting: id)
         if let row = rows[id] {
             let sameDirection = direction == .up ? row.up : row.down
             let opposite = direction == .up ? row.down : row.up

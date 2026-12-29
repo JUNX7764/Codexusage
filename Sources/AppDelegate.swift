@@ -958,6 +958,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actual == reference
     }
 
+    private func verifyPartialQuotaForPreview() -> Bool {
+        guard visualPreview, let five = usage.fiveHour, let week = usage.sevenDay else { return false }
+        let saved = (usage, fiveHourLastOK, sevenDayLastOK)
+        defer {
+            (usage, fiveHourLastOK, sevenDayLastOK) = saved
+            manualRefreshInFlight = false
+            rebuildMenu()
+        }
+        applyQuota(Fetcher.parseUsage(["plan_type": "plus", "rate_limit": ["primary_window": [
+            "used_percent": 36, "limit_window_seconds": 604800, "reset_after_seconds": 226800
+        ]]], now: Date(), email: nil))
+        rebuildMenu()
+        // 真实合并保留上次成功的 86%，只有面板明确把缺窗当作不可用。
+        guard usage.fiveHourUnavailable, barLines().line1.remaining == 86,
+              panelController.verifyPartialReadingForPreview(missing: true) else { return false }
+        manualRefreshInFlight = true
+        rebuildMenu()
+        applyQuota(QuotaData(fiveHour: QuotaWindow(usedPercent: 32, reset: five.reset),
+                             sevenDay: week, planType: "plus"))
+        manualRefreshInFlight = false
+        rebuildMenu()
+        return panelController.verifyPartialReadingForPreview(missing: false)
+    }
+
     /// 悬停开合时序回归（--visual-preview-hover-test）：几何与指针位置全部注入固定值，
     /// 不依赖真实鼠标/屏幕。真实 tracking 事件（鼠标划过图标/面板）仍可能扰动，
     /// 测试须逐个运行、勿在菜单栏上移动鼠标。时序覆盖：驻留开 → 跨桥区保持 →
@@ -1438,6 +1462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 页脚和额度卡共用同一条错误提示。
         func quota(_ label: String, _ window: QuotaWindow?, last: Date?, stale: Bool,
                    error: String?, unavailable: Bool = false, kind: QuotaPace? = nil) -> (UsagePanelModel.Quota, String?) {
+            // 部分响应缺少窗口时，合并缓存仍供菜单栏使用，面板不沿用旧额度和截止时间。
+            let window = unavailable ? nil : window
             var resetText = "暂无数据"
             if let window = window {
                 resetText = QuotaOverview.resetText(window.reset, now: quotaNow)
@@ -1463,7 +1489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pace: kind?.fraction(reset: window?.reset, now: quotaNow, fresh: !stale && error == nil),
                 resetPresentation: QuotaOverview.resetPresentation(window?.reset, now: quotaNow,
                                                                   fresh: !stale && error == nil),
-                allowance: kind?.allowance(usedPercent: window?.usedPercent), kind: kind), errorLine)
+                allowance: kind?.allowance(usedPercent: window?.usedPercent), kind: kind,
+                unavailable: unavailable), errorLine)
         }
         var quotas: [UsagePanelModel.Quota] = []
         let primary: (UsagePanelModel.Quota, String?)
@@ -1951,6 +1978,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.rebuildMenu()
                     self.scheduleBackgroundSummaries(only: matchesCLI ? AccountSource.cli.summaryKey : managedKey)
                     return
+                }
+                // 新额度可能先于异步周期历史返回，面板从确认时起停止沿用上一轮的比较。
+                if result == .success {
+                    self.panelController.confirmQuotaReset(operation: operationHash, at: responseAt)
                 }
                 self.accountGeneration += 1 // Discard card/quota reads started before redemption finished.
                 let refreshGeneration = self.accountGeneration
@@ -2504,7 +2535,8 @@ extension AppDelegate {
         withAnchoredPreview { [weak self] in
             guard let self else { return }
             if arguments.contains("--visual-preview-ember-test") {
-                guard self.verifyEmberMenuBarForPreview(), self.panelController.verifyEmberForPreview() else {
+                guard self.verifyEmberMenuBarForPreview(), self.verifyPartialQuotaForPreview(),
+                      self.panelController.verifyEmberForPreview() else {
                     fputs("CodexUsage Ember panel: FAIL\n", stderr)
                     exit(1)
                 }
