@@ -61,6 +61,34 @@ case "slidingGapRecovery":
     reducer.ingest(sample(50000, 3, 654800), into: &state)
     reducer.ingest(sample(50010, 2, 654800), into: &state)
     check(state.closed.count == 1 && state.current?.lastObservedUsedPercent == 4, "falling second sample cannot confirm")
+case "unchangedPositiveSliding":
+    reducer.ingest(sample(0, 40, 100000), into: &state)
+    reducer.ingest(sample(120, 40, 101000), into: &state)
+    check(state.pendingTransition?.reason == .anomaly, "first deadline jump is unconfirmed")
+    for step in 2...10 {
+        let at = Double(step * 120)
+        reducer.ingest(sample(at, 40, 101000 + at - 120), into: &state)
+    }
+    reducer.ingest(sample(1230, 60, 102080), into: &state)
+    check(state.closed.isEmpty && state.current?.lastObservedUsedPercent == 60 && state.pendingTransition == nil,
+          "matching non-zero sliding heartbeats must not freeze the window or cause phantom gaps")
+case "legacySliding":
+    // e8232b6 的 reducer + store 真实生成的假数据。两次跨夜滑动后，第一次归零稳定一笔才涨，
+    // 第二次直接涨。旧版只保存了 25、0、4、6、2、3，没有第二个 0。
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("legacy-sliding-v3.json")
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let key = String(repeating: "a", count: 64)
+    let dir = root.appendingPathComponent(key)
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: file, to: dir.appendingPathComponent("history-v1.json"))
+        let store = QuotaCycleStore(root: root) { _, _ in fatalError("read only") }
+        let s = try store.load(accountKey: key)
+        let all = s.closed + [s.current!]
+        check(all.map { $0.evidence.map(\.usedPercent) } == [[25], [0, 4, 6], [2, 3]],
+              "repair both stored zero and missing zero without inventing evidence")
+        check(s.closed.map(\.end) == [.gap, .gap], "do not claim the reason for either drop")
+    } catch { check(false, "legacy fixture: \(error)") }
 case "slowConfirmation":
     func slow(_ value: QuotaObservation) -> QuotaObservation {
         var adjusted = value
@@ -142,7 +170,9 @@ case "storeRecovery":
                      [sample(2000, 0, 606800), sample(2200, 3, 606800, plan: "pro")],
                      [sample(2000, 0, 606800), sample(2200, 3, 604800)],
                      [sample(100, 0, 604960), sample(300, 5, 604960)],
-                     [sample(2000, 24, 606800), sample(2300, 25, 606800)]] {
+                     [sample(2000, 24, 606800), sample(2300, 25, 606800)],
+                     [sample(2000, 0, 604921), sample(2300, 2, 604801)],
+                     [sample(2000, 4, 606800), sample(2300, 3, 606800)]] {
             let before = collapsed([sample(0, 25)] + tail)
             try store.save(before, accountKey: key)
             let after = try store.load(accountKey: key)

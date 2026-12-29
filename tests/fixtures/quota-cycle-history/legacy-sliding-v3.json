@@ -1,0 +1,68 @@
+{
+  "anomalies": [],
+  "closed": [],
+  "current": {
+    "evidence": [
+      {
+        "observedAt": 821692800,
+        "planType": "plus",
+        "requestStartedAt": 821692799,
+        "resetAt": 822297600,
+        "usedPercent": 25
+      },
+      {
+        "observedAt": 821732820,
+        "planType": "plus",
+        "requestStartedAt": 821732819,
+        "resetAt": 822337610,
+        "usedPercent": 0
+      },
+      {
+        "observedAt": 821733100,
+        "planType": "plus",
+        "requestStartedAt": 821733099,
+        "resetAt": 822337610,
+        "usedPercent": 4
+      },
+      {
+        "observedAt": 821733210,
+        "planType": "plus",
+        "requestStartedAt": 821733209,
+        "resetAt": 822337610,
+        "usedPercent": 6
+      },
+      {
+        "observedAt": 821772830,
+        "planType": "plus",
+        "requestStartedAt": 821772829,
+        "resetAt": 822377610,
+        "usedPercent": 2
+      },
+      {
+        "observedAt": 821773300,
+        "planType": "plus",
+        "requestStartedAt": 821773299,
+        "resetAt": 822377610,
+        "usedPercent": 3
+      }
+    ],
+    "expectedResetAt": 822377610,
+    "firstObservedAt": 821692800,
+    "id": "CA6CE078-519C-45B3-995B-6FCF35A4E503",
+    "incomplete": true,
+    "inferredStartAt": 821692800,
+    "lastObservedAt": 821773300,
+    "lastObservedUsedPercent": 3,
+    "startKind": "inferred"
+  },
+  "lastRequestStartedAt": 821773299,
+  "previous": {
+    "observedAt": 821773300,
+    "planType": "plus",
+    "requestStartedAt": 821773299,
+    "resetAt": 822377610,
+    "usedPercent": 3
+  },
+  "redemptions": [],
+  "schemaVersion": 3
+}

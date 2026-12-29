@@ -99,7 +99,7 @@ final class QuotaCycleStore: Sendable {
         var start = 0
         for i in samples.indices.dropFirst() {
             let old = samples[i - 1], first = samples[i]
-            guard first.usedPercent == 0, old.usedPercent >= policy.meaningfulDrop,
+            guard old.usedPercent - first.usedPercent >= policy.meaningfulDrop,
                   first.observedAt.timeIntervalSince(old.observedAt) > policy.maximumContinuousGap,
                   first.resetAt.timeIntervalSince(old.resetAt) > policy.resetJitter,
                   first.planType == old.planType, first.observedAt < first.resetAt else { continue }
@@ -115,6 +115,9 @@ final class QuotaCycleStore: Sendable {
                     anchor = next
                     continue
                 }
+                // 旧版可能只把 0% 写进内存。缺失零点时，第二笔也须低于旧值，排除单次修正。
+                guard next.resetAt.timeIntervalSince(old.resetAt) > policy.resetJitter,
+                      first.usedPercent == 0 || next.usedPercent < old.usedPercent else { break }
                 if next.usedPercent > 0 && next.observedAt.timeIntervalSince(anchor.observedAt) >= policy.confirmationMinDelay {
                     confirmed = true
                     break

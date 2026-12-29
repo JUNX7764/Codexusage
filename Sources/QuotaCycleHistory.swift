@@ -137,8 +137,8 @@ struct QuotaCycleReducer {
         let samePlan = current.evidence.last?.planType == sample.planType
         let idle = current.lastObservedUsedPercent == 0 && sample.usedPercent == 0
         if sliding && samePlan && current.lastObservedUsedPercent == sample.usedPercent &&
-            (state.pendingTransition == nil || (idle && (state.pendingTransition?.reason == .anomaly ||
-                                                        state.pendingTransition?.reason == .gap))) {
+            (state.pendingTransition == nil || state.pendingTransition?.reason == .anomaly ||
+             (idle && state.pendingTransition?.reason == .gap)) {
             current.expectedResetAt = sample.resetAt
             current.lastObservedAt = sample.observedAt
             current.lastObservedUsedPercent = sample.usedPercent

@@ -99,3 +99,9 @@ class QuotaCycleHistoryTest(unittest.TestCase):
 
     def test_background_partitions(self):
         self.run_case('backgroundPartitions')
+
+    def test_unchanged_positive_sliding(self):
+        self.run_case('unchangedPositiveSliding')
+
+    def test_legacy_sliding(self):
+        self.run_case('legacySliding')
