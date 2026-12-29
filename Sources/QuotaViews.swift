@@ -114,7 +114,7 @@ final class PanelHeaderView: NSView {
         account.capturesContentClicks = true
         row.addArrangedSubview(account)
         if let target = settingsTarget, let action = settingsAction {
-            // ⚙ 设置按钮：PanelActionButton 直连 target/action（不经 performAction/menuItem），hover 有 8% 灰底
+            // ⚙ 设置按钮：PanelActionButton 直连 target/action（不经 performAction/menuItem），hover 有灰色衬底
             let gear = PanelActionButton(frame: .zero)
             gear.style = .plain
             gear.target = target
@@ -169,6 +169,7 @@ final class QuotaProgressView: NSView {
     private let muted: Bool
     private let track = CALayer()
     private let fill = CAGradientLayer()
+    private let sheen = CAGradientLayer()
     private let gap = CALayer()
     private let marker = CALayer()
     private let dots: [(base: CALayer, overlay: CALayer?)]
@@ -206,6 +207,12 @@ final class QuotaProgressView: NSView {
         fill.anchorPoint = CGPoint(x: 0, y: 0.5)
         fill.startPoint = CGPoint(x: 0, y: 0.5)
         fill.endPoint = CGPoint(x: 1, y: 0.5)
+        fill.masksToBounds = true
+        sheen.colors = [0.0, ember ? 0.94 : 0.55, 0.0].map { NSColor.white.withAlphaComponent($0).cgColor }
+        sheen.startPoint = CGPoint(x: 0, y: 0.25)
+        sheen.endPoint = CGPoint(x: 1, y: 0.75)
+        sheen.opacity = 0
+        fill.addSublayer(sheen)
         track.addSublayer(fill)
         dots.forEach { track.addSublayer($0.base) }
         layer?.addSublayer(track)
@@ -252,7 +259,8 @@ final class QuotaProgressView: NSView {
         guard next != showsComparison else { return }
         showsComparison = next
         needsLayout = true
-        if ember, window != nil {
+        if window != nil {
+            if next && isIntroducing { PanelMotion.stop(in: layer) }
             layoutSubtreeIfNeeded()
             if next && !gap.isHidden {
                 PanelMotion.animate(gap, "transform.scale.x", from: 0.04, to: 1,
@@ -312,6 +320,8 @@ final class QuotaProgressView: NSView {
         track.frame = backingAlignedRect(CGRect(x: 0, y: barY, width: bounds.width,
             height: height), options: .alignAllEdgesNearest)
         fill.frame = CGRect(x: 0, y: 0, width: track.bounds.width * value, height: track.bounds.height)
+        sheen.bounds = CGRect(x: 0, y: 0, width: min(82, fill.bounds.width * 0.7), height: track.bounds.height)
+        sheen.position = CGPoint(x: fill.bounds.width, y: fill.bounds.midY)
         marker.isHidden = comparison == nil || bounds.width <= 0
         gap.isHidden = true
         if let comparison, bounds.width > 0 {
@@ -336,24 +346,51 @@ final class QuotaProgressView: NSView {
     var isTransitioning: Bool { fill.animation(forKey: "panel.balance") != nil }
     var isFlashing: Bool { fill.animation(forKey: "panel.reset") != nil }
 
+    var isIntroducing: Bool { fill.animation(forKey: "panel.unveil") != nil }
+
+    func introduce(delay: Double) {
+        guard PanelMotion.enabled, !muted, !showsComparison, !visibleRect.isEmpty, !isTransitioning else { return }
+        layoutSubtreeIfNeeded()
+        guard fill.bounds.width > 0 else { return }
+        animateFill(from: 0, key: "unveil", delay: delay)
+        shine(delay: delay)
+    }
+
+    private func shine(delay: Double = 0) {
+        guard !PanelMotion.contrast, !PanelMotion.opaque, fill.bounds.width > 8 else { return }
+        let edge = sheen.bounds.width / 2
+        PanelMotion.animate(sheen, "position.x", from: -edge, to: fill.bounds.width + edge,
+                            duration: PanelMotion.glow, key: "sweep", delay: delay)
+        PanelMotion.animate(sheen, "opacity", from: 1, to: 0, duration: PanelMotion.glow,
+                            key: "shine", delay: delay)
+    }
+
     func flash() {
+        guard !muted else { return }
         PanelMotion.animate(fill, "opacity", from: 0.52, to: 1, duration: PanelMotion.glow, key: "reset")
+        shine()
     }
 
     func transition(from previous: QuotaProgressView) {
-        guard ember, !muted, !previous.muted, previous.style == style, PanelMotion.enabled else { return }
+        guard !muted, !previous.muted, previous.style == style, PanelMotion.enabled else { return }
         layoutSubtreeIfNeeded()
-        let start = previous.fill.presentation()?.bounds.width ?? previous.fill.bounds.width
+        let start = previous.isIntroducing ? previous.fill.bounds.width :
+            previous.fill.presentation()?.bounds.width ?? previous.fill.bounds.width
         guard track.bounds.width > 0, abs(start - fill.bounds.width) > 0.1 else { return }
+        animateFill(from: start, key: "balance", delay: 0)
+        shine()
+    }
+
+    private func animateFill(from start: CGFloat, key: String, delay: Double) {
         PanelMotion.animate(fill, "bounds.size.width", from: start, to: fill.bounds.width,
-                            duration: PanelMotion.travel, key: "balance")
+                            duration: PanelMotion.travel, key: key, delay: delay)
         // 跨过分段点时，深色遮片随填充边缘一起变宽或变窄。
         for dot in dots {
             guard let overlay = dot.overlay else { continue }
             let width = max(0, min(dotDiameter, start - dot.base.frame.minX))
             guard width != overlay.bounds.width else { continue }
             PanelMotion.animate(overlay, "bounds.size.width", from: width, to: overlay.bounds.width,
-                                duration: PanelMotion.travel, key: "dot")
+                                duration: PanelMotion.travel, key: "dot", delay: delay)
         }
     }
 
@@ -452,6 +489,7 @@ final class QuotaWindowView: NSView {
                     guard let reset else { return }
                     reset.stringValue = active ? detail : normalText
                     reset.textColor = active ? detailColor : normalColor
+                    PanelMotion.reveal(reset, duration: PanelMotion.quick, from: 0.54)
                     reset.font = active ? .monospacedDigitSystemFont(ofSize: 11, weight: .medium) : normalFont
                 }
             }
@@ -503,7 +541,13 @@ final class QuotaAccountButton: NSButton {
     }
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseDown(with event: NSEvent) {
+        PanelMotion.press(self)
+        super.mouseDown(with: event)
+    }
     override func updateLayer() {
+        let previous = layer?.backgroundColor
+        defer { PanelMotion.background(layer, from: previous) }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let tint = isCurrentAccount ? PanelAccent.codex.color : NSColor.labelColor
             let alpha = isCurrentAccount ? (hovered ? 0.16 : 0.10) : (hovered ? 0.08 : 0)
@@ -672,11 +716,9 @@ final class ResetCardSectionView: PanelCardView {
         } else {
             let toggle = PanelDisclosureButton(title: title, target: target, action: toggleAction)
             toggle.isBordered = false
-            toggle.font = .systemFont(ofSize: 12, weight: .semibold)
-            toggle.contentTintColor = .labelColor
-            toggle.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
-            toggle.imagePosition = .imageRight
+            let label = PanelButtonLabel(in: toggle, title: title, font: .systemFont(ofSize: 12, weight: .semibold),
+                                         color: .labelColor, symbol: expanded ? "chevron.down" : "chevron.right", size: 10)
+            toggle.widthAnchor.constraint(equalToConstant: ceil(label.groupWidth) + 6).isActive = true
             toggle.heightAnchor.constraint(equalToConstant: 24).isActive = true
             toggle.setAccessibilityLabel("\(expanded ? "收起" : "展开")重置卡明细，\(model.rows.count) 张")
             toggle.setAccessibilityExpanded(expanded)

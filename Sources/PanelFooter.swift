@@ -98,16 +98,14 @@ final class PanelFooterView: NSView {
             more.layer?.cornerRadius = 9
             more.style = .emberDetails
             more.pointingHandCursor = true
-            more.attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: EmberPalette.ink
-            ])
-            more.image = NSImage(systemSymbolName: summary ? "chevron.down" : "chevron.up", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
-            more.imagePosition = .imageTrailing
-            more.alignment = .center
-            more.contentTintColor = EmberPalette.ink
+            more.translatesAutoresizingMaskIntoConstraints = false
+            more.capturesContentClicks = true
+            more.setButtonType(.momentaryChange)
+            (more.cell as? NSButtonCell)?.highlightsBy = []
+            _ = PanelButtonLabel(in: more, title: title, font: .systemFont(ofSize: 12.5, weight: .semibold),
+                                 color: EmberPalette.ink, symbol: summary ? "chevron.down" : "chevron.up",
+                                 size: 10, gap: 6)
             more.identifier = .init("CodexRole.footer.details")
-            more.setAccessibilityLabel(title)
             more.setAccessibilityExpanded(!summary)
             more.target = target
             more.action = #selector(UsagePanelController.toggleEmberDetails)
@@ -200,22 +198,42 @@ final class PanelFooterView: NSView {
                 guard let refresh, refresh.window?.isVisible == true, !refresh.isEnabled,
                       !compact || PanelMotion.enabled else { return }
                 refresh.appearanceChangeHandler = nil
-                if compact { refresh.image = nil }
-                refresh.attributedTitle = NSAttributedString(string: compact ? "" : "    刷新中…", attributes: [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.labelColor
-                ])
-                let indicator = NSProgressIndicator()
-                indicator.style = .spinning
-                indicator.controlSize = .small
-                indicator.translatesAutoresizingMaskIntoConstraints = false
-                refresh.addSubview(indicator)
+                // 禁用的 NSButtonCell 会再次淡化文字。用独立状态行保证提示可读，
+                // 禁用、快捷键和辅助功能语义仍归原按钮，整组宽度由实际内容决定。
+                refresh.image = nil
+                refresh.title = ""
+                refresh.alphaValue = 1
+                refresh.capturesContentClicks = true
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 5
+                row.translatesAutoresizingMaskIntoConstraints = false
+                refresh.addSubview(row)
                 NSLayoutConstraint.activate([
-                    indicator.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
-                    indicator.leadingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: 8),
-                    indicator.widthAnchor.constraint(equalToConstant: 12),
-                    indicator.heightAnchor.constraint(equalToConstant: 12)
+                    row.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+                    row.centerXAnchor.constraint(equalTo: refresh.centerXAnchor)
                 ])
-                if PanelMotion.enabled { indicator.startAnimation(nil) }
+                if PanelMotion.enabled {
+                    let indicator = NSProgressIndicator()
+                    indicator.style = .spinning
+                    indicator.controlSize = .small
+                    indicator.setAccessibilityElement(false)
+                    row.addArrangedSubview(indicator)
+                    NSLayoutConstraint.activate([
+                        indicator.widthAnchor.constraint(equalToConstant: 12),
+                        indicator.heightAnchor.constraint(equalToConstant: 12)
+                    ])
+                    indicator.startAnimation(nil)
+                }
+                if !compact {
+                    let status = NSTextField(labelWithString: "刷新中…")
+                    status.identifier = .init("CodexRole.footer.refreshStatus")
+                    status.font = .systemFont(ofSize: 12, weight: .medium)
+                    status.textColor = .labelColor
+                    status.setAccessibilityElement(false)
+                    row.addArrangedSubview(status)
+                }
             }
         }
         meta.addArrangedSubview(refresh)

@@ -3,10 +3,14 @@ import AppKit
 /// 动画只改变显示层，命中、焦点和辅助功能始终读取本次布局的最终值。
 @MainActor
 enum PanelMotion {
-    static let quick = 0.125
-    static let content = 0.185
-    static let travel = 0.245
-    static let glow = 0.48
+    // 只调整可见过渡。业务时钟、悬停驻留和刷新提示的触发点不经过这里。
+    static let speed = 0.75
+    static let quick = 0.125 / speed
+    static let content = 0.185 / speed
+    static let travel = 0.245 / speed
+    static let glow = 0.48 / speed
+    static let step = 0.032 / speed
+
     // 仅供隔离回归收紧显示策略，不修改系统设置，也不允许覆盖用户已开启的辅助功能。
     @TaskLocal static var simplified = false
     static var enabled: Bool { !simplified && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -14,45 +18,88 @@ enum PanelMotion {
     static var opaque: Bool { simplified || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
 
     static func animate(_ layer: CALayer, _ path: String, from: Any, to: Any, duration: Double,
-                        key: String, additive: Bool = false) {
+                        key: String, additive: Bool = false, delay: Double = 0) {
         let name = "panel." + key
         guard enabled else { layer.removeAnimation(forKey: name); return }
+        // 同一控件的瞬时反馈与悬停共用底色，反向操作从当前呈现值接续。
+        if path == "backgroundColor" {
+            for prior in layer.animationKeys() ?? [] where prior.hasPrefix("panel.") && prior != name {
+                if (layer.animation(forKey: prior) as? CAPropertyAnimation)?.keyPath == path {
+                    layer.removeAnimation(forKey: prior)
+                }
+            }
+        }
         let animation = CABasicAnimation(keyPath: path)
         animation.fromValue = from
         animation.toValue = to
         animation.isAdditive = additive
         animation.duration = duration
-        animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.21, 0.77, 0.24, 1)
+        if delay > 0 {
+            animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+            animation.fillMode = .backwards
+        }
+        animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.55, 0.27, 1)
         layer.add(animation, forKey: name)
     }
 
-    static func reveal(_ view: NSView, duration: Double = content, from: Float = 0.32) {
-        guard enabled, view.window != nil else { return }
+    static func reveal(_ view: NSView, duration: Double = content, from: Float = 0.32, delay: Double = 0) {
+        guard enabled, !contrast, view.window != nil else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
-        let start = layer.animation(forKey: "panel.reveal") == nil ? from : layer.presentation()?.opacity ?? from
-        animate(layer, "opacity", from: start, to: layer.opacity, duration: duration, key: "reveal")
+        let running = layer.animation(forKey: "panel.reveal") != nil
+        let start = running ? layer.presentation()?.opacity ?? from : from
+        animate(layer, "opacity", from: start, to: layer.opacity, duration: duration,
+                key: "reveal", delay: running ? 0 : delay)
     }
 
-    private static func move(_ view: NSView, down: CGFloat, duration: Double = travel) {
-        guard enabled, view.window != nil, abs(down) >= 0.5 else { return }
-        view.wantsLayer = true
-        guard let layer = view.layer else { return }
+    /// 同一屏只分几拍。首帧已有可读内容，所有控件立即接收操作。
+    static func cascade(_ views: [NSView], ember: Bool) {
+        guard enabled else { return }
+        var index = 0
+        for view in views where !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty {
+            reveal(view, duration: travel, from: ember ? 0.20 : 0.34, delay: Double(min(index, 4)) * step)
+            index += 1
+        }
+    }
+
+    static func enter(_ view: NSView, down: CGFloat = 5, delay: Double = 0) {
+        reveal(view, duration: content, delay: delay)
+        // 只有独立读数或说明可位移。标题、列表、图表和可交互的整行原地显现。
+        guard enabled, !contrast, let label = view as? NSTextField, !label.isSelectable, view.window != nil,
+              !view.visibleRect.isEmpty, let layer = view.layer else { return }
         let offset = view.superview?.isFlipped == true ? down : -down
-        animate(layer, "position.y", from: offset, to: 0, duration: duration, key: "move", additive: true)
+        animate(layer, "position.y", from: offset, to: 0, duration: content,
+                key: "move", additive: true, delay: delay)
     }
 
-    static func enter(_ view: NSView, down: CGFloat = -4) {
-        move(view, down: down, duration: content)
-        reveal(view)
+    /// AppKit 管理视图的 anchorPoint，不可直接旋转以左下角为锚的图层。
+    static func rotate(_ icon: NSView, expanding: Bool, halfTurn: Bool = false) {
+        guard enabled, icon.window != nil else { return }
+        icon.wantsLayer = true
+        guard let layer = icon.layer else { return }
+        let x = (0.5 - layer.anchorPoint.x) * layer.bounds.width
+        let y = (0.5 - layer.anchorPoint.y) * layer.bounds.height
+        let angle = (expanding ? 1 : -1) * (halfTurn ? CGFloat.pi : .pi / 2)
+        let rotation = CAKeyframeAnimation(keyPath: "transform")
+        rotation.values = (0...8).map { index in
+            var value = CATransform3DMakeTranslation(x, y, 0)
+            value = CATransform3DRotate(value, angle * (1 - CGFloat(index) / 8), 0, 0, 1)
+            return NSValue(caTransform3D: CATransform3DTranslate(value, -x, -y, 0))
+        }
+        rotation.duration = halfTurn ? travel : content
+        rotation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(rotation, forKey: "panel.disclosure")
     }
 
-    static func rotate(_ button: NSButton, expanding: Bool) {
-        guard enabled, button.window != nil else { return }
-        button.wantsLayer = true
-        guard let layer = button.layer else { return }
-        animate(layer, "transform.rotation.z", from: expanding ? Double.pi / 2 : -Double.pi / 2,
-                to: 0, duration: content, key: "disclosure")
+    static func highlight(_ view: NSView, color: NSColor, key: String, duration: Double = travel) {
+        guard enabled, !contrast, view.window != nil else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        view.displayIfNeeded()
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            animate(layer, "backgroundColor", from: color.cgColor,
+                    to: layer.backgroundColor ?? NSColor.clear.cgColor, duration: duration, key: key)
+        }
     }
 
     static func background(_ layer: CALayer?, from color: CGColor?) {
@@ -62,10 +109,12 @@ enum PanelMotion {
     }
 
     static func press(_ view: NSView) {
-        guard enabled, view.window != nil else { return }
+        guard enabled, !contrast, view.window != nil else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
-        animate(layer, "transform.scale", from: 0.96, to: 1, duration: quick, key: "press")
+        layer.removeAnimation(forKey: "panel.reveal")
+        animate(layer, "opacity", from: 0.54 * layer.opacity, to: layer.opacity,
+                duration: quick, key: "press")
     }
 
     static func stop(in layer: CALayer?) {
@@ -91,19 +140,20 @@ struct PanelPositions<Key: Hashable> {
         positions = PanelMotion.enabled ? views.mapValues { Self.top($0, in: container) } : [:]
     }
 
-    // AppKit 立即按新布局命中。卡片和交互行在最终位置淡入，只有纯展示内容可以移动。
-    func apply(_ views: [Key: NSView], in container: NSView, decorative: (NSView) -> Bool = { _ in false }) {
+    // AppKit 立即按新布局命中。卡片和交互行在最终位置分批出现。
+    func apply(_ views: [Key: NSView], in container: NSView) {
         guard !positions.isEmpty, PanelMotion.enabled else { return }
+        var inserted: [NSView] = []
         for (key, view) in views where !view.visibleRect.isEmpty {
             if let previous = positions[key] {
                 guard abs(previous - Self.top(view, in: container)) >= 0.5 else { continue }
                 PanelMotion.reveal(view, duration: PanelMotion.quick, from: 0.72)
-            } else if decorative(view) {
-                PanelMotion.enter(view)
             } else {
-                PanelMotion.reveal(view)
+                inserted.append(view)
             }
         }
+        let ordered = inserted.sorted { Self.top($0, in: container) < Self.top($1, in: container) }
+        PanelMotion.cascade(ordered, ember: false)
     }
 }
 
@@ -114,6 +164,7 @@ final class PanelCursor {
 
     func follow(in host: NSView, frame: CGRect?, color: NSColor, animated: Bool) {
         guard let frame, !frame.isEmpty else {
+            marker.removeAnimation(forKey: "panel.cursor")
             marker.removeFromSuperlayer()
             return
         }
@@ -136,4 +187,56 @@ final class PanelCursor {
                                 duration: PanelMotion.quick, key: "cursor")
         }
     }
+}
+
+/// 只重绘正在入场的图表，坐标轴、读数和命中始终用真实值。开始查看即停在终值。
+@MainActor
+final class PanelPlotMotion {
+    private weak var host: NSView?
+    private var timer: Timer?
+    private var startTime: CFTimeInterval = 0
+    private var duration: Double = 0
+    private var progress = 1.0
+    var isRunning: Bool { timer != nil }
+
+    func start(in view: NSView, ember: Bool) {
+        finish()
+        guard PanelMotion.enabled, view.window?.isVisible == true,
+              !view.visibleRect.isEmpty, !view.isHiddenOrHasHiddenAncestor else { return }
+        host = view
+        startTime = CACurrentMediaTime()
+        duration = ember ? PanelMotion.glow : PanelMotion.travel + 2 * PanelMotion.step
+        progress = 0
+        view.needsDisplay = true
+        let clock = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.tick() }
+        }
+        timer = clock
+        RunLoop.main.add(clock, forMode: .common)
+    }
+
+    func finish() {
+        timer?.invalidate()
+        timer = nil
+        progress = 1
+        host?.needsDisplay = true
+        host = nil
+    }
+
+    private func tick() {
+        progress = (CACurrentMediaTime() - startTime) / duration
+        guard progress < 1, PanelMotion.enabled, let host, host.window?.isVisible == true,
+              !host.visibleRect.isEmpty, !host.isHiddenOrHasHiddenAncestor else { finish(); return }
+        host.needsDisplay = true
+    }
+
+    func fraction(_ index: Int, of count: Int) -> CGFloat {
+        guard progress < 1 else { return 1 }
+        let shift = Double(index) / Double(max(1, count - 1)) * 0.36
+        let t = min(1, max(0, (progress - shift) / 0.64))
+        return 1 - 0.84 * (1 - t) * (1 - t) * (1 - t)
+    }
+
+    isolated deinit { timer?.invalidate() }
 }

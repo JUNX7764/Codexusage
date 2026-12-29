@@ -188,7 +188,7 @@ final class PanelActionButton: NSButton {
     let material = PanelUI.material
     enum Style {
         case plain, prominent, subtleAccent, darkHeader
-        /// 版本胶囊专用：常驻 6% 灰底、hover 12%（与 .plain 的 0/8% 区分，暗示可点击）。
+        /// 版本胶囊专用：常驻 6% 灰底、hover 16%（与 .plain 的 0/11% 区分，暗示可点击）。
         case pillNeutral, emberDetails
     }
 
@@ -199,6 +199,13 @@ final class PanelActionButton: NSButton {
     /// 指向光标开关（版本胶囊用）：cursor rect 只能在 resetCursorRects() 里注册。
     var pointingHandCursor = false
     var capturesContentClicks = false
+    override var acceptsFirstResponder: Bool { style == .emberDetails ? isEnabled : super.acceptsFirstResponder }
+    override func keyDown(with event: NSEvent) {
+        if style == .emberDetails, isEnabled, [36, 49].contains(event.keyCode),
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            if !event.isARepeat { performClick(nil) }
+        } else { super.keyDown(with: event) }
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
         return capturesContentClicks && hit != nil ? self : hit
@@ -223,21 +230,21 @@ final class PanelActionButton: NSButton {
                 let color = PanelAccent.codex.color
                 layer?.backgroundColor = color.withAlphaComponent(isEnabled ? (activeHover ? 0.78 : 1) : 0.45).cgColor
             case .darkHeader:
-                layer?.backgroundColor = NSColor.white.withAlphaComponent(activeHover ? 0.1 : 0).cgColor
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(activeHover ? 0.16 : 0).cgColor
             case .plain:
                 layer?.backgroundColor = (activeHover
-                    ? NSColor.labelColor.withAlphaComponent(0.08)
+                    ? NSColor.labelColor.withAlphaComponent(0.11)
                     : NSColor.clear).cgColor
             case .subtleAccent where material.usesGlass:
                 material.styleAccentButton(self, highlighted: activeHover)
             case .subtleAccent:
-                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
+                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.32 : 0.18) : 0.10).cgColor
             case .emberDetails:
-                layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(activeHover ? 0.14 : 0.075).cgColor
+                layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(activeHover ? 0.18 : 0.075).cgColor
                 layer?.borderWidth = material.increasedContrast ? 1 : 0
                 layer?.borderColor = EmberPalette.ink.cgColor
             case .pillNeutral:
-                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (activeHover ? 0.12 : 0.06) : 0.03).cgColor
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (activeHover ? 0.16 : 0.06) : 0.03).cgColor
             }
         }
         if window != nil { PanelMotion.background(layer, from: previous) }
@@ -409,7 +416,7 @@ class PanelCardView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             guard sectionRule == nil else { return }
             layer?.backgroundColor = material.usesGlass ? NSColor.clear.cgColor : PanelSurface.fill.cgColor
-            let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let contrast = PanelMotion.contrast
             layer?.borderColor = NSColor.labelColor.withAlphaComponent(contrast ? 0.34 : 0.085).cgColor
         }
     }

@@ -400,6 +400,8 @@ final class EmberAccountBar: NSView {
                                 duration: PanelMotion.travel, key: "choice")
         }
         if switching {
+            PanelMotion.animate(rim, "transform.scale.x", from: 0.12, to: 1,
+                                duration: PanelMotion.glow, key: "rim")
             if let selectedRing { PanelMotion.press(selectedRing) }
             if let selectedContent { PanelMotion.enter(selectedContent, down: 2) }
         }

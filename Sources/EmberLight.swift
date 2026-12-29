@@ -49,16 +49,21 @@ final class EmberLight: NSView {
     }
 
     func illuminate() {
-        guard PanelMotion.enabled, !PanelMotion.contrast, let percent, percent > 0 else { return }
-        for (target, peak) in [(bloom, 0.75), (reflection, 1.0)] {
+        guard PanelMotion.enabled, !PanelMotion.contrast, !PanelMotion.opaque, let percent, percent > 0 else { return }
+        // 标记、环境光和底部反光分开驱动。图形轻抬，光晕从核心向外散开。
+        PanelMotion.animate(mark, "position.y", from: 9, to: 0, duration: PanelMotion.travel,
+                            key: "rise", additive: true)
+        PanelMotion.animate(mark, "transform.scale", from: 0.86, to: 1, duration: PanelMotion.travel, key: "focus")
+        PanelMotion.animate(bloom, "transform.scale", from: 0.46, to: 1.26, duration: PanelMotion.glow, key: "expand")
+        for (target, peak) in [(bloom, 0.95), (reflection, 1.0)] {
             let pulse = CAKeyframeAnimation(keyPath: "opacity")
             pulse.values = [0, peak * sqrt(Double(percent) / 100), 0]
-            pulse.keyTimes = [0, 0.39, 1]
+            pulse.keyTimes = [0, target === bloom ? 0.36 : 0.51, 1]
             pulse.duration = PanelMotion.glow
             pulse.calculationMode = .cubic
             target.add(pulse, forKey: "panel.light")
         }
-        PanelMotion.animate(reflection, "transform.scale.x", from: 0.3, to: 1.2, duration: PanelMotion.glow, key: "shine")
+        PanelMotion.animate(reflection, "transform.scale.x", from: 0.12, to: 1.65, duration: PanelMotion.glow, key: "shine")
     }
 
     func fadeOut(from previous: EmberLight) {

@@ -54,7 +54,9 @@ app=./CodexUsage.app/Contents/MacOS/CodexUsage
 
 暖光额度条的尺寸由 `ExplorerQuotaBarMetrics` 统一定义。左右各留 21pt，首行高 7pt，其余行高 6pt，端部为半圆。只有 7 天额度时，该行仍是 7pt 主条。圆点直径 3.2pt，匀速参考线含 1pt 描边共 4×16pt，悬停差值线高 2pt。经典版额度条仍高 8pt。`--self-test` 检查低余额、零值、满额、刻度避让与差值线，`--visual-preview-ember-test` 校验概览、明细与单窗口实际布局。
 
-暖光面板用 `PanelMotion` 统一控制 125ms 按钮反馈、185ms 内容过渡、245ms 位置变化和 480ms 的一次性暖光。正式菜单栏沿用原绘制路径。动画只作用于显示层，布局和辅助功能读取最终值。关闭时移除动效并作废延迟回调。跨账号、不同截止时刻和失效数据不在新旧额度间插值，正常后台刷新不提示数值变化。局部开合只重建目标分区，视口内展开时按需露出前几行。
+经典与暖光共用 `PanelMotion`，速度为原来的 0.75 倍。按钮反馈约 167ms、内容过渡约 247ms、选中底色和额度条约 327ms、一次性暖光 640ms。悬停驻留、刷新等待和回执保留时间独立计算。正式菜单栏沿用原绘制路径。卡片和按钮在最终位置响应操作，数值标签、选中底色和图形独立过渡。日图和周期图分列生长，鼠标或键盘查看时立即显示终值，离屏或关闭时停止绘制。跨账号、不同截止时刻和失效数据不在新旧额度间插值，正常后台刷新不提示数值变化。局部开合只重建目标分区，视口内展开时按需露出前几行。
+
+`--visual-preview-motion-test` 检查底栏按钮实际位图、左右边缘点击、暖光明细空格键与焦点、入场中间值、快速切换周期、关闭和减少动态效果。分别搭配 `--visual-preview-normal` 和 `--visual-preview-ember-sample`。可追加 `--visual-preview-content --visual-preview-scenes=已有目录` 记录假数据图表过渡、周期切换和简化状态。内容视图缓存能看到日图重绘，Core Animation 的中间值以日志中的合成图层读数为准。
 
 在项目根目录执行以下命令。两个目标都需要 macOS 26 或更新的 SDK，应用最低部署版本仍为 macOS 13。
 
@@ -72,6 +74,8 @@ open ./CodexUsage-Ember.app
 ```bash
 app=./CodexUsage.app/Contents/MacOS/CodexUsage
 "$app" --visual-preview-ember-test --visual-preview-narrow --visual-preview-dark
+"$app" --visual-preview-normal --visual-preview-motion-test
+"$app" --visual-preview-ember-sample --visual-preview-motion-test --visual-preview-narrow --visual-preview-dark
 "$app" --visual-preview-ember-test --visual-preview-scan-error  # 本机扫描过期和失败共用一个图标，恢复后消失
 "$app" --visual-preview-ember-test --visual-preview-scan-error --visual-preview-empty-failure  # 同时注入外部工具读取失败
 "$app" --visual-preview-ember-sample --visual-preview-hide-cards=quota,tokens --visual-preview-daily-collapsed

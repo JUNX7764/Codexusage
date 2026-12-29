@@ -376,6 +376,11 @@ final class PanelCardSettingsView: NSView {
         view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
+    func introduce() {
+        PanelMotion.cascade(rowsStack.arrangedSubviews, ember: design == .ember)
+        PanelMotion.reveal(finishButton)
+    }
+
     private func rebuildRows(highlighting moved: PanelCardID? = nil) {
         cancelDragIfNeeded()
         finishButton.nextKeyView = nil
@@ -404,11 +409,12 @@ final class PanelCardSettingsView: NSView {
         tagToID = displayedOrder.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
         refreshRowStates()
         // 行内控件必须始终画在命中位置。拖动和键盘排序只在目标行淡出高光。
-        if design == .ember, let moved, let row = rows[moved], PanelMotion.enabled {
+        if let moved, let row = rows[moved], PanelMotion.enabled {
             row.wantsLayer = true
             row.layer?.cornerRadius = 5
             if let layer = row.layer {
-                PanelMotion.animate(layer, "backgroundColor", from: NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor,
+                let tint = design == .ember ? PanelVisuals.rgb(0xD37633) : NSColor.controlAccentColor
+                PanelMotion.animate(layer, "backgroundColor", from: tint.withAlphaComponent(0.25).cgColor,
                                     to: NSColor.clear.cgColor, duration: PanelMotion.travel, key: "reorder")
             }
         }
@@ -606,14 +612,13 @@ final class PanelCardSettingsView: NSView {
               layout.hidden == [.quota], commits == 3,
               send(.leftMouseDown, at: title), send(.leftMouseUp, at: title) else { return false }
         guard layout == .default, commits == 4 else { return false }
-        guard design == .ember else { return true }
 
         // 从首行拖至末行，在动效期间用实际显示位置检查复选框和上下移按钮。
         guard let last = rows[.cache] else { return false }
         let bottom = position(last, fromTop: 0.75)
         guard send(.leftMouseDown, at: handleAtTop), send(.leftMouseDragged, at: bottom),
               send(.leftMouseUp, at: bottom), displayedOrder.last == .quota,
-              let destination = rows[.quota], let head = rows[.tokens],
+              let destination = rows[.quota], let head = rows[topGroup[0]],
               window.firstResponder === destination.checkbox,
               (destination.layer?.animation(forKey: "panel.reorder") != nil) == PanelMotion.enabled else { return false }
         window.contentView?.layoutSubtreeIfNeeded()
@@ -642,7 +647,7 @@ final class PanelCardSettingsView: NSView {
     @objc private func toggleVisible(_ sender: NSButton) {
         guard let id = tagToID[sender.tag] else { return }
         layout.setVisible(sender.state == .on, for: id)
-        if design == .ember, let row = rows[id] {
+        if let row = rows[id] {
             PanelMotion.reveal(row.titleLabel, duration: PanelMotion.quick)
             PanelMotion.press(sender)
         }
@@ -679,6 +684,7 @@ final class PanelCardSettingsView: NSView {
             layout = .default
         }
         rebuildRows()
+        introduce()
         onChange?(layout)
     }
 

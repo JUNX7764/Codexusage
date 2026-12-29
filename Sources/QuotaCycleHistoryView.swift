@@ -161,13 +161,13 @@ final class QuotaCycleHistoryView: NSView {
         state.hover = nil; state.browser.earlier()
         if let id = state.browser.visible.last?.id { state.browser.select(id) }
         refresh()
-        if ember { PanelMotion.enter(chart) }
+        chart.introduce()
     }
     @objc private func showNewer() {
         state.hover = nil; state.browser.newer()
         if let id = state.browser.visible.last?.id { state.browser.select(id) }
         refresh()
-        if ember { PanelMotion.enter(chart) }
+        chart.introduce()
     }
     @objc private func showMore() { state.browser.loadEarlier(); refresh() }
     // 展示用 formatter 按线程与格式缓存（Fmt 同款约定）：悬停与面板重建每轮调用十几次
@@ -241,16 +241,21 @@ final class QuotaCycleChart: NSView {
     private var now: Date
     var changed: (() -> Void)?
     private let cursor = PanelCursor()
+    let plot = PanelPlotMotion()
+    func introduce() {
+        guard !state.browser.visible.isEmpty, state.baseline == nil else { return }
+        plot.start(in: self, ember: ember)
+    }
     private let ember = PanelUI.ember
 
     func positionCursor(animated: Bool) {
-        guard ember else { return }
         let visible = state.browser.visible
         let width = max(1, (bounds.width - 22) / 6)
         let frame = visible.firstIndex { $0.id == state.current }.map {
             CGRect(x: 22 + CGFloat($0 + 6 - visible.count) * width, y: 0, width: width, height: 64)
         }
-        cursor.follow(in: self, frame: frame, color: EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 0.20 : 0.10),
+        let accent = ember ? EmberPalette.ink : PanelAccent.codex.color
+        cursor.follow(in: self, frame: frame, color: accent.withAlphaComponent(PanelMotion.contrast ? 0.20 : 0.10),
                       animated: animated)
     }
 
@@ -262,6 +267,7 @@ final class QuotaCycleChart: NSView {
     }
 
     private func select(_ id: UUID) {
+        plot.finish()
         state.browser.select(id)
         if ember { state.baseline = state.baseline == id ? nil : id }
         state.hover = nil
@@ -293,7 +299,11 @@ final class QuotaCycleChart: NSView {
         self.now = now
         needsDisplay = true
     }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); window?.acceptsMouseMovedEvents = true }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { plot.finish() }
+        window?.acceptsMouseMovedEvents = true
+    }
     override func updateTrackingAreas() {
         super.updateTrackingAreas(); trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect], owner: self))
@@ -310,6 +320,7 @@ final class QuotaCycleChart: NSView {
     override func mouseMoved(with event: NSEvent) {
         let id = cycle(at: event)?.id
         guard state.hover != id else { return }
+        plot.finish()
         state.hover = id
         changed?()
     }
@@ -327,6 +338,7 @@ final class QuotaCycleChart: NSView {
         }
         if event.keyCode == 53, cancelComparison() { return }
         guard event.keyCode == 123 || event.keyCode == 124 else { super.keyDown(with: event); return }
+        plot.finish()
         let records = state.browser.records
         guard !records.isEmpty else { return }
         let index = records.firstIndex { $0.id == state.current } ?? records.count - 1
@@ -363,13 +375,9 @@ final class QuotaCycleChart: NSView {
         for (i, cycle) in visible.enumerated() {
             let x = 22 + CGFloat(i + 6 - visible.count) * width
             let base = ember && cycle.id == state.baseline
-            if !ember && cycle.id == state.current {
-                PanelAccent.codex.color.withAlphaComponent(0.09).setFill()
-                NSBezierPath(roundedRect: NSRect(x: x, y: 0, width: width, height: 64), xRadius: 4, yRadius: 4).fill()
-            }
             // 单根额度槽：居中 12pt 灰槽，绿色按该轮自身上限归一化的已用比例从底部填充；0% 不画绿色。
             let geometry = PanelVisuals.capacityTrack(in: NSRect(x: x, y: 2, width: width, height: 58),
-                usedPercent: cycle.lastObservedUsedPercent)
+                usedPercent: cycle.lastObservedUsedPercent * plot.fraction(i, of: visible.count))
             let trackPath = NSBezierPath(roundedRect: geometry.track, xRadius: 2, yRadius: 2)
             NSColor.secondaryLabelColor.withAlphaComponent(0.25).setFill()
             trackPath.fill()

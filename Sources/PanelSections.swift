@@ -20,7 +20,6 @@ final class PanelHeadingRow: NSStackView {
     var ember = false
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        guard ember else { return }
         if let hoverArea { removeTrackingArea(hoverArea) }
         let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self)
         addTrackingArea(area)
@@ -29,12 +28,12 @@ final class PanelHeadingRow: NSStackView {
     override func mouseEntered(with event: NSEvent) { highlightRow(true) }
     override func mouseExited(with event: NSEvent) { highlightRow(false) }
     private func highlightRow(_ active: Bool) {
-        guard ember else { return }
         wantsLayer = true
         layer?.cornerRadius = 6
         let old = layer?.backgroundColor ?? NSColor.clear.cgColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(active ? 0.09 : 0).cgColor
+            let accent = ember ? EmberPalette.ink : PanelAccent.codex.color
+            layer?.backgroundColor = accent.withAlphaComponent(active ? (ember ? 0.12 : 0.09) : 0).cgColor
         }
         PanelMotion.background(layer, from: old)
     }
@@ -138,7 +137,7 @@ final class PanelPeriodSelector: NSStackView {
     var isSliding: Bool { selection.animation(forKey: "panel.period") != nil }
 
     func slide(from frame: CGRect) {
-        guard ember, frame.width > 0, selection.frame.width > 0, frame != selection.frame else { return }
+        guard frame.width > 0, selection.frame.width > 0, frame != selection.frame else { return }
         PanelMotion.animate(selection, "position.x", from: frame.midX, to: selection.position.x,
                             duration: PanelMotion.travel, key: "period")
         PanelMotion.animate(selection, "bounds.size.width", from: frame.width, to: selection.bounds.width,
@@ -147,7 +146,7 @@ final class PanelPeriodSelector: NSStackView {
 
     override func layout() {
         super.layout()
-        guard ember, let button = arrangedSubviews.compactMap({ $0 as? ToolPeriodButton }).first(where: \.selectedPeriod) else { return }
+        guard let button = arrangedSubviews.compactMap({ $0 as? ToolPeriodButton }).first(where: \.selectedPeriod) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         selection.frame = button.frame
@@ -164,21 +163,18 @@ final class PanelPeriodSelector: NSStackView {
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
-        if ember {
-            selection.cornerRadius = 5
-            selection.borderWidth = PanelMotion.contrast ? 1 : 0.5
-            layer?.addSublayer(selection)
-        }
+        selection.cornerRadius = 5
+        selection.borderWidth = PanelMotion.contrast ? 1 : 0.5
+        layer?.addSublayer(selection)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if ember {
-                selection.backgroundColor = PanelSurface.fill.cgColor
-                selection.borderColor = EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 1 : 0.20).cgColor
-                layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(0.09).cgColor
-            } else { layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor }
+            let tint = ember ? EmberPalette.ink : NSColor.labelColor
+            selection.backgroundColor = PanelSurface.fill.cgColor
+            selection.borderColor = tint.withAlphaComponent(PanelMotion.contrast ? 1 : (ember ? 0.24 : 0.12)).cgColor
+            layer?.backgroundColor = tint.withAlphaComponent(ember ? 0.09 : 0.06).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -211,14 +207,11 @@ final class ToolPeriodButton: NSButton {
     }
     override func updateLayer() {
         let previous = layer?.backgroundColor
-        defer { if ember { PanelMotion.background(layer, from: previous) } }
+        defer { PanelMotion.background(layer, from: previous) }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if selectedPeriod && !ember {
-                layer?.backgroundColor = PanelSurface.fill.cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
-            } else if hovered {
-                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+            if hovered {
+                let tint = ember ? EmberPalette.ink : PanelAccent.codex.color
+                layer?.backgroundColor = tint.withAlphaComponent(0.12).cgColor
             } else {
                 layer?.backgroundColor = NSColor.clear.cgColor
             }
@@ -235,6 +228,10 @@ final class ToolPeriodButton: NSButton {
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         hoverTrackingArea = area
+    }
+    override func mouseDown(with event: NSEvent) {
+        if isEnabled { PanelMotion.press(self) }
+        super.mouseDown(with: event)
     }
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
@@ -352,6 +349,10 @@ final class TokenBucketRow: NSButton {
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         hoverTrackingArea = area
+    }
+    override func mouseDown(with event: NSEvent) {
+        if isEnabled { PanelMotion.press(self) }
+        super.mouseDown(with: event)
     }
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }

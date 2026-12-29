@@ -181,7 +181,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                                                NSWorkspace.accessibilityDisplayOptionsDidChangeNotification) { [weak self] in
             guard let self else { return }
             if !PanelMotion.enabled {
-                PanelMotion.stop(in: self.contentController.view.layer)
+                self.stopMotion()
                 self.finishPendingClose()
             }
             self.applyBackgroundStyle(refreshAccessibility: true)
@@ -297,7 +297,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return QuotaCardSectionView(quotas: model.quotas, accounts: model.quotaAccounts,
             expanded: quotaAccountsExpanded, onSelect: select, onToggle: { [weak self] in
                 self?.quotaAccountsExpanded.toggle()
-                self?.refreshPanelLayout()
+                self?.refreshPanelLayout(animating: .quota)
             })
     }
 
@@ -377,23 +377,36 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return true
     }
 
-    private func emphasizeRefreshChange() {
-        guard let name = refreshReceipt?.changedWindow, let model, let card = renderedCards[.quota],
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        // 多账号会有同名周期。只高亮当前账号的读数，避免错误指向第一行。
-        let windows = descendants(card).compactMap { $0 as? QuotaWindowView }
-        let current = model.quotaAccounts.first(where: \.isCurrent)?.source.encoded ?? "live"
-        let window: NSView? = windows.first {
-            $0.progress.identifier?.rawValue == "quotaProgress-\(current)-\(name)"
+    /// 经典版只在当前账号、同一窗口的有效读数之间补间。跨轮与数据失效沿用暖光的判定。
+    private func transitionClassicQuota(from oldCard: NSView, previous: UsagePanelModel, next: UsagePanelModel,
+                                        manual: Bool, boundaries: [String: QuotaTransition.Boundary]) {
+        guard PanelMotion.enabled, let card = renderedCards[.quota] else { return }
+        let source = next.quotaAccounts.first(where: \.isCurrent)?.source.encoded ?? "live"
+        let prior = descendants(oldCard).compactMap { $0 as? QuotaWindowView }
+        let rows = descendants(card).compactMap { $0 as? QuotaWindowView }
+        for value in next.quotas {
+            let id = "quotaProgress-\(source)-\(value.title)"
+            guard let row = rows.first(where: { $0.progress.identifier?.rawValue == id }),
+                  let old = prior.first(where: { $0.progress.identifier?.rawValue == id }),
+                  let before = previous.quotas.first(where: { $0.title == value.title }) else { continue }
+            let boundary = boundaries[value.title]
+            if old === row {
+                if boundary != nil && row.progress.isTransitioning { PanelMotion.stop(in: row.progress.layer) }
+                continue
+            }
+            switch QuotaTransition.resolve(from: before, to: value, sameAccount: true, manual: manual, boundary: boundary) {
+            case .value: row.progress.transition(from: old.progress)
+            case .renewed: row.progress.flash()
+            case .unchanged where old.progress.isTransitioning: row.progress.transition(from: old.progress); continue
+            default: continue
+            }
+            if let label = descendants(row).first(where: { $0.identifier?.rawValue == "quotaRemaining-\(value.title)" }) {
+                PanelMotion.enter(label)
+                label.layer?.cornerRadius = 4
+                PanelMotion.highlight(label, color: PanelAccent.codex.color.withAlphaComponent(0.22),
+                                      key: "refresh", duration: 0.8 / PanelMotion.speed)
+            }
         }
-        guard let window, let label = descendants(window).first(where: { $0.identifier?.rawValue == "quotaRemaining-\(name)" }) else { return }
-        label.wantsLayer = true
-        let highlight = CABasicAnimation(keyPath: "backgroundColor")
-        highlight.fromValue = PanelAccent.codex.color.withAlphaComponent(0.18).cgColor
-        highlight.toValue = NSColor.clear.cgColor
-        highlight.duration = 0.8
-        label.layer?.cornerRadius = 4
-        label.layer?.add(highlight, forKey: "panel.refresh")
     }
 
     private func presentation(_ raw: UsagePanelModel) -> UsagePanelModel {
@@ -432,7 +445,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         if isOpen {
             // 后台刷新保留原来的卡片和焦点，仅在布局变化时重新定位。
-            let oldHero = renderedCards[.quota] as? EmberQuotaSection
+            let oldQuota = renderedCards[.quota]
             let before = switching && usesEmber ? PanelPositions(renderedCards, in: scrollView.contentView) : nil
             let previousPosition = readingPosition()
             CATransaction.begin()
@@ -445,9 +458,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
             CATransaction.commit()
             if !stable { refreshPanelLayout() }
-            if let oldHero, let hero = renderedCards[.quota] as? EmberQuotaSection {
+            if let oldHero = oldQuota as? EmberQuotaSection, let hero = renderedCards[.quota] as? EmberQuotaSection {
                 hero.transition(from: oldHero, switching: switching, manual: model.refreshInFlight || finished,
                                 boundaries: boundaries)
+            } else if !usesEmber, !switching, let previous, let oldQuota,
+                      finished || model.refreshInFlight || previous.quotas != model.quotas || !boundaries.isEmpty {
+                transitionClassicQuota(from: oldQuota, previous: previous, next: model,
+                                       manual: model.refreshInFlight || finished, boundaries: boundaries)
             }
             if switching {
                 revealNextAccount = false
@@ -456,14 +473,28 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                     before?.apply(renderedCards, in: scrollView.contentView)
                 }
                 var changedCards: [PanelCardID] = [.resetCards, .quotaHistory]
-                if !usesEmber { changedCards.append(.quota) }
-                if showingAccountTrend { changedCards.append(.tokens) }
+                if !usesEmber {
+                    changedCards.append(.quota)
+                    PanelMotion.reveal(headerContainer)
+                    introduceQuota()
+                }
+                activeCycles?.introduce()
+                if showingAccountTrend {
+                    activeDailyChart?.introduce()
+                    changedCards.append(.tokens)
+                }
                 for id in changedCards {
                     if let changed = renderedCards[id] { PanelMotion.reveal(changed) }
                 }
             }
+            if finished || (previous?.refreshInFlight == false && model.refreshInFlight),
+               let button = descendants(footerContainer).first(where: { $0.identifier == PanelActionButton.refreshID }) {
+                let tint = refreshReceipt?.failures.isEmpty == false ? EmberPalette.error :
+                    (finished ? EmberPalette.success : PanelAccent.codex.color)
+                PanelMotion.highlight(button, color: tint.withAlphaComponent(0.34), key: "feedback", duration: PanelMotion.glow)
+                if finished { PanelMotion.press(button) }
+            }
             if finished {
-                if !usesEmber { emphasizeRefreshChange() }
                 if let status = descendants(footerContainer).first(where: { $0.identifier?.rawValue == "CodexRole.footer.updatedAt" }) {
                     PanelMotion.enter(status, down: 2)
                     NSAccessibility.post(element: status, notification: .valueChanged)
@@ -932,6 +963,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         refreshPanelLayout()
         restore(savedPosition)
         contentController.view.window?.recalculateKeyViewLoop()
+        introducePanel()
     }
 
     @objc func toggleEmberDetails() {
@@ -945,11 +977,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         restore(emberDetails ? previousDetailPosition : nil)
         before.apply(renderedCards, in: scrollView.contentView)
         if let card = renderedCards[.tokens] {
-            if !hadChart, let chart = activeDailyChart { PanelMotion.enter(chart) }
-            if let table = descendants(card).first(where: { $0 is TokenSectionView }) { PanelMotion.reveal(table) }
+            if !hadChart { activeDailyChart?.introduce() }
+            if let table = descendants(card).first(where: { $0 is TokenSectionView }) {
+                PanelMotion.cascade((table.subviews.first as? NSStackView)?.arrangedSubviews ?? [table], ember: true)
+            }
         }
         if let button = descendants(footerContainer).first(where: { $0.identifier?.rawValue == "CodexRole.footer.details" }) {
-            PanelMotion.press(button)
+            PanelMotion.highlight(button, color: EmberPalette.ink.withAlphaComponent(0.24), key: "details")
+            if let label = button.subviews.compactMap({ $0 as? PanelButtonLabel }).first {
+                PanelMotion.rotate(label.icon, expanding: emberDetails, halfTurn: true)
+            }
+        }
+        if !emberDetails, let hero = renderedCards[.quota] as? EmberQuotaSection {
+            PanelMotion.reveal(hero.explanation)
+            hero.light?.illuminate()
         }
     }
 
@@ -1101,7 +1142,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         showingCardSettings = true
         refreshPanelLayout()
         guard let editor = cardSettingsEditor else { return }
-        if usesEmber { PanelMotion.enter(editor, down: -7) }
+        editor.introduce()
         editor.focusInitialControlIfNeeded()
         // NSMenu 结束跟踪会恢复原焦点。下一轮只补齐落在编辑器之外的焦点。
         DispatchQueue.main.async { [weak self, weak editor] in
@@ -1116,9 +1157,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         cardSettingsWidthConstraint?.isActive = false
         cardSettingsWidthConstraint = nil
         refreshPanelLayout()
-        if usesEmber, let first = stack.arrangedSubviews.first(where: { !$0.visibleRect.isEmpty }) {
-            PanelMotion.enter(first, down: 3)
-        }
+        PanelMotion.cascade(stack.arrangedSubviews, ember: usesEmber)
     }
 
     /// 空态（全部卡片隐藏）仍提供明确的恢复入口，不留无法解释的空白。
@@ -1231,27 +1270,22 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         button.pointingHandCursor = true
         button.wantsLayer = true
         button.layer?.cornerRadius = 5
-        button.imagePosition = usesEmber ? .imageTrailing : .imageLeading
+        button.capturesContentClicks = true
         let symbol = usesEmber ? "chevron.up.chevron.down" : (showingAccountTrend ? "chevron.left" : "person.crop.circle")
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
         let accountTitle = panelWidth <= 320 ? "账号 · 近 30 天" : "当前账号 · 近 30 天"
         let text = usesEmber ? (showingAccountTrend ? accountTitle : "本机 · 近 30 天") :
             (showingAccountTrend ? "返回本机" : "账号趋势")
         let color = usesEmber ? PanelUI.foreground(.secondaryLabelColor) : NSColor.secondaryLabelColor
-        button.contentTintColor = color
-        button.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: color
-        ])
+        let group = PanelButtonLabel(in: button, title: text, font: .systemFont(ofSize: 11, weight: .medium),
+                                     color: color, symbol: symbol, size: 11, weight: .regular, leading: !usesEmber)
         button.setAccessibilityLabel(showingAccountTrend ? "返回本机用量" : "查看当前账号用量趋势")
         if !usesEmber {
             button.toolTip = showingAccountTrend ? "返回这台 Mac 上所有账号和工具的用量" : "单独查看当前账号的官方用量与今日估算"
         } else {
             button.setAccessibilityValue(text)
-            button.alignment = .right
         }
         button.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        let width = usesEmber ? ceil(button.attributedTitle.size().width) + 24 : 76
+        let width = usesEmber ? ceil(group.groupWidth) + 8 : 76
         button.widthAnchor.constraint(equalToConstant: width).isActive = true
         return button
     }
@@ -1381,6 +1415,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         dailyChart.onReadingChange = { [weak readingValue, weak readingDate, weak comparison, weak comparisonMessage] day, value, difference in
             let parts = value.components(separatedBy: "（")
+            if let readingValue, readingValue.stringValue != parts[0], !readingValue.stringValue.isEmpty {
+                PanelMotion.reveal(readingValue, duration: PanelMotion.quick, from: 0.68)
+            }
             readingValue?.stringValue = parts[0]
             readingValue?.textColor = (day?.entry ?? .missing) == .missing ? .secondaryLabelColor : PanelAccent.codex.color
             let qualifier = parts.count > 1 ? parts[1].replacingOccurrences(of: "）", with: "") : ""
@@ -1494,7 +1531,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if updateConfirmation == nil && returnPosition == nil { returnPosition = readingPosition() }
         updateConfirmation = (tag, notes)
         refreshPanelLayout()
-        if usesEmber, let notes = stack.arrangedSubviews.first { PanelMotion.enter(notes) }
+        if let notes = stack.arrangedSubviews.first { PanelMotion.enter(notes) }
     }
 
     private func makeUpdateConfirmation(tag: String, notes: String) -> NSView {
@@ -1595,7 +1632,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let pageY = showingCardSettings || updateConfirmation != nil ? scrollView.contentView.bounds.minY : nil
         let notesOrigin = updateNotesScroll?.contentView.bounds.origin
         refreshPanelLayout()
-        if usesEmber && !refreshAccessibility && !PanelMotion.opaque {
+        if !refreshAccessibility && !PanelMotion.opaque {
             PanelMotion.reveal(effective == .solid ? solid : materialVeil)
         }
         if let pageY { scroll(to: pageY) }
@@ -1648,10 +1685,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         hoverController?.cancelPending()
         cancelPendingClose()
         pinnedFromHover = true
-        if usesEmber {
-            let bar = (renderedCards[.quota] as? EmberQuotaSection)?.accountBar
-            PanelMotion.reveal(bar ?? headerContainer, duration: PanelMotion.quick, from: 0.62)
-        }
+        let bar = (renderedCards[.quota] as? EmberQuotaSection)?.accountBar
+        PanelMotion.reveal(bar ?? headerContainer, duration: PanelMotion.quick, from: 0.62)
         if showingEmberSummary { emberDetails = false }
         presentedByHover = false
     }
@@ -1723,6 +1758,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         scroll(to: 0)
         let control = descendants(stack).first { $0.identifier?.rawValue == "failureDetails" }
         if usesEmber, visible, let row = control?.superview { row.scrollToVisible(row.bounds) }
+        if let group = control?.superview as? NSStackView { PanelMotion.cascade(group.arrangedSubviews, ember: usesEmber) }
         control?.window?.makeFirstResponder(control)
     }
 
@@ -1750,8 +1786,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func refreshPanelLayout(animating id: PanelCardID? = nil, sourceChanged: Bool = false, bucket: Int? = nil) {
         let visibleHeight = id.flatMap { renderedCards[$0] }.flatMap { $0.visibleRect.isEmpty ? nil : $0.bounds.height }
-        let before = id != nil && usesEmber ? PanelPositions(renderedCards, in: scrollView.contentView) : nil
-        let bucketPositions = id == .tokens && usesEmber ? renderedCards[.tokens].map {
+        let before = id != nil ? PanelPositions(renderedCards, in: scrollView.contentView) : nil
+        let bucketPositions = bucket != nil ? renderedCards[.tokens].map {
             PanelPositions(tokenRows(), in: $0)
         } : nil
         let period = id.flatMap { renderedCards[$0] }.flatMap {
@@ -1762,7 +1798,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if secondaryPage && returnPosition == nil { returnPosition = reading }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let id, usesEmber, showingEmberContent, let renderedModel, visibleCardIDs.contains(id),
+        if let id, !secondaryPage, let renderedModel, visibleCardIDs.contains(id),
            renderedFailureSummary == needsFailureSummary, replaceSection(id, model: renderedModel) {
             stack.needsLayout = true
         } else {
@@ -1778,31 +1814,46 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
         }
         CATransaction.commit()
-        if let id, let card = renderedCards[id] as? PanelCardView, isOpen {
-            if usesEmber {
-                if let visibleHeight, !sourceChanged, card.bounds.height > visibleHeight + 1 {
-                    revealExpansion(in: card, bucket: bucket)
-                }
-                before?.apply(renderedCards, in: scrollView.contentView)
-                if id == .tokens, let rows = bucketPositions {
-                    rows.apply(tokenRows(), in: card) { $0.identifier?.rawValue.hasPrefix("ember.detail.") == true }
-                    if let chart = activeDailyChart, sourceChanged { PanelMotion.enter(chart) }
-                } else {
-                    let views = descendants(card)
-                    if let selector = views.compactMap({ $0 as? PanelPeriodSelector }).first, let period {
-                        selector.slide(from: period)
-                    }
-                    // 标题和筛选器留在原位，只让下面的内容变化。
-                    if let heading = views.first(where: { $0 is PanelHeadingRow }),
-                       let group = heading.superview as? NSStackView {
-                        for body in group.arrangedSubviews where body !== heading && !body.visibleRect.isEmpty {
-                            PanelMotion.reveal(body)
-                        }
-                    } else { PanelMotion.reveal(card.contentStack) }
-                }
-            } else { PanelMotion.reveal(card.contentStack) }
+        guard let id, let card = renderedCards[id] as? PanelCardView, isOpen else { return }
+        if let visibleHeight, !sourceChanged, card.bounds.height > visibleHeight + 1 {
+            revealExpansion(in: card, bucket: bucket)
         }
+        before?.apply(renderedCards, in: scrollView.contentView)
+        let tint = usesEmber ? EmberPalette.ink : PanelAccent.codex.color
+        if let bucket, let bucketPositions {
+            let rows = tokenRows()
+            bucketPositions.apply(rows, in: card)
+            if let row = rows["bucket.\(bucket)"] {
+                PanelMotion.highlight(row, color: tint.withAlphaComponent(0.24), key: "bucket")
+            }
+            return
+        }
+        let views = descendants(card)
+        if let selector = views.compactMap({ $0 as? PanelPeriodSelector }).first, let period {
+            selector.slide(from: period)
+        }
+        if id == .tokens {
+            activeDailyChart?.introduce()
+            if let scope = usageScopeButton, sourceChanged {
+                PanelMotion.highlight(scope, color: tint.withAlphaComponent(0.23), key: "scope")
+            }
+            PanelMotion.cascade((card.contentStack.arrangedSubviews.first as? NSStackView)?.arrangedSubviews ??
+                                card.contentStack.arrangedSubviews, ember: usesEmber)
+        } else if let heading = views.first(where: { $0 is PanelHeadingRow }),
+                  let group = heading.superview as? NSStackView {
+            if period == nil {
+                heading.wantsLayer = true
+                heading.layer?.cornerRadius = 6
+                PanelMotion.highlight(heading, color: tint.withAlphaComponent(0.19), key: "toggle")
+            }
+            PanelMotion.cascade(group.arrangedSubviews.filter { $0 !== heading }, ember: usesEmber)
+        } else {
+            PanelMotion.cascade(card.contentStack.arrangedSubviews, ember: usesEmber)
+        }
+        if id == .quotaHistory { activeCycles?.introduce() }
+        if id == .tools { introduceShares(in: views) }
     }
+
     private func toggleCard(_ id: PanelCardID) {
         // 折叠会重建整张卡片。让键盘仍停在刚操作的标题上，方便再次开合。
         let focused = contentController.view.window?.firstResponder as? PanelDisclosureButton
@@ -1983,9 +2034,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private func refreshSummaryCard(_ id: PanelCardID, from sender: NSButton) {
         let restoreFocus = sender.window?.firstResponder === sender
         refreshPanelLayout(animating: id)
-        if usesEmber, let card = renderedCards[id],
-           let arrow = descendants(card).compactMap({ $0 as? PanelDisclosureButton }).first(where: { !$0.participatesInKeyViewLoop }) {
-            PanelMotion.rotate(arrow, expanding: id == .tibo ? tiboSummaryExpanded : resetSummaryExpanded == true)
+        if let card = renderedCards[id] {
+            let controls = descendants(card)
+            let arrow = controls.compactMap { $0 as? PanelDisclosureButton }.first { !$0.participatesInKeyViewLoop }
+            let image = controls.compactMap { $0 as? PanelButtonLabel }.first?.icon
+            if let icon = (image as NSView?) ?? arrow {
+                PanelMotion.rotate(icon, expanding: id == .tibo ? tiboSummaryExpanded : resetSummaryExpanded == true)
+            }
         }
         if restoreFocus, let card = renderedCards[id],
            let title = descendants(card).compactMap({ $0 as? PanelDisclosureButton })
@@ -2242,13 +2297,53 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         } else {
             restore(savedPosition)
         }
-        if usesEmber, isOpen {
-            PanelMotion.enter(contentController.view, down: -6)
-            if let hero = renderedCards[.quota] as? EmberQuotaSection, let light = hero.light {
-                PanelMotion.enter(light, down: 3)
-                light.illuminate()
+        introducePanel()
+    }
+
+    private func introducePanel() {
+        guard isOpen, PanelMotion.enabled else { return }
+        PanelMotion.reveal(headerContainer.subviews.first { $0 is PanelHeaderView || $0 is EmberHeader } ?? headerContainer)
+        PanelMotion.cascade(stack.arrangedSubviews.filter { !($0 is EmberQuotaSection) }, ember: usesEmber)
+        PanelMotion.reveal(footerContainer, duration: PanelMotion.travel, from: 0.48, delay: PanelMotion.step * 2)
+        introduceQuota()
+        activeDailyChart?.introduce()
+        activeCycles?.introduce()
+        if let tools = renderedCards[.tools] { introduceShares(in: descendants(tools)) }
+    }
+
+    private func introduceQuota() {
+        guard let quota = renderedCards[.quota], !quota.visibleRect.isEmpty else { return }
+        let hero = quota as? EmberQuotaSection
+        if let hero {
+            hero.light?.illuminate()
+            if let bar = hero.accountBar { PanelMotion.reveal(bar) }
+            PanelMotion.reveal(hero.explanation, delay: PanelMotion.step * 2)
+        }
+        var index = 0
+        for item in descendants(quota) where !item.visibleRect.isEmpty {
+            if let meter = item as? QuotaProgressView {
+                meter.introduce(delay: PanelMotion.step * Double(min(index, 4)))
+                index += 1
+            } else if item.identifier?.rawValue.hasPrefix("quotaRemaining-") == true {
+                PanelMotion.enter(item, down: usesEmber ? 9 : 5, delay: PanelMotion.step * Double(min(index, 4)))
+            } else if let button = item as? QuotaAccountButton, button.isCurrentAccount {
+                PanelMotion.highlight(button, color: PanelAccent.codex.color.withAlphaComponent(0.26), key: "account")
             }
-            if let chart = activeDailyChart { PanelMotion.enter(chart, down: 3) }
+        }
+    }
+
+    private func introduceShares(in views: [NSView]) {
+        for (index, bar) in views.compactMap({ $0 as? UsageShareBar }).enumerated() {
+            bar.introduce(delay: Double(min(index, 4)) * PanelMotion.step)
+        }
+    }
+
+    private func stopMotion() {
+        activeDailyChart?.plot.finish()
+        activeCycles?.plot.finish()
+        PanelMotion.stop(in: contentController.view.layer)
+        for indicator in descendants(contentController.view).compactMap({ $0 as? NSProgressIndicator }) {
+            indicator.stopAnimation(nil)
         }
     }
 
@@ -2354,9 +2449,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         layer.removeAnimation(forKey: "panel.reveal")
         PanelMotion.animate(layer, "opacity", from: layer.presentation()?.opacity ?? 1, to: 0.01,
                             duration: PanelMotion.quick, key: "close")
-        let offset: CGFloat = contentController.view.superview?.isFlipped == true ? -4 : 4
-        PanelMotion.animate(layer, "position.y", from: 0, to: offset,
-                            duration: PanelMotion.quick, key: "move", additive: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.quick, execute: work)
     }
 
@@ -2370,7 +2462,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         pendingClose.cancel()
         self.pendingClose = nil
         contentController.view.layer?.removeAnimation(forKey: "panel.close")
-        contentController.view.layer?.removeAnimation(forKey: "panel.move")
     }
 
     func close() {
@@ -2414,15 +2505,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         metricNotePopover.behavior = .applicationDefined
         metricNotePopover.animates = false
         metricNotePopover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        PanelMotion.reveal(text)
     }
 
     func popoverDidClose(_ notification: Notification) {
         panelGeneration &+= 1
         cancelPendingClose()
-        PanelMotion.stop(in: contentController.view.layer)
-        for indicator in descendants(contentController.view).compactMap({ $0 as? NSProgressIndicator }) {
-            indicator.stopAnimation(nil)
-        }
+        stopMotion()
         quotaHistoryUI.clearComparison()
         if !presentedByHover {
             savedPosition = returnPosition ?? readingPosition()
@@ -3897,6 +3986,15 @@ extension UsagePanelController {
         guard PanelRefreshResult.comparing(expired, next) == nil,
               refreshReceipt?.changedWindow == before.last?.title,
               refreshReceipt?.text.contains("\(start)% → \(start - 1)%") == true else { print("PANEL_POLISH receipt"); return false }
+        if original.quotaAccounts.isEmpty,
+           let card = renderedCards[.quota], let last = before.last,
+           let meter = descendants(card).compactMap({ $0 as? QuotaProgressView }).first(where: {
+               $0.identifier?.rawValue == "quotaProgress-live-\(last.title)"
+           }), last.liveRemaining != nil, last.resetPresentation != nil,
+           meter.isTransitioning != PanelMotion.enabled {
+            print("PANEL_POLISH manual quota animation")
+            return false
+        }
         func failureButton() -> NSButton? {
             descendants(footerContainer).compactMap { $0 as? NSButton }.first { $0.action == #selector(revealRefreshFailure) }
         }
@@ -3992,10 +4090,14 @@ extension UsagePanelController {
         descendants(footerContainer).first { $0.identifier == PanelActionButton.refreshID } as? PanelActionButton
     }
 
-    /// events 测试用：读取刷新 pill 当前合成标题（含附件符前缀，用 contains 判定状态）。
+    /// events 测试读取当前实际显示的状态行或带符号的按钮标题。
     func footerRefreshTitleForPreview() -> String? {
         contentController.view.layoutSubtreeIfNeeded()
-        return footerRefreshButtonForPreview?.attributedTitle.string
+        guard let button = footerRefreshButtonForPreview else { return nil }
+        if let status = descendants(button).first(where: { $0.identifier?.rawValue == "CodexRole.footer.refreshStatus" }) as? NSTextField {
+            return status.stringValue
+        }
+        return button.attributedTitle.string
     }
     /// 截图辅助：展示原位卡片设置页（不参与事件断言）。
     func showCardSettingsForPreview() { showCardSettings() }
@@ -4440,8 +4542,12 @@ extension UsagePanelController {
     }
 
     /// 截取完整系统窗口，包含 Popover 箭头与阴影。
-    func savePreviewImage(to path: String) -> Bool {
+    func savePreviewImage(to path: String, duringMotion: Bool = false) -> Bool {
         guard let window = contentController.view.window else { return false }
+        if !duringMotion {
+            activeDailyChart?.plot.finish()
+            activeCycles?.plot.finish()
+        }
         if !CommandLine.arguments.contains("--visual-preview-content"),
            saveWindowImage(windowNumber: window.windowNumber, to: path) { return true }
         // 仅截取本应用假数据内容。屏幕锁定或无录屏权限时，无须请求额外权限。

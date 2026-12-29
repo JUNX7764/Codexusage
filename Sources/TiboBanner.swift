@@ -31,17 +31,13 @@ final class TiboBanner: NSView {
         badge.widthAnchor.constraint(equalToConstant: 20).isActive = true
         top.addArrangedSubview(badge)
         top.addArrangedSubview(PanelUI.spacer())
-        let view = NSButton(title: "查看", target: self, action: #selector(viewAlert))
-        view.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
-        view.imagePosition = .imageTrailing
-        view.attributedTitle = NSAttributedString(string: "查看", attributes: [
-            .foregroundColor: Self.ink, .font: NSFont.systemFont(ofSize: 11, weight: .medium)])
-        view.contentTintColor = Self.ink
+        let view = PanelActionButton(title: "", target: self, action: #selector(viewAlert))
+        _ = PanelButtonLabel(in: view, title: "查看", font: .systemFont(ofSize: 11, weight: .medium),
+                             color: Self.ink, symbol: "chevron.right", size: 9, weight: .semibold, gap: 4)
         view.setAccessibilityLabel("查看\(alert.title)，\(alert.detail)")
         view.identifier = .init("tibo.view")
         view.widthAnchor.constraint(equalToConstant: 41).isActive = true
-        let close = NSButton(title: "", target: self, action: #selector(dismissAlert))
+        let close = PanelActionButton(title: "", target: self, action: #selector(dismissAlert))
         close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭提醒")?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
         close.imagePosition = .imageOnly
@@ -51,6 +47,9 @@ final class TiboBanner: NSView {
         close.setAccessibilityLabel("关闭这条提醒并标为已读")
         close.widthAnchor.constraint(equalToConstant: 22).isActive = true
         for button in [view, close] {
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 5
+            button.pointingHandCursor = true
             button.isBordered = false
             button.translatesAutoresizingMaskIntoConstraints = false
             button.heightAnchor.constraint(equalToConstant: 22).isActive = true

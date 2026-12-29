@@ -2534,6 +2534,14 @@ extension AppDelegate {
         }
         withAnchoredPreview { [weak self] in
             guard let self else { return }
+            if arguments.contains("--visual-preview-motion-test") {
+                guard let anchor = self.statusItem.button, PanelMotionRegression.run(self.panelController, anchor: anchor) else {
+                    fputs("CodexUsage panel motion: FAIL\n", stderr)
+                    exit(1)
+                }
+                print("CodexUsage panel motion: PASS")
+                exit(0)
+            }
             if arguments.contains("--visual-preview-ember-test") {
                 guard self.verifyEmberMenuBarForPreview(), self.verifyPartialQuotaForPreview(),
                       self.panelController.verifyEmberForPreview() else {

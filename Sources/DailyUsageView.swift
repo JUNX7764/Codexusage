@@ -14,19 +14,26 @@ final class DailyUsageChart: NSView {
     var selectedIndexForPreview: Int? { selection }
     var selectedTextForPreview: String { readingText }
     private let cursor = PanelCursor()
+    let plot = PanelPlotMotion()
+    func introduce() {
+        guard !days.isEmpty, baselineDate == nil, selection == nil else { return }
+        plot.start(in: self, ember: ember)
+    }
     private var selection: Int? {
         didSet {
+            if selection != nil { plot.finish() }
             refreshReading()
             positionCursor(animated: oldValue != selection)
         }
     }
     private func positionCursor(animated: Bool) {
         var frame: CGRect?
-        if ember, let selection, days.indices.contains(selection), bounds.width > 0 {
+        if let selection, days.indices.contains(selection), bounds.width > 0 {
             let width = bounds.width / CGFloat(days.count)
-            frame = CGRect(x: (CGFloat(selection) + 0.5) * width - 0.5, y: 0, width: 1, height: 42)
+            frame = CGRect(x: (CGFloat(selection) + 0.5) * width - 0.5, y: 0, width: 1, height: ember ? 42 : 46)
         }
-        cursor.follow(in: self, frame: frame, color: EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 0.72 : 0.36),
+        let accent = ember ? EmberPalette.ink : PanelAccent.codex.color
+        cursor.follow(in: self, frame: frame, color: accent.withAlphaComponent(PanelMotion.contrast ? 0.72 : 0.36),
                       animated: animated)
     }
     override func layout() {
@@ -121,7 +128,7 @@ final class DailyUsageChart: NSView {
     private func update(_ data: ([(String, Entry)], String?), scope: Scope, issue: String? = nil) {
         let changed = self.scope != scope
         let selectedDate = changed ? nil : selection.flatMap { days.indices.contains($0) ? days[$0].0 : nil }
-        if changed { baselineDate = nil }
+        if changed { baselineDate = nil; plot.finish() }
         self.scope = scope
         localIssue = issue
         let title = scope == .local ? "本机用量趋势图" : "账号用量趋势图"
@@ -138,6 +145,7 @@ final class DailyUsageChart: NSView {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { plot.finish() }
         window?.acceptsMouseMovedEvents = true
     }
     override func updateTrackingAreas() {
@@ -274,7 +282,7 @@ final class DailyUsageChart: NSView {
             }
             if let value = dayValue {
                 let minimum: CGFloat = open ? (value == 0 ? 2 : 3) : (value == 0 ? 1 : 2)
-                let height = max(minimum, CGFloat(value / maxValue) * plotHeight)
+                let height = max(minimum, CGFloat(value / maxValue) * plotHeight * plot.fraction(index, of: days.count))
                 // 仅顶部 1.5pt 微圆角、底部齐平（基线）；今日空心描边柱同一路径。
                 let bar = PanelVisuals.dailyBarPath(in: NSRect(x: x + barInset, y: plotHeight - height, width: barWidth, height: height))
                 let selected = index == selection || (selection == nil && day.0 == todayKey)
@@ -322,22 +330,38 @@ final class DailyUsageChart: NSView {
 final class UsageShareBar: NSView {
     let fraction: Double
     let barColor: NSColor
+    private let fill = CALayer()
     init(fraction: Double, color: NSColor = PanelAccent.codex.color) {
         self.fraction = min(1, max(0, fraction))
         self.barColor = color
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: UsageBarMetrics.height).isActive = true
+        wantsLayer = true
+        fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+        fill.cornerRadius = UsageBarMetrics.cornerRadius
+        layer?.addSublayer(fill)
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = UsageBarMetrics.cornerRadius
-        NSColor.secondaryLabelColor.withAlphaComponent(0.16).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            barColor.setFill()
+            layer?.cornerRadius = UsageBarMetrics.cornerRadius
+            layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.16).cgColor
+            fill.backgroundColor = barColor.cgColor
         }
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: bounds.width * fraction, height: bounds.height), xRadius: radius, yRadius: radius).fill()
+    }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fill.frame = NSRect(x: 0, y: 0, width: bounds.width * fraction, height: bounds.height)
+        CATransaction.commit()
+    }
+    func introduce(delay: Double) {
+        guard fraction > 0, !visibleRect.isEmpty else { return }
+        PanelMotion.animate(fill, "bounds.size.width", from: 0, to: fill.bounds.width,
+                            duration: PanelMotion.travel, key: "share", delay: delay)
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

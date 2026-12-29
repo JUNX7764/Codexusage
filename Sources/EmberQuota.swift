@@ -215,6 +215,7 @@ final class EmberQuotaSection: NSView {
             row.onPin = { [weak self] in
                 guard let self else { return }
                 self.pinned = self.pinned == key ? nil : key
+                PanelMotion.press(self.symbol)
                 self.onPin(self.pinned)
                 self.updateHint()
             }
@@ -338,7 +339,11 @@ final class EmberQuotaSection: NSView {
         layoutSubtreeIfNeeded()
         if let old = previous.accountBar { accountBar?.slide(from: old, switching: switching) }
         if switching {
-            for row in readings { PanelMotion.enter(row, down: 3) }
+            for (index, row) in readings.enumerated() {
+                let delay = Double(index) * PanelMotion.step
+                PanelMotion.enter(row.value, down: index == 0 ? 9 : 5, delay: delay)
+                row.meter.introduce(delay: delay)
+            }
             if let light { PanelMotion.reveal(light); light.illuminate() }
             return
         }
@@ -348,10 +353,10 @@ final class EmberQuotaSection: NSView {
                                            boundary: boundaries[row.quota.title]) {
             case .value:
                 row.meter.transition(from: old.meter)
-                PanelMotion.enter(row.value)
+                PanelMotion.enter(row.value, down: index == 0 ? 9 : 5)
                 if index == 0 { light?.illuminate() }
             case .renewed:
-                PanelMotion.enter(row.value)
+                PanelMotion.enter(row.value, down: index == 0 ? 9 : 5)
                 row.meter.flash()
                 if index == 0 { light?.illuminate() }
             case .expired:
