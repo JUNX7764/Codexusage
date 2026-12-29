@@ -969,6 +969,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     @objc func toggleEmberDetails() {
         guard canToggleEmberDetails else { return }
         pinPreview()
+        func detailsButton() -> NSView? {
+            descendants(footerContainer).first { $0.identifier?.rawValue == "CodexRole.footer.details" }
+        }
+        func icon(_ button: NSView?) -> NSImageView? {
+            button?.subviews.compactMap { $0 as? PanelButtonLabel }.first?.icon
+        }
+        let remaining = PanelMotion.reversedHalfTurn(icon(detailsButton()))
         let before = PanelPositions(renderedCards, in: scrollView.contentView)
         let hadChart = activeDailyChart != nil
         if emberDetails { previousDetailPosition = readingPosition() }
@@ -982,10 +989,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 PanelMotion.cascade((table.subviews.first as? NSStackView)?.arrangedSubviews ?? [table], ember: true)
             }
         }
-        if let button = descendants(footerContainer).first(where: { $0.identifier?.rawValue == "CodexRole.footer.details" }) {
+        if let button = detailsButton() {
             PanelMotion.highlight(button, color: EmberPalette.ink.withAlphaComponent(0.24), key: "details")
-            if let label = button.subviews.compactMap({ $0 as? PanelButtonLabel }).first {
-                PanelMotion.rotate(label.icon, expanding: emberDetails, halfTurn: true)
+            if let arrow = icon(button) {
+                PanelMotion.rotate(arrow, expanding: emberDetails, halfTurn: remaining)
             }
         }
         if !emberDetails, let hero = renderedCards[.quota] as? EmberQuotaSection {

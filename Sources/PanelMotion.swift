@@ -45,7 +45,7 @@ enum PanelMotion {
     static func reveal(_ view: NSView, duration: Double = content, from: Float = 0.32, delay: Double = 0) {
         guard enabled, !contrast, view.window != nil else { return }
         view.wantsLayer = true
-        guard let layer = view.layer else { return }
+        guard let layer = view.layer, layer.animation(forKey: "panel.press") == nil else { return }
         let running = layer.animation(forKey: "panel.reveal") != nil
         let start = running ? layer.presentation()?.opacity ?? from : from
         animate(layer, "opacity", from: start, to: layer.opacity, duration: duration,
@@ -72,21 +72,33 @@ enum PanelMotion {
                 key: "move", additive: true, delay: delay)
     }
 
+    /// 上下箭头本身相差 π。重建前扣除旧图标尚未转完的角度，±π 表示同一朝向。
+    static func reversedHalfTurn(_ icon: NSView?) -> CGFloat {
+        guard let layer = icon?.layer,
+              let rotation = layer.animation(forKey: "panel.disclosure") as? CAKeyframeAnimation,
+              let first = rotation.values?.first as? NSValue else { return .pi }
+        // 同一次事务内连续反向时，新图层可能还没有呈现帧。
+        let shown = rotation.beginTime == 0 ? nil : layer.presentation()
+        let transform = shown?.transform ?? first.caTransform3DValue
+        return .pi - abs(atan2(transform.m12, transform.m11))
+    }
+
     /// AppKit 管理视图的 anchorPoint，不可直接旋转以左下角为锚的图层。
-    static func rotate(_ icon: NSView, expanding: Bool, halfTurn: Bool = false) {
+    static func rotate(_ icon: NSView, expanding: Bool, halfTurn: CGFloat? = nil) {
         guard enabled, icon.window != nil else { return }
         icon.wantsLayer = true
         guard let layer = icon.layer else { return }
         let x = (0.5 - layer.anchorPoint.x) * layer.bounds.width
         let y = (0.5 - layer.anchorPoint.y) * layer.bounds.height
-        let angle = (expanding ? 1 : -1) * (halfTurn ? CGFloat.pi : .pi / 2)
+        let angle = (expanding ? 1 : -1) * (halfTurn ?? .pi / 2)
+        guard angle != 0 else { return }
         let rotation = CAKeyframeAnimation(keyPath: "transform")
         rotation.values = (0...8).map { index in
             var value = CATransform3DMakeTranslation(x, y, 0)
             value = CATransform3DRotate(value, angle * (1 - CGFloat(index) / 8), 0, 0, 1)
             return NSValue(caTransform3D: CATransform3DTranslate(value, -x, -y, 0))
         }
-        rotation.duration = halfTurn ? travel : content
+        rotation.duration = halfTurn.map { travel * $0 / .pi } ?? content
         rotation.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(rotation, forKey: "panel.disclosure")
     }
@@ -112,9 +124,18 @@ enum PanelMotion {
         guard enabled, !contrast, view.window != nil else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
+        // 先取样再接管淡入。按下后短暂压暗，再恢复到按钮自身的透明度，不累乘连按。
+        let reveal = layer.animation(forKey: "panel.reveal") as? CABasicAnimation
+        let press = layer.animation(forKey: "panel.press") as? CAKeyframeAnimation
+        let start = layer.presentation()?.opacity ?? (press?.values?.first as? Float)
+            ?? (reveal?.fromValue as? Float) ?? layer.opacity
         layer.removeAnimation(forKey: "panel.reveal")
-        animate(layer, "opacity", from: 0.54 * layer.opacity, to: layer.opacity,
-                duration: quick, key: "press")
+        let pulse = CAKeyframeAnimation(keyPath: "opacity")
+        pulse.values = [start, min(start, 0.54 * layer.opacity), layer.opacity]
+        pulse.keyTimes = [0, 0.26, 1]
+        pulse.timingFunctions = [.init(name: .easeOut), .init(name: .easeInEaseOut)]
+        pulse.duration = quick
+        layer.add(pulse, forKey: "panel.press")
     }
 
     static func stop(in layer: CALayer?) {

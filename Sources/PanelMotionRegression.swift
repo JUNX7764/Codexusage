@@ -33,6 +33,67 @@ enum PanelMotionRegression {
         }
     }
 
+    private static func waitFrame(_ seconds: TimeInterval) {
+        CATransaction.flush()
+        RunLoop.main.run(until: Date() + seconds)
+    }
+
+    private static func pressDuringReveal(_ button: NSButton) -> Bool {
+        guard PanelMotion.enabled, !PanelMotion.contrast else { return true }
+        guard let layer = button.layer else { return false }
+        PanelMotion.reveal(button, duration: PanelMotion.travel, from: 0.20)
+        for delay in [0.030, 0.110] {
+            waitFrame(delay)
+            guard let shown = layer.presentation()?.opacity, shown < layer.opacity else { return false }
+            PanelMotion.press(button)
+            PanelMotion.reveal(button)
+            guard let pulse = layer.animation(forKey: "panel.press") as? CAKeyframeAnimation,
+                  let start = pulse.values?.first as? Float, abs(start - shown) < 0.04,
+                  layer.animation(forKey: "panel.reveal") == nil else { return false }
+            print("Press opacity", shown, "→", start)
+        }
+        waitFrame(0.045)
+        guard let dip = layer.presentation()?.opacity, dip < 0.75 * layer.opacity else { return false }
+        waitFrame(PanelMotion.quick)
+        print("Press minimum sample", dip, "restored", layer.presentation()?.opacity ?? -1)
+        return layer.presentation()?.opacity == layer.opacity
+    }
+
+    private static func reverseDetails(_ panel: UsagePanelController, button: () -> NSButton?) -> Bool {
+        func icon() -> CALayer? { button()?.subviews.compactMap { $0 as? PanelButtonLabel }.first?.icon.layer }
+        waitFrame(PanelMotion.travel + 0.04)
+        // 同一事务内反向，图层还没显示时应回到原朝向，不能额外转半圈。
+        panel.toggleEmberDetails()
+        panel.toggleEmberDetails()
+        guard panel.showingEmberSummary, icon()?.animation(forKey: "panel.disclosure") == nil else { return false }
+        var interrupted = 0
+        for delay in [0.02, 0.055, 0.10, 0.14, 0.05, 0.025] {
+            waitFrame(delay)
+            let expanding = panel.showingEmberSummary
+            let previous = icon()?.presentation()?.transform
+            guard EmberRegression.clickVisibleCenter(button(), after: 0),
+                  panel.showingEmberSummary != expanding,
+                  button()?.accessibilityLabel() == (expanding ? "收起明细" : "查看明细") else { return false }
+            let rotation = icon()?.animation(forKey: "panel.disclosure") as? CAKeyframeAnimation
+            if !PanelMotion.enabled {
+                guard rotation == nil else { return false }
+                continue
+            }
+            guard let old = previous else { return false }
+            let first = (rotation?.values?.first as? NSValue)?.caTransform3DValue ?? CATransform3DIdentity
+            let before = atan2(old.m12, old.m11), after = atan2(first.m12, first.m11)
+            // 新旧 SF Symbol 方向相反，换图后可见朝向应相同。允许事件分派与取样间的一帧。
+            let jump = abs(.pi - abs((after - before).remainder(dividingBy: 2 * .pi)))
+            print("Details reverse (deg)", before * 180 / .pi, "→", after * 180 / .pi, "jump", jump * 180 / .pi)
+            guard jump < 0.30 else { return false }
+            if abs(before) > 0.3 { interrupted += 1 }
+        }
+        guard PanelMotion.enabled else { return panel.showingEmberSummary }
+        waitFrame(PanelMotion.travel + 0.04)
+        guard let final = icon()?.presentation()?.transform else { return false }
+        return panel.showingEmberSummary && CATransform3DIsIdentity(final) && interrupted >= 2
+    }
+
     static func run(_ panel: UsagePanelController, anchor: NSStatusBarButton) -> Bool {
         let root = panel.panelContentView
         let ember = panel.usesEmber
@@ -82,6 +143,7 @@ enum PanelMotionRegression {
         guard capture("motion"), panel.showChartHoverForPreview(index: 24), !chart.plot.isRunning else {
             return fail("inspect while animating")
         }
+        guard pressDuringReveal(control) else { return fail("press continuity") }
         if ember {
             guard EmberRegression.clickVisibleCenter(control, after: 0.035), let next = button(),
                   next.accessibilityLabel() == "收起明细", centered(next, details: true),
@@ -94,6 +156,7 @@ enum PanelMotionRegression {
             next.keyDown(with: event)
             guard let back = button(), window.firstResponder === back, back.accessibilityLabel() == "查看明细",
                   centered(back, details: true) else { return fail("details keyboard") }
+            guard reverseDetails(panel, button: button) else { return fail("details reversal") }
         }
         func period(_ index: Int) -> ToolPeriodButton? {
             views(ToolPeriodButton.self).first { $0.tag == index && $0.accessibilityLabel()?.hasPrefix("工具明细") == true }
@@ -123,7 +186,14 @@ enum PanelMotionRegression {
                   views(DailyUsageChart.self).allSatisfy({ !$0.plot.isRunning }),
                   descendants(root).allSatisfy({ $0.layer?.animationKeys()?.contains(where: { $0.hasPrefix("panel.") }) != true })
             else { return fail("reduced motion") }
-            return capture("reduced")
+            guard capture("reduced") else { return false }
+            if ember {
+                let summary = panel.showingEmberSummary
+                guard EmberRegression.clickVisibleCenter(button(), after: 0.03), panel.showingEmberSummary != summary,
+                      descendants(root).allSatisfy({ $0.layer?.animation(forKey: "panel.disclosure") == nil })
+                else { return fail("reduced disclosure") }
+            }
+            return true
         }
     }
 }
