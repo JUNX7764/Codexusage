@@ -340,6 +340,13 @@ enum PanelMotionRegression {
                   centered(back, details: true) else { return fail("details keyboard") }
             guard reverseDetails(panel, button: button) else { return fail("details reversal") }
             guard reverseAccount(in: root) else { return fail("account reversal") }
+            if PanelMotion.allowsLight, PanelPreview.emberSample {
+                let previous = views(EmberLight.self).first?.activeStart
+                panel.close()
+                panel.show(anchoredTo: anchor)
+                guard let opened = views(EmberLight.self).first?.activeStart, opened != previous,
+                      panel.verifyLightRebuildForPreview(wait: waitFrame) else { return fail("contour continuation") }
+            }
         }
         func period(_ index: Int) -> ToolPeriodButton? {
             views(ToolPeriodButton.self).first { $0.tag == index && $0.accessibilityLabel()?.hasPrefix("工具明细") == true }

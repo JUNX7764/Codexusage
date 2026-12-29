@@ -327,11 +327,14 @@ final class EmberQuotaSection: NSView {
     }
 
     func transition(from previous: EmberQuotaSection, switching: Bool, manual: Bool,
-                    boundaries: [String: QuotaTransition.Boundary]) {
+                    boundaries: [String: QuotaTransition.Boundary], lightStart: CFTimeInterval?) {
         if previous === self {
             // 周期回调只改变 ID 时会复用原卡。停止上一轮仍在进行的补间，不重放重置高光。
             for row in readings where boundaries[row.quota.title] != nil && row.meter.isTransitioning {
                 PanelMotion.stop(in: row.meter.layer)
+            }
+            if switching || readings.first.map({ boundaries[$0.quota.title] != nil }) == true {
+                PanelMotion.stop(in: light?.layer)
             }
             return
         }
@@ -349,23 +352,24 @@ final class EmberQuotaSection: NSView {
         }
         for (index, row) in readings.enumerated() {
             guard let old = previous.readings.first(where: { $0.quota.title == row.quota.title }) else { continue }
+            // 只在同一主窗口、同一有效截止时间下沿用光照时刻。图像与强度始终来自新读数。
+            let start = index == 0 && old === previous.readings.first ? lightStart : nil
             switch QuotaTransition.resolve(from: old.quota, to: row.quota, sameAccount: true, manual: manual,
                                            boundary: boundaries[row.quota.title]) {
             case .value:
                 row.meter.transition(from: old.meter)
                 PanelMotion.enter(row.value, down: index == 0 ? 9 : 5)
-                if index == 0 { light?.illuminate() }
+                if index == 0 { light?.illuminate(startedAt: start ?? CACurrentMediaTime()) }
             case .renewed:
                 PanelMotion.enter(row.value, down: index == 0 ? 9 : 5)
                 row.meter.flash()
                 if index == 0 { light?.illuminate() }
-            case .expired:
-                if index == 0, let prior = previous.light { light?.fadeOut(from: prior) }
             case .restored:
                 if index == 0, let light { PanelMotion.reveal(light) }
             case .unchanged:
                 if old.meter.isTransitioning { row.meter.transition(from: old.meter) }
-            case .replace: break
+                if let start { light?.illuminate(startedAt: start) }
+            case .expired, .replace: break
             }
         }
     }

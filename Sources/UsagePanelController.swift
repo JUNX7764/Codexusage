@@ -447,6 +447,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if isOpen {
             // 后台刷新保留原来的卡片和焦点，仅在布局变化时重新定位。
             let oldQuota = renderedCards[.quota]
+            // 单账号没有账号栏。身份切换由 switching 标记，账号栏来源出现或消失也不接续。
+            let sameSource = !switching && oldSource == newSource && previous?.plan == model.plan
+            let lightStart = sameSource ? (oldQuota as? EmberQuotaSection)?.light?.activeStart : nil
             let before = switching && usesEmber ? PanelPositions(renderedCards, in: scrollView.contentView) : nil
             let previousPosition = readingPosition()
             CATransaction.begin()
@@ -461,7 +464,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             if !stable { refreshPanelLayout() }
             if let oldHero = oldQuota as? EmberQuotaSection, let hero = renderedCards[.quota] as? EmberQuotaSection {
                 hero.transition(from: oldHero, switching: switching, manual: model.refreshInFlight || finished,
-                                boundaries: boundaries)
+                                boundaries: boundaries, lightStart: lightStart)
             } else if !usesEmber, !switching, let previous, let oldQuota,
                       finished || model.refreshInFlight || previous.quotas != model.quotas || !boundaries.isEmpty {
                 transitionClassicQuota(from: oldQuota, previous: previous, next: model,
@@ -2798,6 +2801,54 @@ extension UsagePanelController {
               selectUsageScopeForPreview(account: false), check(account: false) else { return false }
         update(model: original)
         return check(account: false, recovered: true)
+    }
+
+    /// 在实际入场途中连续重建额度卡。只读呈现层，避免把重新添加同名动画误判成接续。
+    func verifyLightRebuildForPreview(wait: (TimeInterval) -> Void) -> Bool {
+        guard isPreviewMode, isOpen, usesEmber, let original = model,
+              let account = original.quotaAccounts.firstIndex(where: \.isCurrent),
+              let remaining = original.quotas.first?.liveRemaining,
+              let deadline = original.quotas.first?.resetPresentation?.resetAt else { return false }
+        var next = original
+        func hero() -> EmberQuotaSection? { renderedCards[.quota] as? EmberQuotaSection }
+        func show() {
+            next.quotaAccounts[account].quotas = next.quotas
+            update(model: next)
+            wait(0.025)
+        }
+        func radius(_ light: EmberLight) -> Double? {
+            let trace = light.layer?.sublayers?.first { $0.name == "ember.contour" } as? CAGradientLayer
+            guard let shown = trace?.presentation(), shown.opacity > 0.3 else { return nil }
+            return shown.locations?[2].doubleValue
+        }
+        defer { invalidateRefreshFeedback(); update(model: original) }
+        wait(0.14)
+        guard let first = hero()?.light, let start = first.activeStart, let before = radius(first) else { return false }
+        next.refreshInFlight = true
+        next.quotas[0].remaining = remaining - 4
+        show()
+        guard let changed = hero()?.light, changed !== first, changed.activeStart == start,
+              hero()?.readings.first?.value.stringValue == "\(remaining - 4)%",
+              let after = radius(changed), after > before else { return false }
+        next.quotas[0].pace = (next.quotas[0].pace ?? 0) + 0.001
+        show()
+        guard let equal = hero()?.light, equal !== changed, equal.activeStart == start,
+              let continued = radius(equal), continued > after else { return false }
+        print("Ember rebuild radius", before, "→", after, "→", continued)
+        // 同一邮箱、同一读数，但来源已变。新账号与新周期分别从内圈开始。
+        next.quotaAccounts[account].source = .managed("preview-light-another")
+        show()
+        guard let switched = hero()?.light?.activeStart, switched > start else { return false }
+        next.quotas[0].resetPresentation = QuotaOverview.resetPresentation(deadline + 18000, now: deadline)
+        next.quotas[0].remaining = 100
+        show()
+        guard let renewed = hero()?.light?.activeStart, renewed > switched else { return false }
+        next.quotas[0].notices = [.refreshFailure("离线", last: nil)]
+        show()
+        guard let expired = hero()?.light, expired.activeStart == nil else { return false }
+        return expired.layer?.sublayers?.allSatisfy {
+            $0.contents == nil && $0.presentation()?.contents == nil
+        } == true
     }
 
     private func verifyEmberTransitionsForPreview(_ original: UsagePanelModel) -> Bool {

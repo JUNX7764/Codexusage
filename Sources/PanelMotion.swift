@@ -1,5 +1,11 @@
 import AppKit
 
+/// 控件可在通用按压反馈之后绘制自己的装饰。
+@MainActor
+protocol PanelPressDecorating: AnyObject {
+    func animatePressDecoration()
+}
+
 /// 动画只改变显示层，命中、焦点和辅助功能始终读取本次布局的最终值。
 @MainActor
 enum PanelMotion {
@@ -20,7 +26,8 @@ enum PanelMotion {
 
     /// 每个转折点是一次到位或回弹。固定键替换在途动画，不改变模型层和响应时机。
     static func frames(_ layer: CALayer, _ path: String, _ values: [Any], at times: [NSNumber],
-                       duration: Double, key: String, delay: Double = 0, ease: Bool = true) {
+                       duration: Double, key: String, delay: Double = 0, ease: Bool = true,
+                       startedAt: CFTimeInterval? = nil) {
         let name = "panel." + key
         guard enabled else { layer.removeAnimation(forKey: name); return }
         let animation = CAKeyframeAnimation(keyPath: path)
@@ -30,9 +37,9 @@ enum PanelMotion {
         if ease {
             animation.timingFunctions = times.dropFirst().map { _ in .init(name: .easeInEaseOut) }
         }
-        if delay > 0 {
-            animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
-            animation.fillMode = .backwards
+        if startedAt != nil || delay > 0 {
+            animation.beginTime = layer.convertTime(startedAt ?? CACurrentMediaTime(), from: nil) + delay
+            if delay > 0 { animation.fillMode = .backwards }
         }
         layer.add(animation, forKey: name)
     }
@@ -176,9 +183,7 @@ enum PanelMotion {
         pulse.timingFunctions = [.init(name: .easeOut), .init(name: .easeInEaseOut)]
         pulse.duration = quick
         layer.add(pulse, forKey: "panel.press")
-        if let button = view as? PanelActionButton {
-            PanelDepth.press(button, from: PanelDepth.pressState(button))
-        }
+        (view as? PanelPressDecorating)?.animatePressDecoration()
     }
 
     static func stop(in layer: CALayer?) {

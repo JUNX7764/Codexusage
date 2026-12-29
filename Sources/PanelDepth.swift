@@ -1,5 +1,11 @@
 import AppKit
 
+extension PanelActionButton: PanelPressDecorating {
+    func animatePressDecoration() {
+        PanelDepth.press(self, from: PanelDepth.pressState(self))
+    }
+}
+
 /// 只借用卡面、按钮与阅读区的几何信息。临时层不持有视图、文本、位图或业务模型。
 @MainActor
 enum PanelDepth {
@@ -94,7 +100,9 @@ enum PanelDepth {
         private let opacity: CGFloat
 
         static func clear(in stack: NSStackView) {
-            stack.layer?.sublayers?.first { $0.name?.hasPrefix("panel.fx.edge.") == true }?.removeFromSuperlayer()
+            for layer in stack.layer?.sublayers ?? [] where layer.name?.hasPrefix("panel.fx.edge.") == true {
+                layer.removeFromSuperlayer()
+            }
         }
 
         init?(_ card: NSView?, id: PanelCardID, in stack: NSStackView) {

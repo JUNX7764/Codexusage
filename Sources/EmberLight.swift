@@ -69,9 +69,17 @@ final class EmberLight: NSView {
         CATransaction.commit()
     }
 
-    func illuminate() {
+    /// 在旧卡离窗前取合成时钟。关闭、停止或自然结束后均无可接续的时刻。
+    var activeStart: CFTimeInterval? {
+        guard PanelMotion.allowsLight, window != nil, !visibleRect.isEmpty,
+              let trace = contour.animation(forKey: "panel.trace") else { return nil }
+        let start = contour.convertTime(trace.beginTime, to: nil)
+        return (0..<trace.duration).contains(CACurrentMediaTime() - start) ? start : nil
+    }
+
+    func illuminate(startedAt: CFTimeInterval = CACurrentMediaTime()) {
         guard PanelMotion.allowsLight, let percent, percent > 0, mark.contents != nil,
-              window != nil, !visibleRect.isEmpty else { return }
+              window != nil, !visibleRect.isEmpty, CACurrentMediaTime() - startedAt < PanelMotion.glow else { return }
         let power = sqrt(Double(percent) / 100)
         let duration = PanelMotion.glow
         // 透明终态的合成层可能被系统延后回收。只清理本轮，不碰再次打开后的新动画。
@@ -88,27 +96,18 @@ final class EmberLight: NSView {
             [0.54, 0.66, 0.73, 0.78, 0.85], [0.77, 0.87, 0.93, 0.97, 1], [0.82, 0.91, 0.96, 0.99, 1]
         ]
         PanelMotion.frames(contour, "locations", rings, at: [0, 0.16, 0.48, 0.68, 1],
-                           duration: duration, key: "trace", ease: false)
+                           duration: duration, key: "trace", ease: false, startedAt: startedAt)
         PanelMotion.frames(contour, "opacity", [0, power, power, 0, 0], at: [0, 0.13, 0.53, 0.72, 1],
-                           duration: duration, key: "light")
+                           duration: duration, key: "light", startedAt: startedAt)
         PanelMotion.frames(bloom, "opacity", [0, 0.14 * power, 0.86 * power, 0], at: [0, 0.18, 0.52, 1],
-                           duration: duration, key: "light")
+                           duration: duration, key: "light", startedAt: startedAt)
         // 轮廓落到底部才接上反光，横向铺开后收回中心。
         let times: [NSNumber] = [0, 0.57, 0.75, 1]
-        PanelMotion.frames(reflection, "opacity", [0, 0, power, 0], at: times, duration: duration, key: "light")
+        PanelMotion.frames(reflection, "opacity", [0, 0, power, 0], at: times,
+                           duration: duration, key: "light", startedAt: startedAt)
         PanelMotion.frames(reflection, "transform.scale.x", [0.12, 0.12, 1.72, 0.38], at: times,
-                           duration: duration, key: "shine")
+                           duration: duration, key: "shine", startedAt: startedAt)
         CATransaction.commit()
-    }
-
-    func fadeOut(from previous: EmberLight) {
-        guard PanelMotion.enabled, percent == nil, previous.percent != nil, let contents = previous.mark.contents else { return }
-        // 失效时模型层已无图形，只让上一枚图形消退，不保留旧光晕或交互。
-        let animation = CAKeyframeAnimation(keyPath: "contents")
-        animation.values = [contents, contents]
-        animation.duration = PanelMotion.content
-        mark.add(animation, forKey: "panel.retiringMark")
-        PanelMotion.animate(mark, "opacity", from: 0.75, to: 0, duration: PanelMotion.content, key: "dim")
     }
 
     override func draw(_ dirtyRect: NSRect) {
