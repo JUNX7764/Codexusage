@@ -54,6 +54,8 @@ app=./CodexUsage.app/Contents/MacOS/CodexUsage
 
 暖光额度条的尺寸由 `ExplorerQuotaBarMetrics` 统一定义。左右各留 21pt，首行高 7pt，其余行高 6pt，端部为半圆。只有 7 天额度时，该行仍是 7pt 主条。圆点直径 3.2pt，匀速参考线含 1pt 描边共 4×16pt，悬停差值线高 2pt。经典版额度条仍高 8pt。`--self-test` 检查低余额、零值、满额、刻度避让与差值线，`--visual-preview-ember-test` 校验概览、明细与单窗口实际布局。
 
+暖光面板用 `PanelMotion` 统一控制 125ms 按钮反馈、185ms 内容过渡、245ms 位置变化和 480ms 的一次性暖光。正式菜单栏沿用原绘制路径。动画只作用于显示层，布局和辅助功能读取最终值。关闭时移除动效并作废延迟回调。跨账号、不同截止时刻和失效数据不在新旧额度间插值，正常后台刷新不提示数值变化。局部开合只重建目标分区，视口内展开时按需露出前几行。
+
 在项目根目录执行以下命令。两个目标都需要 macOS 26 或更新的 SDK，应用最低部署版本仍为 macOS 13。
 
 ```bash
@@ -87,7 +89,13 @@ app=./CodexUsage.app/Contents/MacOS/CodexUsage
 mkdir -p .tmp
 "$app" --visual-preview-ember-sample --visual-preview-content --visual-preview-output="$PWD/.tmp/overview.png"
 "$app" --visual-preview-ember-sample --visual-preview-ember-pro --visual-preview-details --visual-preview-content --visual-preview-output="$PWD/.tmp/details.png"
+
+# 可选，随离线回归保存九张原生内容图，可附加 --visual-preview-dark --visual-preview-narrow
+mkdir -p .tmp/ember-scenes
+"$app" --visual-preview-ember-test --visual-preview-content --visual-preview-scenes="$PWD/.tmp/ember-scenes"
 ```
+
+`--visual-preview-ember-test` 在普通构建中对照菜单栏两行位图和辅助功能标签，并检查额度过渡中断、失效与恢复、减少动态效果、双日和双轮比较、局部展开、滚动恢复及设置。场景图只记录假数据内容视图的最终布局，不包含桌面、系统玻璃合成或动画过程。
 
 `--visual-preview-ember` 也可以搭配已有的三账号、Free、空态、过期、临近重置和等待确认夹具。`--visual-preview-ember-zero` 直接注入五小时窗口余量为零的样例。预览不验证真实账号授权、在线额度、用卡、安装或升级。
 

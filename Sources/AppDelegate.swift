@@ -913,7 +913,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelController.pinPreview()
             panelHoverController?.cancelPending()
         case .close:
-            panelController.close()
+            panelController.closeFromStatusItem()
         }
     }
 
@@ -943,6 +943,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button, let window = button.window else { return nil }
         let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
         return frame.width > 0 && frame.height > 0 ? frame : nil
+    }
+
+    /// 假数据走正式菜单栏路径。对照原生两行位图与无障碍文字，额外图标或换行都会被发现。
+    private func verifyEmberMenuBarForPreview() -> Bool {
+        guard visualPreview, let button = statusItem.button, let image = button.image else { return false }
+        if PanelPreview.emberApp { return button.accessibilityLabel() == "CodexUsage 暖光预览" }
+        let lines = barLines()
+        guard let weekly = lines.1, lines.0.label == "5H", weekly.label == "7D" else { return false }
+        let expected = StackImage.make(line1: lines.0, line2: weekly)
+        guard let actual = image.tiffRepresentation, let reference = expected.tiffRepresentation else { return false }
+        return button.title.isEmpty && image.size == expected.size && image.size.height == 21 &&
+            button.accessibilityLabel() == "Codex 用量，5H 86%，7D 64%" &&
+            actual == reference
     }
 
     /// 悬停开合时序回归（--visual-preview-hover-test）：几何与指针位置全部注入固定值，
@@ -979,6 +992,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if panelController.isOpen { panelController.close() }
         wait(0.3)
         expectShown(false, "initial-close")
+
+        // 快速划过即使延时任务已经排队，离开后也不得闪开。
+        pointAt(iconRect.midX, iconRect.midY)
+        hover.iconEntered()
+        wait(0.05)
+        hover.iconExited()
+        pointAt(45, 55)
+        wait(0.26)
+        expectShown(false, "fast-pass-stays-closed")
 
         // 1. 图标驻留 0.2s 才打开；0.1s 不开
         pointAt(iconRect.midX, iconRect.midY)
@@ -1025,8 +1047,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu(force: true)
         guard panelController.checkHoverPresentation(masked: true) else { fail("pin or refresh exposed email") }
 
+        // 快速反向点击撤销退场，过期的任务不能再收掉面板。
+        if panelController.usesEmber, PanelMotion.enabled {
+            togglePanel()
+            togglePanel()
+            wait(0.22)
+            expectShown(true, "cancel-close")
+        }
         // 5. pin 后再点 → 关闭
         togglePanel()
+        if panelController.usesEmber { wait(0.25) }
         expectShown(false, "second-click-closes")
 
         // 6. 面板内点击=pin（local monitor 置位）→ 离开面板不收
@@ -1040,6 +1070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         expectShown(true, "panel-click-pinned-survives-exit")
         guard panelController.checkHoverPresentation(masked: true) else { fail("panel click exposed email") }
         togglePanel()
+        if panelController.usesEmber { wait(0.25) }
         expectShown(false, "close-after-panel-pin")
 
         // 7. ⚙ 设置菜单开关：运行时即时生效（preview 不落盘，断言只验证翻转本身）
@@ -2473,7 +2504,7 @@ extension AppDelegate {
         withAnchoredPreview { [weak self] in
             guard let self else { return }
             if arguments.contains("--visual-preview-ember-test") {
-                guard self.panelController.verifyEmberForPreview() else {
+                guard self.verifyEmberMenuBarForPreview(), self.panelController.verifyEmberForPreview() else {
                     fputs("CodexUsage Ember panel: FAIL\n", stderr)
                     exit(1)
                 }

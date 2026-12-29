@@ -16,6 +16,28 @@ final class PanelDisclosureButton: NSButton {
 /// 折叠可点击整行，内嵌周期和说明控件仍独立处理。
 final class PanelHeadingRow: NSStackView {
     weak var disclosure: NSButton?
+    private var hoverArea: NSTrackingArea?
+    var ember = false
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard ember else { return }
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+    override func mouseEntered(with event: NSEvent) { highlightRow(true) }
+    override func mouseExited(with event: NSEvent) { highlightRow(false) }
+    private func highlightRow(_ active: Bool) {
+        guard ember else { return }
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        let old = layer?.backgroundColor ?? NSColor.clear.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(active ? 0.09 : 0).cgColor
+        }
+        PanelMotion.background(layer, from: old)
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
         if hit is NSButton || hit is PanelPeriodSelector { return hit }
@@ -36,6 +58,7 @@ enum PanelSectionHeading {
                      summaryColor: NSColor? = nil, preview: EmberSummary? = nil) -> NSStackView {
         let ember = PanelUI.ember
         let row = PanelHeadingRow()
+        row.ember = ember
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -109,6 +132,28 @@ enum PanelSectionHeading {
 }
 
 final class PanelPeriodSelector: NSStackView {
+    private let ember = PanelUI.ember
+    private let selection = CALayer()
+    var selectionFrame: CGRect { selection.presentation()?.frame ?? selection.frame }
+    var isSliding: Bool { selection.animation(forKey: "panel.period") != nil }
+
+    func slide(from frame: CGRect) {
+        guard ember, frame.width > 0, selection.frame.width > 0, frame != selection.frame else { return }
+        PanelMotion.animate(selection, "position.x", from: frame.midX, to: selection.position.x,
+                            duration: PanelMotion.travel, key: "period")
+        PanelMotion.animate(selection, "bounds.size.width", from: frame.width, to: selection.bounds.width,
+                            duration: PanelMotion.travel, key: "periodWidth")
+    }
+
+    override func layout() {
+        super.layout()
+        guard ember, let button = arrangedSubviews.compactMap({ $0 as? ToolPeriodButton }).first(where: \.selectedPeriod) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        selection.frame = button.frame
+        CATransaction.commit()
+    }
+
     init() {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -119,12 +164,21 @@ final class PanelPeriodSelector: NSStackView {
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
+        if ember {
+            selection.cornerRadius = 5
+            selection.borderWidth = PanelMotion.contrast ? 1 : 0.5
+            layer?.addSublayer(selection)
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+            if ember {
+                selection.backgroundColor = PanelSurface.fill.cgColor
+                selection.borderColor = EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 1 : 0.20).cgColor
+                layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(0.09).cgColor
+            } else { layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor }
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -134,7 +188,8 @@ final class PanelPeriodSelector: NSStackView {
 }
 
 final class ToolPeriodButton: NSButton {
-    private let selectedPeriod: Bool
+    fileprivate let selectedPeriod: Bool
+    private let ember = PanelUI.ember
     private var hovered = false { didSet { needsDisplay = true } }
     private var hoverTrackingArea: NSTrackingArea?
     override var acceptsFirstResponder: Bool { true }
@@ -147,7 +202,7 @@ final class ToolPeriodButton: NSButton {
         isBordered = false; wantsLayer = true; layer?.cornerRadius = 5
         translatesAutoresizingMaskIntoConstraints = false
         font = .systemFont(ofSize: 10, weight: selected ? .semibold : .regular)
-        contentTintColor = selected ? PanelAccent.codex.color : .secondaryLabelColor
+        contentTintColor = selected ? (ember ? EmberPalette.ink : PanelAccent.codex.color) : .secondaryLabelColor
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel("\(context)，\(title)")
         setAccessibilityValue(selected ? 1 : 0)
@@ -155,8 +210,10 @@ final class ToolPeriodButton: NSButton {
         heightAnchor.constraint(equalToConstant: 20).isActive = true
     }
     override func updateLayer() {
+        let previous = layer?.backgroundColor
+        defer { if ember { PanelMotion.background(layer, from: previous) } }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if selectedPeriod {
+            if selectedPeriod && !ember {
                 layer?.backgroundColor = PanelSurface.fill.cgColor
                 layer?.borderWidth = 0.5
                 layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
@@ -238,12 +295,14 @@ final class TokenBucketRow: NSButton {
         if event.keyCode == 49 || event.keyCode == 36 { performClick(nil) } else { super.keyDown(with: event) }
     }
     private let cells: TokenDetailRow
+    private let expandedEmber: Bool
     private var hovered = false { didSet { needsDisplay = true } }
     private var hoverTrackingArea: NSTrackingArea?
     override var wantsUpdateLayer: Bool { true }
 
     init(bucket: UsagePanelModel.TokenBucket, accent: PanelAccent, expanded: Bool,
          columnTitles: [String], tag: Int, target: AnyObject, action: Selector) {
+        expandedEmber = PanelUI.ember && expanded
         cells = TokenDetailRow(values: [(expanded ? "⌄ " : "› ") + bucket.summaryLabel, bucket.total, bucket.input, bucket.output],
             header: false, accent: accent)
         super.init(frame: .zero)
@@ -275,9 +334,12 @@ final class TokenBucketRow: NSButton {
     }
 
     override func updateLayer() {
+        let previous = layer?.backgroundColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered && isEnabled ? 0.08 : 0).cgColor
+            let color = expandedEmber ? EmberPalette.ink : NSColor.labelColor
+            layer?.backgroundColor = color.withAlphaComponent(hovered && isEnabled ? 0.12 : expandedEmber ? 0.07 : 0).cgColor
         }
+        PanelMotion.background(layer, from: previous)
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -305,7 +367,7 @@ final class TokenBucketRow: NSButton {
         let highlighted = layer?.backgroundColor?.alpha ?? 0
         hovered = false; updateLayer()
         let cleared = layer?.backgroundColor?.alpha ?? 0
-        return highlighted > 0 && cleared == 0 && !trackingAreas.isEmpty
+        return highlighted > cleared && !trackingAreas.isEmpty
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -353,6 +415,7 @@ final class TokenSectionView: NSView {
                         let detail = TokenDetailRow(values: [tokenModel.name, tokenModel.total,
                             tokenModel.input, tokenModel.output], header: false,
                             accent: model.accent, modelDetail: true)
+                        detail.identifier = .init("ember.detail.\(index).\(modelIndex)")
                         PanelUI.addFullWidth(detail, to: root)
                         if modelIndex == bucket.models.count - 1 { root.setCustomSpacing(8, after: detail) }
                     }

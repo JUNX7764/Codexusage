@@ -23,7 +23,7 @@ enum PanelPreview {
 
 enum EmberPalette {
     static let inset: CGFloat = 21
-    static let top = PanelVisuals.rgb(0x1D1F28)
+    static let top = PanelVisuals.rgb(0x201F24)
     static let caption = PanelVisuals.rgb(0xEFE9E5)
     static let muted = PanelVisuals.rgb(0xDBD4CF)
     static let gold = PanelVisuals.rgb(0xFFD2A4)
@@ -32,11 +32,17 @@ enum EmberPalette {
     static let ink = NSColor(name: nil) { appearance in
         PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFCA9E : 0x904419)
     }
+    static let success = NSColor(name: nil) { appearance in
+        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0x94DAB9 : 0x226847)
+    }
+    static let error = NSColor(name: nil) { appearance in
+        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFA892 : 0x9F321C)
+    }
     static let secondary = NSColor(name: nil) { appearance in
         PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xBDBBC0 : 0x645F60)
     }
     static let paper = NSColor(name: nil) { appearance in
-        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0x201F23 : 0xFEFDFC)
+        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0x232225 : 0xFFFDFA)
     }
 }
 
@@ -138,6 +144,18 @@ struct EmberAccountTab {
             return Self(source: account.source, name: names[index], plan: subscription, subtitle: usage.text,
                         current: account.isCurrent, remaining: usage.ring, accessibility: spoken)
         }
+    }
+}
+
+/// 冠部固定在滚动内容上方，底色与额度区上缘一致。
+final class EmberCrown: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard !PanelMotion.contrast else { return }
+        NSGradient(starting: EmberPalette.top, ending: PanelVisuals.rgb(0x1C1E25))?
+            .draw(in: bounds, angle: 90)
+        NSColor.white.withAlphaComponent(0.08).setFill()
+        CGRect(x: 0, y: bounds.maxY - 0.5, width: bounds.width, height: 0.5).fill()
     }
 }
 
@@ -244,12 +262,37 @@ private final class EmberAccountRing: NSView {
 final class EmberAccountBar: NSView {
     let tabs: [EmberAccountTab]
     private let select: (AccountSource) -> Void
+    private let lens = CAGradientLayer()
+    private let rim = CAGradientLayer()
+    private var selectedContent: NSStackView?
+    private var selectedRing: NSView?
+    private var selectedIndex: Int? { tabs.firstIndex(where: \.current) }
+    var lensPosition: CGFloat { lens.presentation()?.position.x ?? lens.position.x }
+    var isSliding: Bool { lens.animation(forKey: "panel.choice") != nil }
 
     init(tabs: [EmberAccountTab], width: CGFloat, select: @escaping (AccountSource) -> Void) {
         self.tabs = tabs
         self.select = select
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        lens.cornerRadius = 10
+        lens.cornerCurve = .continuous
+        lens.startPoint = CGPoint(x: 0, y: 1)
+        lens.endPoint = CGPoint(x: 1, y: 0)
+        if PanelMotion.opaque || PanelMotion.contrast {
+            lens.colors = [PanelVisuals.rgb(0x534339).cgColor, PanelVisuals.rgb(0x403534).cgColor]
+        } else {
+            lens.colors = [PanelVisuals.rgb(0xFFDFBA, alpha: 0.145).cgColor,
+                           PanelVisuals.rgb(0xFFC283, alpha: 0.108).cgColor]
+        }
+        lens.borderWidth = PanelMotion.contrast ? 1.25 : 0.65
+        lens.borderColor = EmberPalette.gold.withAlphaComponent(PanelMotion.contrast ? 1 : 0.27).cgColor
+        rim.startPoint = CGPoint(x: 0, y: 0.5)
+        rim.endPoint = CGPoint(x: 1, y: 0.5)
+        rim.colors = [0.0, 0.8, 1.0, 0.8, 0.0].map { EmberPalette.gold.withAlphaComponent($0).cgColor }
+        lens.addSublayer(rim)
+        layer?.addSublayer(lens)
         let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 0)
         row.distribution = .fillEqually
         addSubview(row)
@@ -269,7 +312,7 @@ final class EmberAccountBar: NSView {
             (button.cell as? NSButtonCell)?.highlightsBy = []
             button.style = .darkHeader
             button.wantsLayer = true
-            button.layer?.cornerRadius = 5
+            button.layer?.cornerRadius = 10
             button.capturesContentClicks = true
             button.pointingHandCursor = true
             button.identifier = .init("quota-account-\(tab.source.encoded)")
@@ -315,8 +358,11 @@ final class EmberAccountBar: NSView {
             PanelUI.addFullWidth(subtitle, to: text)
             let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: gap)
             if showRing {
-                content.addArrangedSubview(EmberAccountRing(tab, size: ringSize))
+                let ring = EmberAccountRing(tab, size: ringSize)
+                content.addArrangedSubview(ring)
+                if tab.current { selectedRing = ring }
             }
+            if tab.current { selectedContent = text }
             content.addArrangedSubview(text)
             button.addSubview(content)
             NSLayoutConstraint.activate([
@@ -333,14 +379,35 @@ final class EmberAccountBar: NSView {
         select(tabs[sender.tag].source)
     }
     required init?(coder: NSCoder) { nil }
-    override func draw(_ dirtyRect: NSRect) {
-        guard !tabs.isEmpty else { return }
-        NSColor.white.withAlphaComponent(0.16).setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-        guard let index = tabs.firstIndex(where: \.current) else { return }
+    override func layout() {
+        super.layout()
+        guard let index = selectedIndex else { lens.isHidden = true; return }
         let width = bounds.width / CGFloat(tabs.count)
-        EmberPalette.gold.setFill()
-        NSBezierPath(roundedRect: NSRect(x: CGFloat(index) * width, y: 0, width: width, height: 2),
-                     xRadius: 1, yRadius: 1).fill()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lens.frame = NSRect(x: CGFloat(index) * width, y: 3, width: width, height: max(0, bounds.height - 4))
+        rim.frame = CGRect(x: 12, y: 0, width: max(0, width - 24), height: 1.5)
+        CATransaction.commit()
+    }
+
+    func slide(from old: EmberAccountBar, switching: Bool) {
+        guard PanelMotion.enabled, selectedIndex != nil, old.selectedIndex != nil,
+              old.tabs.count == tabs.count, switching || old.isSliding else { return }
+        layoutSubtreeIfNeeded()
+        let x = old.lensPosition
+        if abs(x - lens.position.x) > 0.5 {
+            PanelMotion.animate(lens, "position.x", from: x, to: lens.position.x,
+                                duration: PanelMotion.travel, key: "choice")
+        }
+        if switching {
+            if let selectedRing { PanelMotion.press(selectedRing) }
+            if let selectedContent { PanelMotion.enter(selectedContent, down: 2) }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let edge = NSColor.white.withAlphaComponent(PanelMotion.contrast ? 0.55 : 0.13)
+        NSGradient(colors: [edge.withAlphaComponent(0), edge, edge, edge.withAlphaComponent(0)])?
+            .draw(in: NSRect(x: 0, y: 0, width: bounds.width, height: 1), angle: 0)
     }
 }

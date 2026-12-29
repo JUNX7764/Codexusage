@@ -265,7 +265,7 @@ final class PanelHoverController {
         pendingWork = nil
     }
 
-    private func schedule(_ transition: PanelHoverIntent.Transition) {
+    private func schedule(_ transition: PanelHoverIntent.Transition, bridgeGrace: Bool = false) {
         cancelPending()
         let token = intent.begin(transition)
         let delay = transition == .show ? Self.showDelay : Self.hideDelay
@@ -273,7 +273,7 @@ final class PanelHoverController {
             guard let self, self.intent.consume(token) else { return }
             switch transition {
             case .show: self.fireShow()
-            case .hide: self.fireHide()
+            case .hide: self.fireHide(bridgeGrace: bridgeGrace)
             }
         }
         pendingWork = work
@@ -288,7 +288,7 @@ final class PanelHoverController {
         performShow()
     }
 
-    private func fireHide() {
+    private func fireHide(bridgeGrace: Bool) {
         guard isEnabled, isPanelShown(), presentedByHover() else { return }
         // 面板内拖拽滑块/按钮或 `···` 菜单跟踪期间指针在面板外是正常交互，挂起重判
         if NSEvent.pressedMouseButtons != 0 || RunLoop.current.currentMode == .eventTracking {
@@ -298,10 +298,10 @@ final class PanelHoverController {
         let geometry = PanelHoverGeometry(statusItemFrame: statusItemFrame(),
                                           panelFrames: [panelFrame()].compactMap { $0 })
         let point = pointerLocation()
-        if geometry.containsPanel(point) { return }   // 指针在面板内但无事件（异常态）：保持打开，不空转重排
+        if geometry.containsPanel(point) || geometry.containsStatusItem(point) { return }
         if geometry.isWithinHoverArea(point) {
-            schedule(.hide)   // 仍在桥区/图标上：继续重判；移入面板或图标由 tracking 事件取消
-            return
+            // 桥区没有 tracking 事件。再给一次跨越时间，静止在边缘不永久轮询。
+            if !bridgeGrace { schedule(.hide, bridgeGrace: true); return }
         }
         performHide()
     }

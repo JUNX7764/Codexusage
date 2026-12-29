@@ -4,7 +4,15 @@ import AppKit
 final class QuotaCycleUIState {
     var browser = QuotaCycleBrowser()
     var hover: UUID?
-    func reset() { browser = QuotaCycleBrowser(); hover = nil }
+    var baseline: UUID?
+    var current: UUID? { hover ?? browser.selectedCycleID }
+    func clearComparison() { baseline = nil; hover = nil }
+    func reset() { browser = QuotaCycleBrowser(); clearComparison() }
+    func reconcile() {
+        let visible = browser.visible
+        if !visible.contains(where: { $0.id == hover }) { hover = nil }
+        if !browser.records.contains(where: { $0.id == baseline }) { baseline = nil }
+    }
 }
 
 final class QuotaCycleHistoryView: NSView {
@@ -19,6 +27,8 @@ final class QuotaCycleHistoryView: NSView {
     private let legend = NSTextField(labelWithString: "")
     private let detail1 = NSTextField(labelWithString: "")
     private let chart: QuotaCycleChart
+    private let ember = PanelUI.ember
+    private let comparison = NSTextField(labelWithString: "")
     private lazy var contentHeight = heightAnchor.constraint(equalToConstant: 132)
     override var isFlipped: Bool { true }
 
@@ -31,6 +41,15 @@ final class QuotaCycleHistoryView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         contentHeight.isActive = true
         for view in [earlier, newer, more, legend, detail1, chart] { addSubview(view) }
+        if ember {
+            contentHeight.constant = 152
+            comparison.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            comparison.textColor = EmberPalette.ink
+            comparison.lineBreakMode = .byTruncatingTail
+            comparison.identifier = .init("ember.cycleComparison")
+            comparison.allowsExpansionToolTips = true
+            addSubview(comparison)
+        }
         for button in [earlier, newer, more] { button.bezelStyle = .inline; button.target = self; button.font = .systemFont(ofSize: 11) }
         earlier.action = #selector(showEarlier); newer.action = #selector(showNewer); more.action = #selector(showMore)
         earlier.setAccessibilityLabel("更早的额度周期"); newer.setAccessibilityLabel("更新的额度周期")
@@ -60,6 +79,7 @@ final class QuotaCycleHistoryView: NSView {
         newer.frame = NSRect(x: width - 26, y: 0, width: 24, height: 19)
         chart.frame = NSRect(x: 0, y: 21, width: width, height: 94)
         detail1.frame = NSRect(x: 0, y: 117, width: width, height: 15)
+        if ember { comparison.frame = NSRect(x: 0, y: 133, width: width, height: 18) }
     }
     func update(snapshot: QuotaCycleSnapshot, now: Date) {
         self.snapshot = snapshot
@@ -75,10 +95,12 @@ final class QuotaCycleHistoryView: NSView {
             && chart.frame.width <= bounds.width
     }
     private func refresh() {
+        state.reconcile()
         let records = state.browser.records
+        comparison.isHidden = records.isEmpty
         if chart.isHidden != records.isEmpty {
             for view in [chart, legend, earlier, newer] as [NSView] { view.isHidden = records.isEmpty }
-            contentHeight.constant = records.isEmpty ? 19 : 132
+            contentHeight.constant = records.isEmpty ? 19 : (ember ? 152 : 132)
             needsLayout = true
         }
         let visible = state.browser.visible
@@ -92,7 +114,19 @@ final class QuotaCycleHistoryView: NSView {
             let lines = Self.detail(cycle, pending: pending, now: now)
             let status = !snapshot.isSaved ? "历史未保存 · " : (snapshot.isLoading ? "正在读取历史 · " : "")
             detail1.stringValue = status + lines.0
-            let fullDescription = status + Self.fullDescription(cycle, pending: pending, now: now)
+            var fullDescription = status + Self.fullDescription(cycle, pending: pending, now: now)
+            if ember {
+                let prior = comparison.stringValue
+                if let base = records.first(where: { $0.id == state.baseline }) {
+                    comparison.stringValue = Self.comparisonText(base: base, target: cycle)
+                } else {
+                    comparison.stringValue = lines.1
+                }
+                if prior != comparison.stringValue, !prior.isEmpty, state.baseline != nil {
+                    PanelMotion.reveal(comparison, duration: PanelMotion.quick, from: 0.65)
+                }
+                if state.baseline != nil { fullDescription += "，" + comparison.stringValue }
+            }
             detail1.toolTip = fullDescription
             detail1.setAccessibilityHelp(fullDescription)
             chart.setAccessibilityValue(fullDescription)
@@ -107,16 +141,33 @@ final class QuotaCycleHistoryView: NSView {
             chart.setAccessibilityValue(nil)
         }
         chart.needsDisplay = true
+        chart.positionCursor(animated: true)
     }
+
+    static func comparisonText(base: QuotaCycleRecord, target: QuotaCycleRecord) -> String {
+        func label(_ record: QuotaCycleRecord) -> String {
+            let prefix = record.inferredStartAt == nil ? "" : "~"
+            return prefix + date(record.inferredStartAt ?? record.firstObservedAt, format: "MM/dd")
+        }
+        if base.id == target.id { return "已固定 " + label(base) + " · 选择另一轮比较已用比例" }
+        let delta = (target.lastObservedUsedPercent - base.lastObservedUsedPercent) * 10
+        let points = delta.rounded() / 10
+        let amount = String(format: "%.1f", abs(points)).replacingOccurrences(of: ".0", with: "")
+        let sign = points > 0 ? "+" : points < 0 ? "−" : ""
+        return label(base) + " → " + label(target) + " · 已用 " + sign + amount + " 个百分点"
+    }
+
     @objc private func showEarlier() {
         state.hover = nil; state.browser.earlier()
         if let id = state.browser.visible.last?.id { state.browser.select(id) }
         refresh()
+        if ember { PanelMotion.enter(chart) }
     }
     @objc private func showNewer() {
         state.hover = nil; state.browser.newer()
         if let id = state.browser.visible.last?.id { state.browser.select(id) }
         refresh()
+        if ember { PanelMotion.enter(chart) }
     }
     @objc private func showMore() { state.browser.loadEarlier(); refresh() }
     // 展示用 formatter 按线程与格式缓存（Fmt 同款约定）：悬停与面板重建每轮调用十几次
@@ -189,6 +240,41 @@ final class QuotaCycleChart: NSView {
     private var snapshot: QuotaCycleSnapshot
     private var now: Date
     var changed: (() -> Void)?
+    private let cursor = PanelCursor()
+    private let ember = PanelUI.ember
+
+    func positionCursor(animated: Bool) {
+        guard ember else { return }
+        let visible = state.browser.visible
+        let width = max(1, (bounds.width - 22) / 6)
+        let frame = visible.firstIndex { $0.id == state.current }.map {
+            CGRect(x: 22 + CGFloat($0 + 6 - visible.count) * width, y: 0, width: width, height: 64)
+        }
+        cursor.follow(in: self, frame: frame, color: EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 0.20 : 0.10),
+                      animated: animated)
+    }
+
+    override func layout() { super.layout(); positionCursor(animated: false) }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        positionCursor(animated: false)
+    }
+
+    private func select(_ id: UUID) {
+        state.browser.select(id)
+        if ember { state.baseline = state.baseline == id ? nil : id }
+        state.hover = nil
+        changed?()
+    }
+
+    @discardableResult func cancelComparison() -> Bool {
+        guard ember, state.baseline != nil else { return false }
+        state.clearComparison()
+        if let last = state.browser.visible.last { state.browser.select(last.id) }
+        changed?()
+        return true
+    }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     static func isCurrent(_ cycle: QuotaCycleRecord, snapshot: QuotaCycleSnapshot) -> Bool { snapshot.state.current?.id == cycle.id }
@@ -199,7 +285,7 @@ final class QuotaCycleChart: NSView {
     init(state: QuotaCycleUIState, snapshot: QuotaCycleSnapshot, now: Date) {
         self.state = state; self.snapshot = snapshot; self.now = now; super.init(frame: .zero)
         setAccessibilityElement(true); setAccessibilityRole(.group)
-        setAccessibilityLabel("额度周期图，使用左右方向键选择周期")
+        setAccessibilityLabel("额度周期图，使用左右方向键选择周期" + (ember ? "，空格固定比较已用比例，Esc 取消" : ""))
     }
     required init?(coder: NSCoder) { fatalError() }
     func update(snapshot: QuotaCycleSnapshot, now: Date) {
@@ -231,9 +317,15 @@ final class QuotaCycleChart: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         guard let selected = cycle(at: event) else { return }
-        window?.makeFirstResponder(self); state.browser.select(selected.id); state.hover = nil; changed?()
+        window?.makeFirstResponder(self)
+        select(selected.id)
     }
     override func keyDown(with event: NSEvent) {
+        if ember, [36, 49].contains(event.keyCode), let id = state.current {
+            if !event.isARepeat { select(id) }
+            return
+        }
+        if event.keyCode == 53, cancelComparison() { return }
         guard event.keyCode == 123 || event.keyCode == 124 else { super.keyDown(with: event); return }
         let records = state.browser.records
         guard !records.isEmpty else { return }
@@ -258,7 +350,8 @@ final class QuotaCycleChart: NSView {
             item.setAccessibilityRole(.button)
             let full = QuotaCycleHistoryView.fullDescription(cycle, pending: snapshot.state.current?.id == cycle.id ? snapshot.state.pendingTransition : nil, now: now)
             item.setAccessibilityLabel((Self.isCurrent(cycle, snapshot: snapshot) ? "当前轮次，" : "") + full)
-            item.onPress = { [weak self] in self?.state.browser.select(cycle.id); self?.state.hover = nil; self?.changed?() }
+            if ember { item.setAccessibilityValue(state.baseline == cycle.id ? "比较基准" : "按下固定为基准") }
+            item.onPress = { [weak self] in self?.select(cycle.id) }
             return item
         }
     }
@@ -269,7 +362,8 @@ final class QuotaCycleChart: NSView {
         ("100%" as NSString).draw(at: NSPoint(x: 0, y: 0), withAttributes: attrs)
         for (i, cycle) in visible.enumerated() {
             let x = 22 + CGFloat(i + 6 - visible.count) * width
-            if cycle.id == (state.hover ?? state.browser.selectedCycleID) {
+            let base = ember && cycle.id == state.baseline
+            if !ember && cycle.id == state.current {
                 PanelAccent.codex.color.withAlphaComponent(0.09).setFill()
                 NSBezierPath(roundedRect: NSRect(x: x, y: 0, width: width, height: 64), xRadius: 4, yRadius: 4).fill()
             }
@@ -282,9 +376,15 @@ final class QuotaCycleChart: NSView {
             if let fill = geometry.fill {
                 NSGraphicsContext.saveGraphicsState()
                 trackPath.addClip()
-                PanelAccent.codex.color.setFill()
+                let color: NSColor = base ? .labelColor : (ember && cycle.id == state.current ? EmberPalette.ink : PanelAccent.codex.color)
+                color.setFill()
                 NSBezierPath(roundedRect: fill, xRadius: 2, yRadius: 2).fill()
                 NSGraphicsContext.restoreGraphicsState()
+            }
+            if base {
+                NSColor.labelColor.setFill()
+                NSBezierPath(roundedRect: CGRect(x: geometry.track.minX, y: 61, width: geometry.track.width, height: 2),
+                             xRadius: 1, yRadius: 1).fill()
             }
             let date = cycle.inferredStartAt ?? cycle.firstObservedAt
             let label = (cycle.inferredStartAt == nil ? "" : "~") + QuotaCycleHistoryView.date(date, format: "MM/dd")

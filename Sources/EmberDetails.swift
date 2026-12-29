@@ -198,6 +198,7 @@ final class EmberTrendView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func update(_ day: DailyUsageComparison.Reading?, text: String) {
+        let previous = title.stringValue
         let today = day?.isToday ?? true
         title.stringValue = today ? (account ? "今日暂计" : "今日用量") :
             String((day?.date ?? "").suffix(5)).replacingOccurrences(of: "-", with: "/")
@@ -214,6 +215,9 @@ final class EmberTrendView: NSView {
         // 标题、读数、单位不能互相挤掉半个词，图表滑动时保持字号稳定。
         let available = readingWidth - title.intrinsicContentSize.width - unit.intrinsicContentSize.width
         unit.isHidden = value.stringValue == "—" || value.intrinsicContentSize.width > available
+        if previous != title.stringValue, !previous.isEmpty {
+            PanelMotion.reveal(value, duration: PanelMotion.quick, from: 0.72)
+        }
         value.setAccessibilityValue(text)
         value.setAccessibilityHelp(day?.date)
     }

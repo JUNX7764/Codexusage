@@ -2599,6 +2599,24 @@ enum CodexOfflineRegression {
                 try checkQuotaDots(.fiveHour, count: 4, muted: true)
                 try checkQuotaDots(nil, count: 0)
                 try checkEmberQuotaBars()
+                try PanelMotion.$simplified.withValue(true) {
+                    let layer = CALayer()
+                    PanelMotion.animate(layer, "opacity", from: 0, to: 1, duration: PanelMotion.travel, key: "test")
+                    try expect(!PanelMotion.enabled && PanelMotion.contrast && PanelMotion.opaque &&
+                               layer.animationKeys()?.isEmpty != false, "accessibility must suppress transitions")
+                }
+                let bridge = QuotaCycleUIState()
+                let history = QuotaCyclePreviewFixture.make(count: 3)
+                bridge.browser.update(history.state.closed)
+                let early = bridge.browser.records[0], late = bridge.browser.records[1]
+                try expect(QuotaCycleHistoryView.comparisonText(base: early, target: late).contains("已用 −19 个百分点")
+                           && QuotaCycleHistoryView.comparisonText(base: late, target: early).contains("已用 +19 个百分点"),
+                           "quota history must compare used percentages")
+                bridge.baseline = early.id
+                bridge.hover = late.id
+                bridge.browser.update([])
+                bridge.reconcile()
+                try expect(bridge.baseline == nil && bridge.hover == nil, "invalid cycle selections survived refresh")
                 let five = UsagePanelModel.Quota(title: "5 小时窗口", resetText: "", remaining: 19, notices: [], pace: 0.45)
                 var waiting = five
                 waiting.resetPresentation = expired

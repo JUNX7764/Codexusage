@@ -46,6 +46,29 @@ enum EmberRegression {
             allowance: QuotaPace.fiveHour.allowance(usedPercent: 100), kind: .fiveHour)
         try check(window.liveRemaining == 0 && QuotaOverview.comparison(for: window)?.difference == -60,
                   "true zero discarded")
+        var revised = window
+        revised.remaining = 82
+        func transition(_ next: UsagePanelModel.Quota, sameAccount: Bool = true, manual: Bool = true) -> QuotaTransition {
+            QuotaTransition.resolve(from: window, to: next, sameAccount: sameAccount, manual: manual)
+        }
+        try check(transition(window) == .unchanged && transition(revised) == .value &&
+                  transition(revised, manual: false) == .replace &&
+                  transition(revised, sameAccount: false) == .replace, "refresh / account animation isolation")
+        revised.resetPresentation = QuotaOverview.resetPresentation(now + 601, now: now)
+        try check(transition(revised) == .replace, "reset time drift must not interpolate")
+        revised.remaining = 100
+        revised.resetPresentation = QuotaOverview.resetPresentation(now + 18000, now: now)
+        try check(transition(revised) == .renewed &&
+                  QuotaTransition.resolve(from: revised, to: revised, sameAccount: true, manual: true) == .unchanged,
+                  "renewal feedback repeated")
+        revised.notices = [.stale(nil)]
+        try check(transition(revised) == .expired, "expired reading should dim")
+        revised.notices = []
+        revised.remaining = nil
+        try check(transition(revised) == .expired, "missing substituted for zero")
+        revised.remaining = 80
+        revised.resetPresentation = nil
+        try check(transition(revised) == .replace, "unknown period interpolated")
         window.notices = [.init(text: "说明", level: .info)]
         try check(window.liveRemaining == 0 && QuotaOverview.comparison(for: window)?.remaining == 0,
                   "informational notice hid a live reading")
@@ -195,7 +218,7 @@ enum EmberRegression {
            button(PanelActionButton.refreshID.rawValue)?.keyEquivalent == "r",
            button(details)?.accessibilityLabel() == "查看明细", views(TokenBucketRow.self).isEmpty,
            views(MaterialFace.self).isEmpty else { return fail("overview, white tabs and controls") }
-        guard quotaGeometry([7, 6]) else { return fail("overview quota geometry") }
+        guard quotaGeometry([7, 6]), panel.captureEmberScene("01-overview") else { return fail("overview quota geometry") }
         let check = panel.onCheckUpdate
         var checks = 0
         panel.onCheckUpdate = { checks += 1 }
@@ -206,7 +229,7 @@ enum EmberRegression {
               hero.explanation.stringValue.contains("折合") else { return fail("quota focus") }
         second.performClick(nil)
         window.makeFirstResponder(nil)
-        guard second.meter.showsComparison, hero.cancelSelection(), !hero.cancelSelection()
+        guard second.meter.showsComparison, panel.captureEmberScene("02-pace"), hero.cancelSelection(), !hero.cancelSelection()
         else { return fail("pin and release") }
         guard let chart = views(DailyUsageChart.self).first else { return fail("missing chart") }
         func chartTop() -> CGFloat {
@@ -222,7 +245,7 @@ enum EmberRegression {
         guard panel.showChartHoverForPreview(index: 27), chart.axisComparison?.contains("→") == true else {
             return fail("inline date comparison")
         }
-        guard click(details), quotaGeometry([7, 6]), chart.selectedIndexForPreview == 27, chart.axisComparison == nil,
+        guard panel.captureEmberScene("03-days"), click(details), quotaGeometry([7, 6]), chart.selectedIndexForPreview == 27, chart.axisComparison == nil,
               let message = views(NSTextField.self).first(where: { $0.identifier?.rawValue == "daily-comparison-message" }),
               !message.isHidden, message.stringValue.contains("→"), chart.cancelComparison(), message.isHidden,
               button(details)?.accessibilityLabel() == "收起明细",
@@ -244,6 +267,8 @@ enum EmberRegression {
         }) else { return fail("tools did not open") }
         close.performClick(nil)
         guard click("quota-account-cli"), entries() == ["72%"], quotaGeometry([7]), panel.dailyReadingForPreview == local,
+              views(EmberAccountBar.self).first?.isSliding == PanelMotion.enabled,
+              views(EmberReading.self).first?.meter.isTransitioning == false,
               verifyTabs(in: root, values: ["5H 86% · 7D 64%", "5H — · 7D 72%"], plans: ["Plus", "Pro"]),
               views(NSTextField.self).contains(where: { $0.stringValue == "1 张" }),
               views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 28%" }),

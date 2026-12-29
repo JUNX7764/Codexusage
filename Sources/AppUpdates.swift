@@ -226,6 +226,7 @@ final class UpdateProgressRowView: NSView {
     private let status = PanelUI.label("", size: 12, weight: .semibold, wrapping: false)
     private let detail = PanelUI.label("", size: 10, color: .secondaryLabelColor)
     private let bar = NSProgressIndicator()
+    private var lastPhase: UpdateProgressController.Phase?
     private var observer: NSObjectProtocol?
     var onHeightMayChange: (() -> Void)?
 
@@ -252,9 +253,18 @@ final class UpdateProgressRowView: NSView {
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { sync() } else { bar.stopAnimation(nil) }
+    }
+
     private func sync() {
         let controller = UpdateProgressController.shared
         let wasHidden = detail.isHidden
+        if let lastPhase, lastPhase != controller.phase {
+            PanelMotion.enter(status, down: 2)
+        }
+        lastPhase = controller.phase
         status.stringValue = controller.statusLine
         detail.stringValue = controller.detailLine ?? ""
         detail.isHidden = controller.detailLine == nil
@@ -265,7 +275,9 @@ final class UpdateProgressRowView: NSView {
             bar.doubleValue = controller.fraction
         } else {
             if !bar.isIndeterminate { bar.isIndeterminate = true }
-            bar.startAnimation(nil)
+            if controller.isActive, PanelMotion.enabled, window != nil {
+                bar.startAnimation(nil)
+            } else { bar.stopAnimation(nil) }
         }
         if wasHidden != detail.isHidden {
             onHeightMayChange?()

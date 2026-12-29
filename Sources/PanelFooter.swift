@@ -95,7 +95,8 @@ final class PanelFooterView: NSView {
             let title = summary ? "查看明细" : "收起明细"
             more.isBordered = false
             more.wantsLayer = true
-            more.layer?.cornerRadius = 6
+            more.layer?.cornerRadius = 9
+            more.style = .emberDetails
             more.pointingHandCursor = true
             more.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: EmberPalette.ink
@@ -103,14 +104,14 @@ final class PanelFooterView: NSView {
             more.image = NSImage(systemSymbolName: summary ? "chevron.down" : "chevron.up", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
             more.imagePosition = .imageTrailing
-            more.alignment = .left
+            more.alignment = .center
             more.contentTintColor = EmberPalette.ink
             more.identifier = .init("CodexRole.footer.details")
             more.setAccessibilityLabel(title)
             more.setAccessibilityExpanded(!summary)
             more.target = target
             more.action = #selector(UsagePanelController.toggleEmberDetails)
-            more.widthAnchor.constraint(equalToConstant: 76).isActive = true
+            more.widthAnchor.constraint(equalToConstant: 88).isActive = true
             more.heightAnchor.constraint(equalToConstant: 28).isActive = true
             meta.addArrangedSubview(more)
         } else if !target.usesEmber {
@@ -121,7 +122,9 @@ final class PanelFooterView: NSView {
 
         // 具体原因已在额度卡或汇总中提供；页脚保留上次成功时间及可访问的详情。
         let updatedAt: NSView
-        if let receipt, !model.refreshInFlight, !receipt.failures.isEmpty {
+        if target.usesEmber && model.refreshInFlight {
+            updatedAt = PanelUI.label("刷新中…", size: 11, weight: .medium, color: EmberPalette.secondary, wrapping: false)
+        } else if let receipt, !model.refreshInFlight, !receipt.failures.isEmpty {
             let action = #selector(UsagePanelController.revealRefreshFailure)
             let item = NSMenuItem(title: receipt.text, action: action, keyEquivalent: "")
             let button = buttonFactory(item, .plain, nil)
@@ -129,15 +132,17 @@ final class PanelFooterView: NSView {
             button.pointingHandCursor = true
             button.cell?.wraps = false
             button.attributedTitle = NSAttributedString(string: receipt.text, attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: button.material.accent
+                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: target.usesEmber ? EmberPalette.error : button.material.accent
             ])
             button.toolTip = receipt.failures.flatMap(\.details).joined(separator: "\n")
             button.setAccessibilityLabel(receipt.text.replacingOccurrences(of: " ›", with: "，查看原因"))
             updatedAt = button
         } else if let receipt, !model.refreshInFlight, model.refreshFailures.isEmpty, model.quotaErrorLine == nil {
-            updatedAt = PanelUI.label(receipt.text, size: 11, weight: .medium, wrapping: false, monospacedDigits: true)
+            updatedAt = PanelUI.label(receipt.text, size: 11, weight: .medium,
+                                      color: target.usesEmber ? EmberPalette.success : .labelColor,
+                                      wrapping: false, monospacedDigits: true)
         } else if let errorLine = model.quotaErrorLine {
-            let status = model.quotaLastOKText.isEmpty ? "—" : "上次 \(model.quotaLastOKText)"
+            let status = model.quotaLastOKText.isEmpty ? (target.usesEmber ? "额度未更新" : "—") : "上次 \(model.quotaLastOKText)"
             updatedAt = PanelUI.label(status, size: 11, color: .secondaryLabelColor, wrapping: false, monospacedDigits: true)
             updatedAt.toolTip = errorLine
             updatedAt.setAccessibilityLabel("额度未更新")
@@ -148,6 +153,7 @@ final class PanelFooterView: NSView {
             updatedAt = PanelUI.label("—", size: 11, color: .secondaryLabelColor, wrapping: false)
         }
         updatedAt.identifier = NSUserInterfaceItemIdentifier("CodexRole.footer.updatedAt")
+        if let label = updatedAt as? NSTextField { label.allowsExpansionToolTips = true }
         meta.addArrangedSubview(updatedAt)
 
         // 刷新 pill：工厂产出 .subtleAccent 底后再加工；⌘R 已由 makeActionButton 透传
@@ -164,7 +170,16 @@ final class PanelFooterView: NSView {
             refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: refreshText)?
                 .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
             refresh.imagePosition = .imageOnly
-            refresh.contentTintColor = PanelUI.foreground(.secondaryLabelColor)
+            let error = receipt?.failures.isEmpty == false || model.quotaErrorLine != nil
+            let ready = !model.refreshInFlight && receipt != nil
+            let symbol = error ? "exclamationmark.circle" : "checkmark"
+            if ready {
+                refresh.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+                refresh.toolTip = error ? "重新刷新" : "已刷新，点击再次刷新"
+            }
+            refresh.contentTintColor = ready ? (error ? EmberPalette.error : EmberPalette.success) :
+                PanelUI.foreground(.secondaryLabelColor)
             refresh.pointingHandCursor = true
         } else {
             refresh.attributedTitle = Self.refreshAttributedTitle(refreshText, button: refresh)
@@ -182,7 +197,8 @@ final class PanelFooterView: NSView {
             let elapsed = started.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0.2
             refresh.setAccessibilityLabel("刷新中…")
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0, 0.2 - elapsed)) { [weak refresh] in
-                guard let refresh, refresh.window != nil, !refresh.isEnabled else { return }
+                guard let refresh, refresh.window?.isVisible == true, !refresh.isEnabled,
+                      !compact || PanelMotion.enabled else { return }
                 refresh.appearanceChangeHandler = nil
                 if compact { refresh.image = nil }
                 refresh.attributedTitle = NSAttributedString(string: compact ? "" : "    刷新中…", attributes: [
@@ -199,7 +215,7 @@ final class PanelFooterView: NSView {
                     indicator.widthAnchor.constraint(equalToConstant: 12),
                     indicator.heightAnchor.constraint(equalToConstant: 12)
                 ])
-                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { indicator.startAnimation(nil) }
+                if PanelMotion.enabled { indicator.startAnimation(nil) }
             }
         }
         meta.addArrangedSubview(refresh)

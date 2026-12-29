@@ -168,7 +168,7 @@ final class QuotaProgressView: NSView {
     let comparison: QuotaOverview.Comparison?
     private let muted: Bool
     private let track = CALayer()
-    private let fill = CALayer()
+    private let fill = CAGradientLayer()
     private let gap = CALayer()
     private let marker = CALayer()
     private let dots: [(base: CALayer, overlay: CALayer?)]
@@ -189,7 +189,10 @@ final class QuotaProgressView: NSView {
             dot.masksToBounds = true
             // 过期数据的填充和底轨都是灰色，沿用同一层圆点。
             let overlay = muted ? nil : CALayer()
-            if let overlay { dot.addSublayer(overlay) }
+            if let overlay {
+                overlay.anchorPoint = CGPoint(x: 0, y: 0.5)
+                dot.addSublayer(overlay)
+            }
             return (dot, overlay)
         }
         comparison = muted ? nil : QuotaOverview.comparison(for: model)
@@ -200,9 +203,13 @@ final class QuotaProgressView: NSView {
         track.cornerRadius = style.trackHeight / 2
         track.masksToBounds = true
         fill.cornerRadius = track.cornerRadius
+        fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+        fill.startPoint = CGPoint(x: 0, y: 0.5)
+        fill.endPoint = CGPoint(x: 1, y: 0.5)
         track.addSublayer(fill)
         dots.forEach { track.addSublayer($0.base) }
         layer?.addSublayer(track)
+        gap.anchorPoint = CGPoint(x: 0, y: 0.5)
         gap.cornerRadius = 1
         gap.isHidden = true
         layer?.addSublayer(gap)
@@ -245,6 +252,13 @@ final class QuotaProgressView: NSView {
         guard next != showsComparison else { return }
         showsComparison = next
         needsLayout = true
+        if ember, window != nil {
+            layoutSubtreeIfNeeded()
+            if next && !gap.isHidden {
+                PanelMotion.animate(gap, "transform.scale.x", from: 0.04, to: 1,
+                                    duration: PanelMotion.content, key: "gap")
+            }
+        }
         onInteraction?(next)
     }
 
@@ -253,13 +267,17 @@ final class QuotaProgressView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if ember {
                 let warning = RemainingColorTier(remaining: remaining) == .red
-                let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                let contrast = PanelMotion.contrast
                 track.backgroundColor = NSColor.white.withAlphaComponent(contrast ? 0.34 : 0.21).cgColor
                 let tint = muted ? EmberPalette.muted : warning ? EmberPalette.warning : EmberPalette.gold
                 fill.backgroundColor = tint.cgColor
+                if !muted && !contrast {
+                    fill.colors = [PanelVisuals.rgb(warning ? 0xFF946F : 0xFFC383).cgColor,
+                                   (warning ? tint : PanelVisuals.rgb(0xFFDAA8)).cgColor]
+                } else { fill.colors = nil }
                 marker.backgroundColor = NSColor.white.cgColor
                 marker.borderColor = EmberPalette.top.cgColor
-                gap.backgroundColor = ((comparison?.difference ?? 0) < 0 ? EmberPalette.warning : EmberPalette.surplus).cgColor
+                gap.backgroundColor = ((comparison?.difference ?? 0) < 0 ? EmberPalette.warning : EmberPalette.gold).cgColor
                 for dot in dots {
                     dot.base.backgroundColor = NSColor.white.withAlphaComponent(contrast ? 1 : 0.78).cgColor
                     dot.overlay?.backgroundColor = PanelVisuals.rgb(0x764122, alpha: contrast ? 1 : 0.86).cgColor
@@ -313,6 +331,30 @@ final class QuotaProgressView: NSView {
         }
         if !dots.isEmpty { layoutDots() }
         CATransaction.commit()
+    }
+
+    var isTransitioning: Bool { fill.animation(forKey: "panel.balance") != nil }
+    var isFlashing: Bool { fill.animation(forKey: "panel.reset") != nil }
+
+    func flash() {
+        PanelMotion.animate(fill, "opacity", from: 0.52, to: 1, duration: PanelMotion.glow, key: "reset")
+    }
+
+    func transition(from previous: QuotaProgressView) {
+        guard ember, !muted, !previous.muted, previous.style == style, PanelMotion.enabled else { return }
+        layoutSubtreeIfNeeded()
+        let start = previous.fill.presentation()?.bounds.width ?? previous.fill.bounds.width
+        guard track.bounds.width > 0, abs(start - fill.bounds.width) > 0.1 else { return }
+        PanelMotion.animate(fill, "bounds.size.width", from: start, to: fill.bounds.width,
+                            duration: PanelMotion.travel, key: "balance")
+        // 跨过分段点时，深色遮片随填充边缘一起变宽或变窄。
+        for dot in dots {
+            guard let overlay = dot.overlay else { continue }
+            let width = max(0, min(dotDiameter, start - dot.base.frame.minX))
+            guard width != overlay.bounds.width else { continue }
+            PanelMotion.animate(overlay, "bounds.size.width", from: width, to: overlay.bounds.width,
+                                duration: PanelMotion.travel, key: "dot")
+        }
     }
 
     private func layoutDots() {

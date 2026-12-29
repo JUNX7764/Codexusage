@@ -139,37 +139,38 @@ struct PanelRefreshResult: Equatable {
               after.quotas.allSatisfy({ $0.notices.isEmpty && $0.remaining != nil &&
                   $0.resetPresentation?.phase != .elapsed }) else { return nil }
         let changes = zip(before, after.quotas).compactMap { old, new -> Self? in
-            guard let a = old.remaining, let b = new.remaining, a != b, old.notices.isEmpty else { return nil }
+            guard QuotaTransition.resolve(from: old, to: new, sameAccount: true, manual: true) == .value,
+                  let a = old.liveRemaining, let b = new.liveRemaining else { return nil }
             let title = new.title.replacingOccurrences(of: "窗口", with: "")
             return Self(text: "\(title) \(a)% → \(b)%", changedWindow: new.title)
         }
         if changes.count == 1 { return changes[0] }
-        let same = changes.isEmpty && before.allSatisfy { $0.remaining != nil && $0.notices.isEmpty }
+        let same = zip(before, after.quotas).allSatisfy {
+            QuotaTransition.resolve(from: $0, to: $1, sameAccount: true, manual: true) == .unchanged
+        }
         return Self(text: same ? "额度无变化" : "额度已更新", changedWindow: nil)
     }
 }
 
-/// 用户主动操作才有局部过渡。布局先提交最终几何，避免浮窗在菜单栏下反复调整位置。
-@MainActor
-enum PanelMotion {
-    static func reveal(_ view: NSView, duration: Double = 0.12) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, view.window != nil else { return }
-        view.wantsLayer = true
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.36
-        fade.toValue = 1.0
-        fade.duration = duration
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        view.layer?.add(fade, forKey: "panel.reveal")
-    }
-    static func rotate(_ button: NSButton, expanding: Bool) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        button.wantsLayer = true
-        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
-        rotation.fromValue = expanding ? Double.pi / 2 : -Double.pi / 2
-        rotation.toValue = 0
-        rotation.duration = 0.16
-        rotation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        button.layer?.add(rotation, forKey: "panel.disclosure")
+/// 只在同一展示账号、实际截止时刻一致时补间。跨轮直接显示新数值，绝不从零起跑。
+enum QuotaTransition: Equatable {
+    case replace, unchanged, value, renewed, expired, restored
+
+    static func resolve(from old: UsagePanelModel.Quota, to new: UsagePanelModel.Quota,
+                        sameAccount: Bool, manual: Bool) -> Self {
+        guard sameAccount, old.title == new.title, old.kind == new.kind else { return .replace }
+        guard let end = new.resetPresentation, let prior = old.resetPresentation else {
+            return new.liveRemaining == nil && old.liveRemaining != nil ? .expired : .replace
+        }
+        guard let current = new.liveRemaining else { return old.liveRemaining == nil ? .unchanged : .expired }
+        if end.resetAt > prior.resetAt, prior.phase == .elapsed { return .renewed }
+        guard let previous = old.liveRemaining else { return .restored }
+        guard end.resetAt == prior.resetAt else {
+            // 截止时间小幅漂移不构成新一轮，未确认的异常不宣告重置。
+            return end.resetAt.timeIntervalSince(prior.resetAt) > QuotaCyclePolicy().resetJitter &&
+                current > previous && current == 100 ? .renewed : .replace
+        }
+        guard current != previous else { return .unchanged }
+        return manual ? .value : .replace
     }
 }

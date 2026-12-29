@@ -377,6 +377,7 @@ final class PanelCardSettingsView: NSView {
     }
 
     private func rebuildRows() {
+        let before = design == .ember && window != nil ? PanelPositions(rows, in: rowsStack) : nil
         cancelDragIfNeeded()
         finishButton.nextKeyView = nil
         resetButton.nextKeyView = nil
@@ -403,6 +404,10 @@ final class PanelCardSettingsView: NSView {
         }
         tagToID = displayedOrder.enumerated().reduce(into: [:]) { $0[$1.offset] = $1.element }
         refreshRowStates()
+        if let before {
+            window?.contentView?.layoutSubtreeIfNeeded()
+            before.apply(rows, in: rowsStack, limit: rowsStack.bounds.height)
+        }
     }
 
     private func makeArrow(_ symbol: String, label: String, tag: Int, action: Selector) -> NSButton {
@@ -602,6 +607,10 @@ final class PanelCardSettingsView: NSView {
     @objc private func toggleVisible(_ sender: NSButton) {
         guard let id = tagToID[sender.tag] else { return }
         layout.setVisible(sender.state == .on, for: id)
+        if design == .ember, let row = rows[id] {
+            PanelMotion.reveal(row.titleLabel, duration: PanelMotion.quick)
+            PanelMotion.press(sender)
+        }
         layoutBeforeReset = nil
         refreshRowStates()
         onChange?(layout)

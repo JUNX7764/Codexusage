@@ -46,6 +46,7 @@ enum QuotaOverview {
             case elapsed
         }
 
+        let resetAt: Date
         let phase: Phase
         let text: String
         let originalTime: String
@@ -80,7 +81,7 @@ enum QuotaOverview {
         let dateAndTime = Fmt.quotaReset(reset).replacingOccurrences(of: "-", with: "/")
         let originalTime = dateAndTime + " 重置"
         if remaining <= 0 {
-            return .init(phase: .elapsed, text: "已到重置时间", originalTime: originalTime)
+            return .init(resetAt: reset, phase: .elapsed, text: "已到重置时间", originalTime: originalTime)
         }
         let displayTime: String
         if calendar.isDate(reset, inSameDayAs: now) {
@@ -94,9 +95,9 @@ enum QuotaOverview {
         if fresh && remaining <= 3_600 {
             let minutes = Int(ceil(remaining / 60))
             let interval = minutes == 60 ? "1 小时后重置" : "\(minutes) 分钟后重置"
-            return .init(phase: .approaching, text: "\(interval) · \(displayTime)", originalTime: originalTime)
+            return .init(resetAt: reset, phase: .approaching, text: "\(interval) · \(displayTime)", originalTime: originalTime)
         }
-        return .init(phase: .scheduled, text: displayTime + " 重置", originalTime: originalTime)
+        return .init(resetAt: reset, phase: .scheduled, text: displayTime + " 重置", originalTime: originalTime)
     }
 
     static func comparison(for quota: UsagePanelModel.Quota) -> Comparison? {

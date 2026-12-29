@@ -112,6 +112,7 @@ final class EmberReading: NSButton {
 
     func display(inspected: Bool, pinned: Bool) {
         meter.setRowHovered(inspected)
+        reset.textColor = inspected ? EmberPalette.gold : EmberPalette.muted
         let warning = RemainingColorTier(remaining: quota.liveRemaining) == .red
         caption.textColor = inspected ? EmberPalette.gold : warning ? EmberPalette.warning : EmberPalette.caption
         setAccessibilityValue([pinned ? "已固定" : nil, value.stringValue, reset.stringValue, comparison?.detail]
@@ -158,6 +159,8 @@ final class EmberQuotaSection: NSView {
     private let onPin: (String?) -> Void
     private let contrast: Bool
     private let tabs: [EmberAccountTab]
+    private(set) var accountBar: EmberAccountBar?
+    private(set) var light: EmberLight?
 
     init(model: UsagePanelModel, width: CGFloat, pinned: String?, onPin: @escaping (String?) -> Void,
          select: @escaping (AccountSource) -> Void) {
@@ -190,7 +193,9 @@ final class EmberQuotaSection: NSView {
             PanelUI.addFullWidth(line, to: root)
         }
         if !tabs.isEmpty {
-            PanelUI.addFullWidth(EmberAccountBar(tabs: tabs, width: width, select: select), to: root)
+            let bar = EmberAccountBar(tabs: tabs, width: width, select: select)
+            accountBar = bar
+            PanelUI.addFullWidth(bar, to: root)
         }
         if readings.isEmpty {
             let label = PanelUI.label("尚未获取额度", size: 13, weight: .medium, color: EmberPalette.muted)
@@ -213,6 +218,15 @@ final class EmberQuotaSection: NSView {
                 self.onPin(self.pinned)
                 self.updateHint()
             }
+        }
+        if let primary = readings.first {
+            let art = EmberLight(percent: primary.quota.liveRemaining)
+            light = art
+            addSubview(art, positioned: .below, relativeTo: root)
+            NSLayoutConstraint.activate([
+                art.leadingAnchor.constraint(equalTo: leadingAnchor), art.trailingAnchor.constraint(equalTo: trailingAnchor),
+                art.topAnchor.constraint(equalTo: primary.topAnchor), art.bottomAnchor.constraint(equalTo: primary.bottomAnchor)
+            ])
         }
         if readings.contains(where: { $0.comparison != nil }) {
             rule()
@@ -281,6 +295,9 @@ final class EmberQuotaSection: NSView {
         ])
         let suffix = (message as NSString).range(of: delta == 0 || !message.contains("百分点") ? message : "\(abs(delta)) 个百分点")
         result.addAttribute(.foregroundColor, value: low === row ? EmberPalette.warning : EmberPalette.gold, range: suffix)
+        if !explanation.stringValue.isEmpty, explanation.stringValue != message {
+            PanelMotion.reveal(explanation, duration: PanelMotion.quick, from: 0.6)
+        }
         explanation.attributedStringValue = result
         explanation.allowsExpansionToolTips = true
         explanation.setAccessibilityValue((pin ? "已固定，" : "") + message)
@@ -304,47 +321,38 @@ final class EmberQuotaSection: NSView {
                 .draw(from: .zero, to: NSPoint(x: bounds.width * 0.32, y: bounds.height), options: .drawsAfterEndingLocation)
         }
         // 固定页头和可滚动额度区在接缝处使用同一底色。
-        defer {
-            NSGradient(starting: EmberPalette.top, ending: EmberPalette.top.withAlphaComponent(0))?
-                .draw(from: .zero, to: CGPoint(x: 0, y: tabs.isEmpty ? 22 : 44), options: [])
+        NSGradient(starting: EmberPalette.top, ending: EmberPalette.top.withAlphaComponent(0))?
+            .draw(from: .zero, to: CGPoint(x: 0, y: tabs.isEmpty ? 22 : 44), options: [])
+    }
+
+    func transition(from previous: EmberQuotaSection, switching: Bool, manual: Bool) {
+        guard PanelMotion.enabled, previous !== self, window != nil else { return }
+        layoutSubtreeIfNeeded()
+        if let old = previous.accountBar { accountBar?.slide(from: old, switching: switching) }
+        if switching {
+            for row in readings { PanelMotion.enter(row, down: 3) }
+            if let light { PanelMotion.reveal(light); light.illuminate() }
+            return
         }
-        guard let row = readings.first, let percent = row.quota.liveRemaining,
-              let image = EmberMark.image(remaining: percent) else { return }
-        let side = min(127, bounds.width * 0.36)
-        let center = CGPoint(x: bounds.width * 0.717, y: row.convert(row.bounds, to: self).minY + 63)
-        let frame = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
-        if !contrast && percent > 0 {
-            let power = pow(CGFloat(percent) / 100, 0.62)
-            func ellipse(_ at: CGPoint, _ w: CGFloat, _ h: CGFloat, color: UInt32, opacity: CGFloat) {
-                context.saveGState()
-                context.translateBy(x: at.x, y: at.y)
-                context.scaleBy(x: w, y: h)
-                NSGradient(starting: PanelVisuals.rgb(color, alpha: opacity * power),
-                           ending: PanelVisuals.rgb(color, alpha: 0))?
-                    .draw(fromCenter: .zero, radius: 0, toCenter: .zero, radius: 1, options: [])
-                context.restoreGState()
+        for (index, row) in readings.enumerated() {
+            guard let old = previous.readings.first(where: { $0.quota.title == row.quota.title }) else { continue }
+            switch QuotaTransition.resolve(from: old.quota, to: row.quota, sameAccount: true, manual: manual) {
+            case .value:
+                row.meter.transition(from: old.meter)
+                PanelMotion.enter(row.value)
+                if index == 0 { light?.illuminate() }
+            case .renewed:
+                PanelMotion.enter(row.value)
+                row.meter.flash()
+                if index == 0 { light?.illuminate() }
+            case .expired:
+                if index == 0, let prior = previous.light { light?.fadeOut(from: prior) }
+            case .restored:
+                if index == 0, let light { PanelMotion.reveal(light) }
+            case .unchanged:
+                if old.meter.isTransitioning { row.meter.transition(from: old.meter) }
+            case .replace: break
             }
-            ellipse(CGPoint(x: frame.maxX, y: center.y), side * 1.5, side * 1.15, color: 0xB16D41, opacity: 0.39)
-            ellipse(CGPoint(x: center.x, y: center.y + 12), side * 0.77, side * 0.58, color: 0xFFAB55, opacity: 0.42)
-            for (rise, intensity) in [(0.48, 0.46), (0.20, 0.25)] {
-                let start = CGPoint(x: center.x + 0.3 * side, y: center.y + 10)
-                let ray = NSBezierPath()
-                ray.move(to: start)
-                ray.curve(to: CGPoint(x: bounds.maxX + 18, y: center.y - rise * side),
-                          controlPoint1: CGPoint(x: start.x + 20, y: center.y),
-                          controlPoint2: CGPoint(x: bounds.maxX - 23, y: center.y - rise * side * 0.95))
-                ray.lineWidth = 0.75
-                PanelVisuals.rgb(0xFFB25C, alpha: power * intensity).setStroke()
-                context.saveGState()
-                context.setShadow(offset: CGSize(width: 0, height: -2), blur: 5, color: EmberPalette.gold.cgColor)
-                ray.stroke()
-                context.restoreGState()
-            }
-            let base = CGPoint(x: center.x + 2, y: center.y + side * 0.44)
-            ellipse(base, side * 0.47, 5, color: 0xFFA142, opacity: 0.78)
-            ellipse(base, side * 0.29, 1.4, color: 0xFFD492, opacity: 1)
-            ellipse(base, 8, 2, color: 0xFFF9E8, opacity: 1)
         }
-        image.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }

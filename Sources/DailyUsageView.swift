@@ -13,13 +13,37 @@ final class DailyUsageChart: NSView {
 
     var selectedIndexForPreview: Int? { selection }
     var selectedTextForPreview: String { readingText }
-    private var selection: Int? { didSet { refreshReading() } }
+    private let cursor = PanelCursor()
+    private var selection: Int? {
+        didSet {
+            refreshReading()
+            positionCursor(animated: oldValue != selection)
+        }
+    }
+    private func positionCursor(animated: Bool) {
+        var frame: CGRect?
+        if ember, let selection, days.indices.contains(selection), bounds.width > 0 {
+            let width = bounds.width / CGFloat(days.count)
+            frame = CGRect(x: (CGFloat(selection) + 0.5) * width - 0.5, y: 0, width: 1, height: 42)
+        }
+        cursor.follow(in: self, frame: frame, color: EmberPalette.ink.withAlphaComponent(PanelMotion.contrast ? 0.72 : 0.36),
+                      animated: animated)
+    }
+    override func layout() {
+        super.layout()
+        positionCursor(animated: false)
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        positionCursor(animated: false)
+    }
     private var baselineDate: String?
     /// 日期与读数以及临时比较结果；刷新时重新绑定新卡片。
     var onReadingChange: ((DailyUsageComparison.Reading?, String, String?) -> Void)? { didSet { refreshReading() } }
     private var readingText = ""
     private static let activeBar = NSColor(name: nil) { appearance in
-        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFBE84 : 0xE97A28)
+        PanelVisuals.rgb(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0xFFD097 : 0xCD6728)
     }
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -131,6 +155,12 @@ final class DailyUsageChart: NSView {
     override func mouseExited(with event: NSEvent) {
         selection = baselineDate.flatMap { key in days.firstIndex { $0.0 == key } }
     }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func accessibilityPerformPress() -> Bool {
+        guard let index = selection, comparableAmount(at: index) != nil else { return false }
+        toggleBaseline()
+        return true
+    }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         mouseMoved(with: event)
@@ -142,7 +172,7 @@ final class DailyUsageChart: NSView {
         switch event.keyCode {
         case 123: selection = max(0, (selection ?? days.count) - 1)
         case 124: selection = min(days.count - 1, (selection ?? -1) + 1)
-        case 49: toggleBaseline()
+        case 36, 49: if !event.isARepeat { toggleBaseline() }
         case 53: if !cancelComparison() { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
@@ -228,7 +258,9 @@ final class DailyUsageChart: NSView {
         let barWidth = ember ? min(6.5, width * 0.64) : min(6, width)
         let barInset = (width - barWidth) / 2
         let active = ember ? Self.activeBar : PanelAccent.codex.color
-        let dim: NSColor = ember ? .labelColor.withAlphaComponent(0.22) : .tertiaryLabelColor
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let dim: NSColor = ember ? (PanelMotion.contrast ? .secondaryLabelColor :
+            PanelVisuals.rgb(dark ? 0x82736A : 0xD8CBC0)) : .tertiaryLabelColor
         for (index, day) in days.enumerated() {
             let x = CGFloat(index) * width
 
@@ -247,6 +279,11 @@ final class DailyUsageChart: NSView {
                 let bar = PanelVisuals.dailyBarPath(in: NSRect(x: x + barInset, y: plotHeight - height, width: barWidth, height: height))
                 let selected = index == selection || (selection == nil && day.0 == todayKey)
                 let color: NSColor = day.0 == baselineDate ? .labelColor : (selected ? active : dim)
+                if ember, day.0 == baselineDate {
+                    NSColor.labelColor.setFill()
+                    NSBezierPath(roundedRect: CGRect(x: x + barInset, y: plotHeight + 1, width: barWidth, height: 2),
+                                 xRadius: 1, yRadius: 1).fill()
+                }
                 if open {
                     color.setStroke(); bar.lineWidth = 1; bar.stroke()
                 } else {

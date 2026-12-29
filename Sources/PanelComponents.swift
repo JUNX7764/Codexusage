@@ -189,7 +189,7 @@ final class PanelActionButton: NSButton {
     enum Style {
         case plain, prominent, subtleAccent, darkHeader
         /// 版本胶囊专用：常驻 6% 灰底、hover 12%（与 .plain 的 0/8% 区分，暗示可点击）。
-        case pillNeutral
+        case pillNeutral, emberDetails
     }
 
     var menuItem: NSMenuItem?
@@ -232,17 +232,19 @@ final class PanelActionButton: NSButton {
                 material.styleAccentButton(self, highlighted: activeHover)
             case .subtleAccent:
                 layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(isEnabled ? (activeHover ? 0.28 : 0.18) : 0.10).cgColor
+            case .emberDetails:
+                layer?.backgroundColor = EmberPalette.ink.withAlphaComponent(activeHover ? 0.14 : 0.075).cgColor
+                layer?.borderWidth = material.increasedContrast ? 1 : 0
+                layer?.borderColor = EmberPalette.ink.cgColor
             case .pillNeutral:
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (activeHover ? 0.12 : 0.06) : 0.03).cgColor
             }
         }
-        if let previous, let layer, previous != layer.backgroundColor, window != nil,
-           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let fade = CABasicAnimation(keyPath: "backgroundColor")
-            fade.fromValue = layer.presentation()?.backgroundColor ?? previous
-            fade.duration = 0.09
-            layer.add(fade, forKey: "feedback")
-        }
+        if window != nil { PanelMotion.background(layer, from: previous) }
+    }
+    override func mouseDown(with event: NSEvent) {
+        if isEnabled { PanelMotion.press(self) }
+        super.mouseDown(with: event)
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
