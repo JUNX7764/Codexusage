@@ -263,8 +263,53 @@ enum EmberRegression {
         return true
     }
 
+    /// 用临时上内边距让原生裁剪区在指定位置停留，逐像素检查页头至账号条之间的底色。
     @MainActor
-    static func verifyPanel(_ panel: UsagePanelController, menu: () -> NSMenu) -> Bool {
+    private static func verifyPullBackground(in root: NSView, quota: EmberQuotaSection) -> Bool {
+        guard let scroll = quota.enclosingScrollView, scroll.verticalScrollElasticity == .allowed,
+              let window = root.window, let document = scroll.documentView, let bar = quota.accountBar,
+              let tab = descendants(bar).compactMap({ $0 as? NSButton }).first else { return false }
+        let clip = scroll.contentView
+        let insets = clip.contentInsets, origin = clip.bounds.origin
+        defer {
+            clip.contentInsets = insets
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+        let top = scroll.convert(scroll.bounds, to: root).maxY
+        let pixel = 1 / window.backingScaleFactor
+        for pull in [0, pixel, 24, 7.5, pixel / 2, 0] {
+            clip.contentInsets = NSEdgeInsets(top: pull, left: 0, bottom: 0, right: 0)
+            clip.scroll(to: NSPoint(x: 0, y: pull))
+            scroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+            let center = tab.convert(NSPoint(x: tab.bounds.midX, y: tab.bounds.midY), to: nil)
+            guard abs(top - document.convert(document.bounds, to: root).maxY - pull) < 0.01,
+                  window.contentView?.hitTest(center) === tab else { return false }
+            // 两侧空白避开账号选中框、文字和滚动条，取样覆盖接缝上下各 2pt。
+            let area = NSRect(x: 0, y: top - ceil(pull) - 2, width: root.bounds.width, height: ceil(pull) + 4)
+            guard let image = root.bitmapImageRepForCachingDisplay(in: area) else { return false }
+            root.cacheDisplay(in: area, to: image)
+            for x in [Int(12 / pixel), image.pixelsWide - Int(18 / pixel)] {
+                // 同一位图内用固定页头做参照，避免显示器色彩配置影响读数。
+                guard let color = image.colorAt(x: x, y: 0)?.usingColorSpace(.sRGB),
+                      max(color.redComponent, color.greenComponent, color.blueComponent) < 0.25 else { return false }
+                for y in 0..<image.pixelsHigh {
+                    guard let p = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), p.alphaComponent > 0.99,
+                          max(abs(p.redComponent - color.redComponent), abs(p.greenComponent - color.greenComponent),
+                              abs(p.blueComponent - color.blueComponent)) < 0.01 else {
+                        print("Ember pull background mismatch (pt)", pull, "at pixel", x, y,
+                              image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) as Any, "expected", color)
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    static func verifyPanel(_ panel: UsagePanelController) -> Bool {
         let root = panel.panelContentView
         func views<T: NSView>(_ type: T.Type) -> [T] { descendants(root).compactMap { $0 as? T } }
         func button(_ id: String) -> NSButton? { views(NSButton.self).first { $0.identifier?.rawValue == id } }
@@ -279,11 +324,7 @@ enum EmberRegression {
             print("Ember panel regression failed at \(reason)")
             return false
         }
-        func select(_ style: PanelDesign) -> Bool {
-            let item = menu().items.compactMap(\.submenu).flatMap(\.items).first { $0.title == style.title }
-            guard let item, item.isEnabled, item.state == .off, let action = item.action else { return false }
-            return NSApp.sendAction(action, to: item.target, from: item)
-        }
+        let select = panel.selectDesignForPreview
         func entries() -> [String] { views(EmberReading.self).map { $0.value.stringValue } }
         func quotaGeometry(_ heights: [CGFloat]) -> Bool {
             root.layoutSubtreeIfNeeded()
@@ -339,6 +380,8 @@ enum EmberRegression {
               views(TokenBucketRow.self).count == 3, views(EmberSummaryView.self).count >= 2,
               views(MaterialFace.self).isEmpty, views(NSTextField.self).contains(where: { $0.stringValue == "本轮已用 36%" })
         else { return fail("detail content or chart moved from \(top) to \(chartTop())") }
+        guard let detailQuota = views(EmberQuotaSection.self).first, verifyPullBackground(in: root, quota: detailQuota)
+        else { return fail("detail pull background or tab hit") }
         chart.keyDown(with: space)
         guard !message.isHidden, message.stringValue.contains("已固定"), chart.cancelComparison(), message.isHidden
         else { return fail("repeated detail comparison") }

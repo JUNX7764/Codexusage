@@ -60,7 +60,7 @@ enum PanelMotionRegression {
         let samples = faces.compactMap { $0.presentation() }
         let widths = samples.map { $0.bounds.width }
         let opacity = samples.map { $0.opacity }
-        print("Opening depth (pt)", widths, "light", opacity)
+        print("Design change depth (pt)", widths, "light", opacity)
         return samples.count >= 2 && (opacity.max() ?? 0) - (opacity.min() ?? 0) > 0.08 &&
             samples.contains { $0.bounds.width < ($0.superlayer?.bounds.width ?? 0) - 1 } &&
             samples.allSatisfy { CATransform3DIsIdentity($0.superlayer?.transform ?? CATransform3DIdentity) }
@@ -287,13 +287,34 @@ enum PanelMotionRegression {
         }
         guard PanelPreview.active, panel.isOpen, let original = button(), centered(original, details: ember),
               abs(PanelMotion.travel * 0.75 - 0.245) < 0.00001 else { return fail("initial geometry") }
-        panel.close()
-        panel.show(anchoredTo: anchor)
+        func staticOpening() -> Bool {
+            root.layoutSubtreeIfNeeded()
+            func settled() -> Bool {
+                guard let layer = root.layer, layer.opacity == 1, CATransform3DIsIdentity(layer.transform),
+                      let chart = views(DailyUsageChart.self).first, !chart.plot.isRunning,
+                      chart.plot.fraction(0, of: 30) == 1, chart.plot.fraction(29, of: 30) == 1,
+                      views(QuotaCycleChart.self).allSatisfy({ !$0.plot.isRunning }),
+                      views(EmberLight.self).allSatisfy({ $0.activeStart == nil }),
+                      !views(QuotaProgressView.self).isEmpty, resting(root) else { return false }
+                return views(QuotaProgressView.self).allSatisfy { !$0.isIntroducing && !$0.isTransitioning }
+            }
+            guard settled() else { return false }
+            waitFrame(0.085)
+            return settled()
+        }
+        for hover in [true, false] {
+            guard panel.verifyOpeningForPreview(anchoredTo: anchor, byHover: hover, check: staticOpening)
+            else { return fail(hover ? "hover opening" : "click reopening") }
+            print("Static panel opening and refresh", hover ? "hover" : "click", "PASS")
+        }
+        // 改变风格是用户的明确操作，保留并验证卡片、额度、图表及品牌图的过渡。
+        guard capture("opening"), panel.selectDesignForPreview(ember ? .classic : .ember),
+              panel.selectDesignForPreview(ember ? .ember : .classic) else { return fail("design switch") }
         root.layoutSubtreeIfNeeded()
         guard let meter = views(QuotaProgressView.self).first, let fill = meter.layer?.sublayers?.first?.sublayers?.first,
               let chart = views(DailyUsageChart.self).first, let control = button(),
               meter.isIntroducing == PanelMotion.enabled, root.layer?.animation(forKey: "panel.move") == nil,
-              control.layer?.animation(forKey: "panel.move") == nil else { return fail("opening") }
+              control.layer?.animation(forKey: "panel.move") == nil else { return fail("design change") }
         if chart.visibleRect.isEmpty {
             chart.scrollToVisible(chart.bounds)
             chart.introduce()
@@ -302,10 +323,10 @@ enum PanelMotionRegression {
         RunLoop.main.run(until: Date() + 0.085)
         if PanelMotion.enabled {
             let width = fill.presentation()?.bounds.width ?? 0
-            print("Opening quota (pt)", width, "of", fill.bounds.width, "chart", chart.plot.fraction(0, of: 30),
+            print("Design change quota (pt)", width, "of", fill.bounds.width, "chart", chart.plot.fraction(0, of: 30),
                   chart.plot.fraction(29, of: 30))
             guard width > 0, width < fill.bounds.width, chart.plot.isRunning,
-                  chart.plot.fraction(0, of: 30) > chart.plot.fraction(29, of: 30) else { return fail("opening frame") }
+                  chart.plot.fraction(0, of: 30) > chart.plot.fraction(29, of: 30) else { return fail("design change frame") }
         }
         guard depth(in: root) else { return fail("card depth") }
         control.setHoveredForPreview(false)
@@ -342,9 +363,9 @@ enum PanelMotionRegression {
             guard reverseAccount(in: root) else { return fail("account reversal") }
             if PanelMotion.allowsLight, PanelPreview.emberSample {
                 let previous = views(EmberLight.self).first?.activeStart
-                panel.close()
-                panel.show(anchoredTo: anchor)
-                guard let opened = views(EmberLight.self).first?.activeStart, opened != previous,
+                panel.toggleEmberDetails()
+                panel.toggleEmberDetails()
+                guard let started = views(EmberLight.self).first?.activeStart, started != previous,
                       panel.verifyLightRebuildForPreview(wait: waitFrame) else { return fail("contour continuation") }
             }
         }

@@ -147,6 +147,19 @@ struct EmberAccountTab {
     }
 }
 
+/// 只填充顶部下拉露出的区域，不占文档高度或接管账号条的点击。
+final class EmberPullBackground: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.backgroundColor = EmberPalette.top.cgColor
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// 冠部固定在滚动内容上方，底色与额度区上缘一致。
 final class EmberCrown: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

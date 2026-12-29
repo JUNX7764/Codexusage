@@ -123,6 +123,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private let headerContainer = NSView()
     private let footerContainer = NSView()
     private let scrollView = NSScrollView()
+    private let emberPullBackground = EmberPullBackground()
     private let stack = PanelUI.stack(spacing: 8)
     private var model: UsagePanelModel?
     private var renderedModel: UsagePanelModel?
@@ -270,10 +271,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         stack.alignment = .centerX
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         scrollView.documentView = stack
+        let clip = scrollView.contentView
+        // 底色与文档共用裁剪坐标，跟随弹性回弹。向首行背后多铺 1pt，覆盖停靠时的像素取整误差。
+        clip.addSubview(emberPullBackground, positioned: .below, relativeTo: stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor)
+            stack.topAnchor.constraint(equalTo: clip.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            emberPullBackground.bottomAnchor.constraint(equalTo: stack.topAnchor, constant: 1),
+            emberPullBackground.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            emberPullBackground.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            emberPullBackground.heightAnchor.constraint(equalTo: clip.heightAnchor, constant: 1)
         ])
     }
 
@@ -808,6 +816,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let continuous = showingEmberContent
         let visible = visibleCardIDs
         let quotaFirst = continuous && visible.first == .quota
+        emberPullBackground.isHidden = !quotaFirst
         let side: CGFloat = showsEmberQuota ? 0 : 16
         let top: CGFloat = quotaFirst ? 0 : 8
         stack.edgeInsets = NSEdgeInsets(top: top, left: side, bottom: continuous ? 0 : 8, right: side)
@@ -968,7 +977,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         refreshPanelLayout()
         restore(savedPosition)
         contentController.view.window?.recalculateKeyViewLoop()
-        introducePanel()
+        animateDesignChange()
     }
 
     @objc func toggleEmberDetails() {
@@ -2311,10 +2320,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         } else {
             restore(savedPosition)
         }
-        introducePanel()
     }
 
-    private func introducePanel() {
+    /// 仅在面板内主动切换风格时过渡。点击、悬停和重开都直接显示终态。
+    private func animateDesignChange() {
         guard isOpen, PanelMotion.enabled else { return }
         PanelMotion.reveal(headerContainer.subviews.first { $0 is PanelHeaderView || $0 is EmberHeader } ?? headerContainer)
         PanelDepth.open(stack.arrangedSubviews, ember: usesEmber)
@@ -2803,7 +2812,25 @@ extension UsagePanelController {
         return check(account: false, recovered: true)
     }
 
-    /// 在实际入场途中连续重建额度卡。只读呈现层，避免把重新添加同名动画误判成接续。
+    /// 点击和悬停走同一个展示入口。再送入一次相同数据，覆盖开窗后的异步刷新。
+    func verifyOpeningForPreview(anchoredTo button: NSStatusBarButton, byHover: Bool, check: () -> Bool) -> Bool {
+        guard isPreviewMode, let model, !popover.animates else { return false }
+        close()
+        presentedByHover = byHover
+        show(anchoredTo: button)
+        guard isOpen, check() else { return false }
+        update(model: model)
+        return isOpen && check()
+    }
+
+    func selectDesignForPreview(_ style: PanelDesign) -> Bool {
+        guard isPreviewMode, let item = makePanelSettingsMenu().items.compactMap(\.submenu).flatMap(\.items)
+            .first(where: { $0.title == style.title }), item.isEnabled, item.state == .off,
+              let action = item.action else { return false }
+        return NSApp.sendAction(action, to: item.target, from: item)
+    }
+
+    /// 在交互触发的扫光途中连续重建额度卡。只读呈现层，避免把重新添加同名动画误判成接续。
     func verifyLightRebuildForPreview(wait: (TimeInterval) -> Void) -> Bool {
         guard isPreviewMode, isOpen, usesEmber, let original = model,
               let account = original.quotaAccounts.firstIndex(where: \.isCurrent),
@@ -2976,7 +3003,7 @@ extension UsagePanelController {
     }
 
     func verifyEmberForPreview() -> Bool {
-        guard isPreviewMode, EmberRegression.verifyPanel(self, menu: makePanelSettingsMenu),
+        guard isPreviewMode, EmberRegression.verifyPanel(self),
               var latest = model, latest.quotas.count == 2 else { return false }
         guard verifyEmberTransitionsForPreview(latest) else { return false }
         let chart = activeDailyChart
