@@ -94,6 +94,53 @@ enum PanelMotionRegression {
         return panel.showingEmberSummary && CATransform3DIsIdentity(final) && interrupted >= 2
     }
 
+    private static func reverseCard(_ name: String, in root: NSView) -> Bool {
+        func title() -> PanelDisclosureButton? {
+            descendants(root).compactMap { $0 as? PanelDisclosureButton }.first {
+                $0.participatesInKeyViewLoop && $0.accessibilityLabel()?.contains(name) == true
+            }
+        }
+        func icon() -> NSView? {
+            guard let button = title() else { return nil }
+            if let label = button.subviews.compactMap({ $0 as? PanelButtonLabel }).first { return label.icon }
+            return button.superview?.subviews.compactMap { $0 as? PanelDisclosureButton }
+                .first { !$0.participatesInKeyViewLoop }
+        }
+        func toggleTwice() -> Bool {
+            guard let initial = title(), let window = initial.window, window.makeFirstResponder(initial) else { return false }
+            for index in 0..<2 {
+                guard let button = title(), let action = button.action,
+                      NSApp.sendAction(action, to: button.target, from: button), window.firstResponder === title(),
+                      let arrow = icon(), (arrow.layer?.animation(forKey: "panel.disclosure") != nil)
+                        == (index == 0 && PanelMotion.enabled) else { return false }
+            }
+            return true
+        }
+        guard toggleTwice(), PanelMotion.$simplified.withValue(true, operation: toggleTwice) else { return false }
+        guard PanelMotion.enabled else { return true }
+        var interrupted = false
+        for delay in [0.02, 0.06, 0.03, PanelMotion.content + 0.04] {
+            guard let button = title() else { return false }
+            button.scrollToVisible(button.bounds)
+            waitFrame(delay)
+            let expanding = button.accessibilityLabel()?.hasPrefix("展开") == true
+            guard let arrow = icon(), let old = arrow.layer?.presentation()?.transform,
+                  EmberRegression.clickVisibleCenter(arrow as? NSButton ?? button, after: 0),
+                  title()?.accessibilityLabel()?.hasPrefix(expanding ? "收起" : "展开") == true,
+                  let rotation = icon()?.layer?.animation(forKey: "panel.disclosure") as? CAKeyframeAnimation,
+                  let first = (rotation.values?.first as? NSValue)?.caTransform3DValue else { return false }
+            let before = atan2(old.m12, old.m11), after = atan2(first.m12, first.m11)
+            // 窗口坐标系中向右为 0，向下为 -π/2。换图后必须保持同一有向角。
+            let jump = abs(after - before - (expanding ? .pi / 2 : -.pi / 2))
+            print("Card reverse (deg)", name, before * 180 / .pi, "→", after * 180 / .pi, "jump", jump * 180 / .pi)
+            guard jump < 0.30, abs(rotation.duration * 0.75 - 0.185 * abs(after) / (.pi / 2)) < 0.001 else { return false }
+            if abs(before) > 0.3 { interrupted = true }
+        }
+        waitFrame(PanelMotion.content + 0.04)
+        guard let final = icon()?.layer?.presentation()?.transform else { return false }
+        return CATransform3DIsIdentity(final) && interrupted
+    }
+
     static func run(_ panel: UsagePanelController, anchor: NSStatusBarButton) -> Bool {
         let root = panel.panelContentView
         let ember = panel.usesEmber
@@ -162,6 +209,9 @@ enum PanelMotionRegression {
             views(ToolPeriodButton.self).first { $0.tag == index && $0.accessibilityLabel()?.hasPrefix("工具明细") == true }
         }
         if ember { panel.toggleEmberDetails() }
+        for name in ["工具明细", "Tibo", "重置卡"] {
+            guard reverseCard(name, in: root) else { return fail(name + " reversal") }
+        }
         guard let heading = views(PanelDisclosureButton.self).first(where: { $0.accessibilityLabel() == "展开工具明细" })
         else { return fail("tools heading") }
         heading.scrollToVisible(heading.bounds)

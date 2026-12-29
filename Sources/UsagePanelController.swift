@@ -975,7 +975,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         func icon(_ button: NSView?) -> NSImageView? {
             button?.subviews.compactMap { $0 as? PanelButtonLabel }.first?.icon
         }
-        let remaining = PanelMotion.reversedHalfTurn(icon(detailsButton()))
+        let offset = PanelMotion.disclosureOffset(icon(detailsButton()))
         let before = PanelPositions(renderedCards, in: scrollView.contentView)
         let hadChart = activeDailyChart != nil
         if emberDetails { previousDetailPosition = readingPosition() }
@@ -992,7 +992,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if let button = detailsButton() {
             PanelMotion.highlight(button, color: EmberPalette.ink.withAlphaComponent(0.24), key: "details")
             if let arrow = icon(button) {
-                PanelMotion.rotate(arrow, expanding: emberDetails, halfTurn: remaining)
+                PanelMotion.rotate(arrow, expanding: emberDetails, reversing: offset, halfTurn: true)
             }
         }
         if !emberDetails, let hero = renderedCards[.quota] as? EmberQuotaSection {
@@ -1868,16 +1868,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let expanded = id == .quotaHistory ? quotaHistoryExpanded : panelLayout.isExpanded(id)
         panelLayout.setExpanded(!expanded, for: id)
         persistPanelLayout()
+        refreshDisclosure(id, expanding: !expanded, restoreFocus: restoreFocus)
+    }
+
+    private func refreshDisclosure(_ id: PanelCardID, expanding: Bool, restoreFocus: Bool) {
+        func controls() -> (title: PanelDisclosureButton?, arrow: NSView?) {
+            guard let card = renderedCards[id] else { return (nil, nil) }
+            let buttons = descendants(card).compactMap { $0 as? PanelDisclosureButton }
+            let title = buttons.first(where: \.participatesInKeyViewLoop)
+            // 重置卡的箭头可能嵌在标题中，展开和收起时要分别定位。
+            let arrow: NSView? = buttons.first { !$0.participatesInKeyViewLoop }
+            return (title, arrow ?? title?.subviews.compactMap { $0 as? PanelButtonLabel }.first?.icon)
+        }
+        let offset = PanelMotion.disclosureOffset(controls().arrow)
         refreshPanelLayout(animating: id)
-        if let card = renderedCards[id],
-           let arrow = descendants(card).compactMap({ $0 as? PanelDisclosureButton }).first(where: { !$0.participatesInKeyViewLoop }) {
-            PanelMotion.rotate(arrow, expanding: panelLayout.isExpanded(id))
-        }
-        if restoreFocus, let card = renderedCards[id],
-           let title = descendants(card).compactMap({ $0 as? PanelDisclosureButton })
-               .first(where: { $0.participatesInKeyViewLoop }) {
-            title.window?.makeFirstResponder(title)
-        }
+        let (title, arrow) = controls()
+        if let arrow { PanelMotion.rotate(arrow, expanding: expanding, reversing: offset) }
+        if restoreFocus, let title { title.window?.makeFirstResponder(title) }
     }
 
     @objc private func toggleCodex() {
@@ -2039,21 +2046,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func refreshSummaryCard(_ id: PanelCardID, from sender: NSButton) {
-        let restoreFocus = sender.window?.firstResponder === sender
-        refreshPanelLayout(animating: id)
-        if let card = renderedCards[id] {
-            let controls = descendants(card)
-            let arrow = controls.compactMap { $0 as? PanelDisclosureButton }.first { !$0.participatesInKeyViewLoop }
-            let image = controls.compactMap { $0 as? PanelButtonLabel }.first?.icon
-            if let icon = (image as NSView?) ?? arrow {
-                PanelMotion.rotate(icon, expanding: id == .tibo ? tiboSummaryExpanded : resetSummaryExpanded == true)
-            }
-        }
-        if restoreFocus, let card = renderedCards[id],
-           let title = descendants(card).compactMap({ $0 as? PanelDisclosureButton })
-               .first(where: \.participatesInKeyViewLoop) {
-            title.window?.makeFirstResponder(title)
-        }
+        refreshDisclosure(id, expanding: id == .tibo ? tiboSummaryExpanded : resetSummaryExpanded == true,
+                          restoreFocus: sender.window?.firstResponder === sender)
     }
 
     private func makeTiboSection(_ model: UsagePanelModel.TiboSection) -> NSView {

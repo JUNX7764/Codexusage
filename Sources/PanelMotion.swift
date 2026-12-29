@@ -72,33 +72,36 @@ enum PanelMotion {
                 key: "move", additive: true, delay: delay)
     }
 
-    /// 上下箭头本身相差 π。重建前扣除旧图标尚未转完的角度，±π 表示同一朝向。
-    static func reversedHalfTurn(_ icon: NSView?) -> CGFloat {
+    /// 换图前读取旧箭头离自身静止方向还有多少弧度。±π 表示同一朝向。
+    static func disclosureOffset(_ icon: NSView?) -> CGFloat {
         guard let layer = icon?.layer,
               let rotation = layer.animation(forKey: "panel.disclosure") as? CAKeyframeAnimation,
-              let first = rotation.values?.first as? NSValue else { return .pi }
+              let first = rotation.values?.first as? NSValue else { return 0 }
         // 同一次事务内连续反向时，新图层可能还没有呈现帧。
         let shown = rotation.beginTime == 0 ? nil : layer.presentation()
         let transform = shown?.transform ?? first.caTransform3DValue
-        return .pi - abs(atan2(transform.m12, transform.m11))
+        return abs(atan2(transform.m12, transform.m11))
     }
 
     /// AppKit 管理视图的 anchorPoint，不可直接旋转以左下角为锚的图层。
-    static func rotate(_ icon: NSView, expanding: Bool, halfTurn: CGFloat? = nil) {
+    static func rotate(_ icon: NSView, expanding: Bool, reversing offset: CGFloat, halfTurn: Bool = false) {
         guard enabled, icon.window != nil else { return }
         icon.wantsLayer = true
         guard let layer = icon.layer else { return }
         let x = (0.5 - layer.anchorPoint.x) * layer.bounds.width
         let y = (0.5 - layer.anchorPoint.y) * layer.bounds.height
-        let angle = (expanding ? 1 : -1) * (halfTurn ?? .pi / 2)
-        guard angle != 0 else { return }
+        // 卡片展开换成向下字形，首帧正转回右方，收起则反向。页脚的上下字形相差半圈。
+        let turn: CGFloat = halfTurn ? .pi : .pi / 2
+        let remaining = turn - offset
+        guard remaining > 0 else { return }
+        let angle = expanding ? remaining : -remaining
         let rotation = CAKeyframeAnimation(keyPath: "transform")
         rotation.values = (0...8).map { index in
             var value = CATransform3DMakeTranslation(x, y, 0)
             value = CATransform3DRotate(value, angle * (1 - CGFloat(index) / 8), 0, 0, 1)
             return NSValue(caTransform3D: CATransform3DTranslate(value, -x, -y, 0))
         }
-        rotation.duration = halfTurn.map { travel * $0 / .pi } ?? content
+        rotation.duration = (halfTurn ? travel : content) * remaining / turn
         rotation.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(rotation, forKey: "panel.disclosure")
     }
