@@ -82,6 +82,40 @@ enum EmberRegression {
         drift.resetPresentation = QuotaOverview.resetPresentation(now + 610, now: now)
         try check(PanelRefreshResult.comparable([window], [drift]) && transition(drift) == .replace,
                   "deadline jitter and balance changes conflated")
+        for kind in [QuotaPace.fiveHour, .sevenDay] {
+            func reading(_ seconds: TimeInterval, _ amount: Int) -> UsagePanelModel.Quota {
+                var copy = window
+                copy.kind = kind
+                copy.title = kind == .fiveHour ? "5 小时窗口" : "7 天窗口"
+                copy.remaining = amount
+                copy.resetPresentation = QuotaOverview.resetPresentation(now + seconds, now: now)
+                return copy
+            }
+            func change(_ old: UsagePanelModel.Quota, _ new: UsagePanelModel.Quota) -> QuotaTransition {
+                QuotaTransition.resolve(from: old, to: new, sameAccount: true, manual: true)
+            }
+            let before = reading(600, 86)
+            var missing = before
+            missing.unavailable = true
+            var reset = PanelQuotaReset(operation: "demo", until: now + 180, before: [before])
+            let lower = reading(600, 84)
+            let refill = reading(600, 98)
+            try check(reset.boundary(from: before, to: missing) == nil &&
+                      reset.boundary(from: missing, to: before) != .confirmed &&
+                      reset.boundary(from: before, to: lower) != .confirmed &&
+                      reset.boundary(from: lower, to: before) == .uncertain &&
+                      reset.boundary(from: before, to: refill) == .confirmed &&
+                      reset.boundary(from: refill, to: reading(600, 97)) == nil,
+                      "delayed refill lost its baseline or blocked later consumption")
+            let elapsed = reading(-2, 86)
+            let restored = reading(8, 86)
+            try check(change(elapsed, restored) == .restored && change(elapsed, reading(8, 84)) == .restored &&
+                      change(elapsed, reading(118, 100)) == .restored && change(restored, elapsed) == .expired &&
+                      change(reading(18, 86), restored) == .replace, "deadline jitter across expiration")
+            let renewed = reading(119, 100)
+            try check(change(elapsed, renewed) == .renewed && change(renewed, renewed) == .unchanged &&
+                      change(renewed, reading(119, 97)) == .value, "renewal outside jitter did not settle")
+        }
         window.notices = [.init(text: "旧数据", level: .warning)]
         try check(window.liveRemaining == nil && window.displayableRemaining == 0 &&
                   QuotaOverview.comparison(for: window) == nil, "stale window scored")
@@ -185,6 +219,46 @@ enum EmberRegression {
                 print("Ember account layout failed for \(values.count) tabs, frames \(frames), widths \([name, plan, detail].map { $0.intrinsicContentSize.width })")
                 return false
             }
+        }
+        return true
+    }
+
+    /// AppKit 按最终布局命中。按屏幕上按钮及其父视图此刻的合成位置点击，覆盖重排尚未结束的时段。
+    @MainActor
+    static func clickVisibleCenter(_ button: NSButton?, after delay: TimeInterval) -> Bool {
+        guard let button, let window = button.window else { return false }
+        window.contentView?.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        RunLoop.main.run(until: Date() + delay)
+        let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+        guard button.window === window, button.visibleRect.contains(center) else {
+            print("Ember click target not visible", button.tag, center, button.visibleRect)
+            return false
+        }
+        var point = button.convert(center, to: nil)
+        var ancestor: NSView? = button
+        while let view = ancestor {
+            if let layer = view.layer, let shown = layer.presentation() {
+                point.y += (shown.position.y - layer.position.y) * (view.superview?.isFlipped == true ? -1 : 1)
+            }
+            ancestor = view.superview
+        }
+        guard window.contentView?.hitTest(point) === button else {
+            print("Ember visual hit mismatch", button.identifier?.rawValue ?? "bucket", button.tag, point)
+            return false
+        }
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 86, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0)
+        }
+        guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { return false }
+        window.makeKey()
+        // 有的按钮在 mouseDown 内同步跟踪松开事件，有的交给窗口下一次分派。
+        NSApp.postEvent(up, atStart: true)
+        window.sendEvent(down)
+        if let pending = window.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .eventTracking, dequeue: true) {
+            window.sendEvent(pending)
         }
         return true
     }

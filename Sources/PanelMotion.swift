@@ -34,7 +34,7 @@ enum PanelMotion {
         animate(layer, "opacity", from: start, to: layer.opacity, duration: duration, key: "reveal")
     }
 
-    static func move(_ view: NSView, down: CGFloat, duration: Double = travel) {
+    private static func move(_ view: NSView, down: CGFloat, duration: Double = travel) {
         guard enabled, view.window != nil, abs(down) >= 0.5 else { return }
         view.wantsLayer = true
         guard let layer = view.layer else { return }
@@ -82,29 +82,26 @@ enum PanelMotion {
 struct PanelPositions<Key: Hashable> {
     private let positions: [Key: CGFloat]
 
-    private static func top(_ view: NSView, in container: NSView, presented: Bool = false) -> CGFloat {
+    private static func top(_ view: NSView, in container: NSView) -> CGFloat {
         let rect = view.convert(view.bounds, to: container)
-        var top = container.isFlipped ? rect.minY - container.bounds.minY : container.bounds.maxY - rect.maxY
-        if presented, let layer = view.layer, layer.animation(forKey: "panel.move") != nil,
-           let current = layer.presentation() {
-            top += (current.position.y - layer.position.y) * (view.superview?.isFlipped == true ? 1 : -1)
-        }
-        return top
+        return container.isFlipped ? rect.minY - container.bounds.minY : container.bounds.maxY - rect.maxY
     }
 
     init(_ views: [Key: NSView], in container: NSView) {
-        positions = PanelMotion.enabled ? views.mapValues { Self.top($0, in: container, presented: true) } : [:]
+        positions = PanelMotion.enabled ? views.mapValues { Self.top($0, in: container) } : [:]
     }
 
-    func apply(_ views: [Key: NSView], in container: NSView, limit: CGFloat = 96) {
+    // AppKit 立即按新布局命中。卡片和交互行在最终位置淡入，只有纯展示内容可以移动。
+    func apply(_ views: [Key: NSView], in container: NSView, decorative: (NSView) -> Bool = { _ in false }) {
         guard !positions.isEmpty, PanelMotion.enabled else { return }
         for (key, view) in views where !view.visibleRect.isEmpty {
             if let previous = positions[key] {
-                let distance = previous - Self.top(view, in: container)
-                view.layer?.removeAnimation(forKey: "panel.move")
-                PanelMotion.move(view, down: max(-limit, min(limit, distance)))
-            } else {
+                guard abs(previous - Self.top(view, in: container)) >= 0.5 else { continue }
+                PanelMotion.reveal(view, duration: PanelMotion.quick, from: 0.72)
+            } else if decorative(view) {
                 PanelMotion.enter(view)
+            } else {
+                PanelMotion.reveal(view)
             }
         }
     }

@@ -161,6 +161,36 @@ struct PanelRefreshResult: Equatable {
     }
 }
 
+/// 用卡成功和两个窗口的额度回补可以分开到达。只在面板内暂存确认前的余额。
+struct PanelQuotaReset {
+    let operation: String
+    let until: Date
+    private var windows: [String: (kind: QuotaPace?, remaining: Int?)] = [:]
+
+    init(operation: String, until: Date, before: [UsagePanelModel.Quota]) {
+        self.operation = operation
+        self.until = until
+        for quota in before { windows[quota.title] = (quota.kind, quota.liveRemaining) }
+    }
+
+    mutating func boundary(from old: UsagePanelModel.Quota?, to new: UsagePanelModel.Quota) -> QuotaTransition.Boundary? {
+        guard let baseline = windows[new.title], baseline.kind == new.kind,
+              let value = new.liveRemaining else { return nil }
+        // 缺窗后恢复原值、短时消耗或反弹到原值都不能用掉这次确认。
+        if let before = baseline.remaining, value > before {
+            windows.removeValue(forKey: new.title)
+            return .confirmed
+        }
+        if value == 100 {
+            windows.removeValue(forKey: new.title)
+        } else if baseline.remaining == nil {
+            // 确认时已缺窗，只能从第一个有效读数重新观察。
+            windows[new.title] = (new.kind, value)
+        }
+        return old?.liveRemaining == value ? nil : .uncertain
+    }
+}
+
 /// 只在同一展示账号、实际截止时刻一致时补间。跨轮直接显示新数值，绝不从零起跑。
 enum QuotaTransition: Equatable {
     case replace, unchanged, value, renewed, expired, restored
@@ -179,12 +209,12 @@ enum QuotaTransition: Equatable {
             return new.liveRemaining == nil && old.liveRemaining != nil ? .expired : .replace
         }
         guard let current = new.liveRemaining else { return old.liveRemaining == nil ? .unchanged : .expired }
-        if end.resetAt > prior.resetAt, prior.phase == .elapsed { return .renewed }
+        // 旧截止刚好落到过去时也可能只是时钟抖动。两个分支使用相同的换轮容差。
+        let advanced = end.resetAt.timeIntervalSince(prior.resetAt) > QuotaCyclePolicy().resetJitter
+        if prior.phase == .elapsed { return advanced ? .renewed : .restored }
         guard let previous = old.liveRemaining else { return .restored }
         guard end.resetAt == prior.resetAt else {
-            // 截止时间小幅漂移不构成新一轮，未确认的异常不宣告重置。
-            return end.resetAt.timeIntervalSince(prior.resetAt) > QuotaCyclePolicy().resetJitter &&
-                current > previous && current == 100 ? .renewed : .replace
+            return advanced && current > previous && current == 100 ? .renewed : .replace
         }
         guard current != previous else { return .unchanged }
         if new.kind == .sevenDay && current > previous { return .replace }

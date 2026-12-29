@@ -74,7 +74,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var maskEmailOnHover = true
     private var refreshStarted: TimeInterval?
     private var initialQuotas: [UsagePanelModel.Quota]?
-    private var quotaReset: (operation: String, until: Date, windows: Set<String>)?
+    private var quotaReset: PanelQuotaReset?
     private var refreshReceipt: PanelRefreshResult?
     private var receiptDismissal: DispatchWorkItem?
     private var pendingClose: DispatchWorkItem?
@@ -312,9 +312,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     // 用卡确认、额度响应和历史发布各自到达。每次确认只登记一次，分别等待两个窗口的新读数。
-    func confirmQuotaReset(operation: String, at date: Date) {
-        guard quotaReset?.operation != operation else { return }
-        quotaReset = (operation, date + QuotaCyclePolicy().confirmationMaxDelay, Set(model?.quotas.map(\.title) ?? []))
+    func confirmQuotaReset(operation: String, at date: Date, before: [UsagePanelModel.Quota]? = nil) {
+        let until = date + QuotaCyclePolicy().confirmationMaxDelay
+        guard until >= Date(), quotaReset?.operation != operation,
+              until > (quotaReset?.until ?? .distantPast) else { return }
+        quotaReset = PanelQuotaReset(operation: operation, until: until, before: before ?? model?.quotas ?? [])
         initialQuotas = nil
         if refreshReceipt != nil { invalidateRefreshFeedback(resetFooter: true) }
     }
@@ -327,18 +329,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         if let id = prior.current?.id, let event = history.redemptions.last(where: {
             $0.status == .reset && $0.baselineCycleID == id
         }), !prior.redemptions.contains(where: { $0.operationHash == event.operationHash && $0.status == .reset }) {
-            confirmQuotaReset(operation: event.operationHash, at: event.responseAt)
+            // 历史与新读数同批发布时，self.model 已是新值。
+            confirmQuotaReset(operation: event.operationHash, at: event.responseAt, before: previous.quotas)
         }
-        if let reset = quotaReset, reset.until < Date() { quotaReset?.windows.removeAll() }
+        if let reset = quotaReset, reset.until < Date() { quotaReset = nil }
         var boundaries: [String: QuotaTransition.Boundary] = [:]
         for quota in next.quotas {
             let key = quota.title
-            if quotaReset?.windows.contains(key) == true,
-               let old = previous.quotas.first(where: { $0.title == key }),
-               let value = quota.liveRemaining, value != old.liveRemaining {
-                boundaries[key] = .confirmed
-                quotaReset?.windows.remove(key)
-            }
+            boundaries[key] = quotaReset?.boundary(from: previous.quotas.first { $0.title == key }, to: quota)
             guard quota.kind == .sevenDay, prior.current?.id != history.current?.id else { continue }
             // 缺口、切换套餐或加载历史也可能改变 ID，只在明确换轮时提示。
             let renewed = prior.current != nil &&
@@ -948,7 +946,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         before.apply(renderedCards, in: scrollView.contentView)
         if let card = renderedCards[.tokens] {
             if !hadChart, let chart = activeDailyChart { PanelMotion.enter(chart) }
-            if let table = descendants(card).first(where: { $0 is TokenSectionView }) { PanelMotion.enter(table) }
+            if let table = descendants(card).first(where: { $0 is TokenSectionView }) { PanelMotion.reveal(table) }
         }
         if let button = descendants(footerContainer).first(where: { $0.identifier?.rawValue == "CodexRole.footer.details" }) {
             PanelMotion.press(button)
@@ -1787,7 +1785,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 }
                 before?.apply(renderedCards, in: scrollView.contentView)
                 if id == .tokens, let rows = bucketPositions {
-                    rows.apply(tokenRows(), in: card)
+                    rows.apply(tokenRows(), in: card) { $0.identifier?.rawValue.hasPrefix("ember.detail.") == true }
                     if let chart = activeDailyChart, sourceChanged { PanelMotion.enter(chart) }
                 } else {
                     let views = descendants(card)
@@ -1798,7 +1796,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                     if let heading = views.first(where: { $0 is PanelHeadingRow }),
                        let group = heading.superview as? NSStackView {
                         for body in group.arrangedSubviews where body !== heading && !body.visibleRect.isEmpty {
-                            PanelMotion.enter(body, down: -3)
+                            PanelMotion.reveal(body)
                         }
                     } else { PanelMotion.reveal(card.contentStack) }
                 }
@@ -2502,6 +2500,28 @@ extension UsagePanelController {
         show(false)
         guard refreshReceipt?.text == "额度无变化", week()?.isTransitioning == false else { return false }
 
+        // 同时让两个窗口跨过到期点，余额分别保持和下降，只有截止真正推进才闪一次。
+        let now = Date()
+        func setDeadlines(_ offset: TimeInterval) {
+            for index in next.quotas.indices {
+                next.quotas[index].resetPresentation = QuotaOverview.resetPresentation(now + offset, now: now)
+            }
+            show(false)
+        }
+        setDeadlines(-2)
+        next.quotas[1].remaining = 62
+        setDeadlines(8)
+        guard let restored = renderedCards[.quota] as? EmberQuotaSection,
+              restored.readings.allSatisfy({ !$0.meter.isFlashing && !$0.meter.isTransitioning }) else { return false }
+        setDeadlines(-2)
+        setDeadlines(18_000)
+        guard let renewed = renderedCards[.quota] as? EmberQuotaSection,
+              renewed.readings.allSatisfy({ $0.meter.isFlashing == PanelMotion.enabled && !$0.meter.isTransitioning })
+        else { return false }
+        for row in renewed.readings { PanelMotion.stop(in: row.meter.layer) }
+        show(false)
+        guard renderedCards[.quota] === renewed, renewed.readings.allSatisfy({ !$0.meter.isFlashing }) else { return false }
+
         // 复用正式 reducer 构造“同截止时间、已用 36% → 0%”的真实换轮。
         var history = original.quotaHistory.state
         let reducer = QuotaCycleReducer(policy: QuotaCyclePolicy())
@@ -2515,6 +2535,59 @@ extension UsagePanelController {
         guard history.current?.id != cycle.id, history.closed.last?.end == .redeemed,
               history.current?.expectedResetAt == sample.resetAt else { return false }
         let redeemed = QuotaCycleSnapshot(state: history, isLoading: false, isSaved: true)
+
+        func five() -> QuotaProgressView? { (renderedCards[.quota] as? EmberQuotaSection)?.readings.first?.meter }
+        // 5H 同截止延迟回补，穿插缺窗、消耗、回到旧值，以及在用卡响应前后发布的历史。
+        let cases: [(historyFirst: Bool, readings: [Int?])] = [
+            (true, [nil, 86]), (false, [84]), (false, [84, 86]), (false, [])
+        ]
+        for (historyFirst, readings) in cases {
+            quotaReset = nil
+            next = original
+            show(false)
+            if historyFirst {
+                next.quotaHistory = confirmed
+                show(false)
+            } else if !readings.isEmpty {
+                confirmQuotaReset(operation: event.operationHash, at: event.responseAt)
+            }
+            for reading in readings {
+                next.quotas[0].unavailable = reading == nil
+                if let reading { next.quotas[0].remaining = reading }
+                show(false)
+                guard five()?.isFlashing == false else { return false }
+            }
+            show(true)
+            if readings.isEmpty { next.quotaHistory = confirmed } // 确认与回补同批到达
+            next.quotas[0].remaining = 100
+            show(false)
+            guard let meter = five(), !meter.isTransitioning, meter.isFlashing == PanelMotion.enabled,
+                  refreshReceipt == nil else { return false }
+            next.quotaHistory = confirmed
+            show(false)
+            confirmQuotaReset(operation: event.operationHash, at: event.responseAt)
+            guard five() === meter else { return false }
+            show(true)
+            next.quotas[0].remaining = 97
+            show(false)
+            guard five()?.isTransitioning == PanelMotion.enabled,
+                  refreshReceipt?.text.contains("100% → 97%") == true else { return false }
+        }
+
+        // 迟到的旧操作不得覆盖较新的确认，换账号或过期后不能继续拦住正常比较。
+        confirmQuotaReset(operation: "older", at: event.responseAt - 1)
+        guard quotaReset?.operation == event.operationHash else { return false }
+        next.email = "another@example.invalid"
+        show(false)
+        guard quotaReset == nil else { return false }
+        next = original
+        show(false)
+        quotaReset = PanelQuotaReset(operation: "expired", until: .distantPast, before: next.quotas)
+        show(true)
+        confirmQuotaReset(operation: "expired", at: now - QuotaCyclePolicy().confirmationMaxDelay - 1)
+        next.quotas[0].remaining = 84
+        show(false)
+        guard quotaReset == nil, refreshReceipt?.text.contains("86% → 84%") == true else { return false }
 
         history.redemptions = []
         let cycleOnly = QuotaCycleSnapshot(state: history, isLoading: false, isSaved: true)
@@ -2560,6 +2633,19 @@ extension UsagePanelController {
         return refreshReceipt == nil && week()?.isTransitioning == false
     }
 
+    private func verifyBucketClicksForPreview() -> Bool {
+        guard let card = renderedCards[.tokens], expandedCodexBuckets.isEmpty else { return false }
+        scroll(to: -PanelReadingPosition.top(of: card, in: stack))
+        func click(_ index: Int, after delay: TimeInterval) -> Bool {
+            let row = tokenRows()["bucket.\(index)"] as? TokenBucketRow
+            return EmberRegression.clickVisibleCenter(row, after: delay)
+        }
+        return click(0, after: PanelMotion.travel) && expandedCodexBuckets == [0] &&
+            click(2, after: 0.045) && expandedCodexBuckets == [0, 2] &&
+            click(0, after: 0.050) && expandedCodexBuckets == [2] &&
+            click(2, after: 0.045) && expandedCodexBuckets.isEmpty
+    }
+
     private func verifyTrendFailuresForPreview(_ original: UsagePanelModel) -> Bool {
         guard let chart = activeDailyChart, let window = chart.window,
               let hero = renderedCards[.quota], selectUsageScopeForPreview(account: true),
@@ -2572,8 +2658,6 @@ extension UsagePanelController {
             refreshPanelLayout()
             scroll(to: 0)
         }
-        previewMaxHeight = 240
-        refreshPanelLayout()
         var failed = original
         let reason = "测试账号趋势读取失败"
         failed.officialError = reason
@@ -2586,6 +2670,13 @@ extension UsagePanelController {
                 (entries.first?.toolTip?.contains(reason) ?? true)
         }
         update(model: failed)
+        scroll(to: 0)
+        for account in [false, true, false, true] {
+            guard EmberRegression.clickVisibleCenter(usageScopeButton, after: 0.038),
+                  check(account: account) else { return false }
+        }
+        previewMaxHeight = 240
+        refreshPanelLayout()
         guard let tokens = renderedCards[.tokens] else { return false }
         scroll(to: -PanelReadingPosition.top(of: tokens, in: stack))
         let position = readingPosition()
@@ -2625,6 +2716,7 @@ extension UsagePanelController {
         }
         guard let hero = renderedCards[.quota], let chart = activeDailyChart else { return fail("missing overview") }
         toggleEmberDetails()
+        guard verifyBucketClicksForPreview() else { return fail("bucket click during expansion") }
         guard let detailHero = renderedCards[.quota], let reset = renderedCards[.resetCards],
               let title = descendants(reset).compactMap({ $0 as? PanelDisclosureButton }).first else {
             return fail("missing reset disclosure")
