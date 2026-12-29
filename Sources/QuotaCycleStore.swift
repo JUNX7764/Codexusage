@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // Called only by the coordinator's serial queue; it never reads credentials.
 final class QuotaCycleStore: Sendable {
@@ -64,18 +65,80 @@ final class QuotaCycleStore: Sendable {
         guard values.isSymbolicLink != true, values.isRegularFile == true else { throw StoreError.unsafePath }
         let data = try Data(contentsOf: url)
         let decoded = try JSONDecoder().decode(QuotaCycleState.self, from: data)
-        switch decoded.schemaVersion {
-        case 3:
-            guard valid(decoded) else { throw StoreError.invalidState }
-            return decoded
-        case 1, 2:
-            // v1/v2 存量：沿用旧保护语义先拒绝损坏文件（invalidState，分区只读、字节不改写），再执行迁移；
-            // 剔除口径对 v2（上一轮迁移产物，可能含 observedTransition/gap 零用量 stub）同样适用。
-            guard valid(decoded) else { throw StoreError.invalidState }
-            return migrate(decoded)
-        default:
-            throw StoreError.unsupportedVersion
+        guard (1...3).contains(decoded.schemaVersion) else { throw StoreError.unsupportedVersion }
+        guard valid(decoded) else { throw StoreError.invalidState }
+        var result = decoded.schemaVersion == 3 ? decoded : migrate(decoded)
+        // 修复的是 v3 允许的错误分组，不改变文件格式。仅在内存分组，下次正常保存才原子落盘。
+        let policy = QuotaCyclePolicy()
+        result.closed = result.closed.flatMap { Self.separateWindows($0, policy: policy) }
+        if let current = result.current {
+            let parts = Self.separateWindows(current, policy: policy)
+            result.closed.append(contentsOf: parts.dropLast())
+            result.current = parts.last
         }
+        guard valid(result) else { throw StoreError.invalidState }
+        return result
+    }
+
+    // 首次正常落盘前多次读取旧文件也要返回相同的柱 ID。末段保留原 ID。
+    private static func recoveredID(_ id: UUID, start: Int) -> UUID {
+        let digest = SHA256.hash(data: Data("quota-history-split|\(id)|\(start)".utf8))
+        var bytes = id.uuid
+        _ = withUnsafeMutableBytes(of: &bytes) { Data(digest).copyBytes(to: $0) }
+        bytes.6 = (bytes.6 & 0x0f) | 0x80
+        bytes.8 = (bytes.8 & 0x3f) | 0x80
+        return UUID(uuid: bytes)
+    }
+
+    // 旧版把跨缺口的滑动 0% 当成原轮次的心跳。只拆有独立证据的回落：
+    // 截止显著前移，套餐一致，且新截止下还有另一笔不回落的有效观测。
+    // 文件只留用量变化，不留中间轮询，故不能用实时轮询上限去否决稀疏历史。
+    private static func separateWindows(_ record: QuotaCycleRecord, policy: QuotaCyclePolicy) -> [QuotaCycleRecord] {
+        let samples = record.evidence
+        var parts: [QuotaCycleRecord] = []
+        var start = 0
+        for i in samples.indices.dropFirst() {
+            let old = samples[i - 1], first = samples[i]
+            guard first.usedPercent == 0, old.usedPercent >= policy.meaningfulDrop,
+                  first.observedAt.timeIntervalSince(old.observedAt) > policy.maximumContinuousGap,
+                  first.resetAt.timeIntervalSince(old.resetAt) > policy.resetJitter,
+                  first.planType == old.planType, first.observedAt < first.resetAt else { continue }
+
+            // 空闲 0% 的截止可能继续滑动，直到使用后才固定。连续空窗归到同一新段。
+            var anchor = first
+            var confirmed = false
+            for next in samples.dropFirst(i + 1) {
+                guard next.planType == first.planType, next.observedAt < next.resetAt,
+                      next.usedPercent >= anchor.usedPercent else { break }
+                if abs(next.resetAt.timeIntervalSince(anchor.resetAt)) > policy.resetJitter {
+                    guard anchor.usedPercent == 0, next.resetAt > anchor.resetAt else { break }
+                    anchor = next
+                    continue
+                }
+                if next.usedPercent > 0 && next.observedAt.timeIntervalSince(anchor.observedAt) >= policy.confirmationMinDelay {
+                    confirmed = true
+                    break
+                }
+            }
+            guard confirmed else { continue }
+            let initial = start == 0
+            parts.append(QuotaCycleRecord(id: recoveredID(record.id, start: start), startKind: initial ? record.startKind : .afterGap,
+                inferredStartAt: initial ? record.inferredStartAt : nil, firstObservedAt: samples[start].observedAt,
+                expectedResetAt: old.resetAt, lastObservedAt: old.observedAt, lastObservedUsedPercent: old.usedPercent,
+                boundaryLower: old.observedAt, boundaryUpper: first.observedAt, end: .gap, incomplete: true,
+                evidence: Array(samples[start..<i])))
+            start = i
+        }
+        guard start > 0 else { return [record] }
+        // 末段沿用原 ID、末次心跳和结束归因。待确认边界和已发生的用卡记录仍指向原基线。
+        var tail = record
+        tail.startKind = .afterGap
+        tail.inferredStartAt = nil
+        tail.incomplete = true
+        tail.firstObservedAt = samples[start].observedAt
+        tail.evidence = Array(samples[start...])
+        parts.append(tail)
+        return parts
     }
     // v1/v2→v3 迁移：滑动 resetAt 缺陷曾把每次采样都关成伪周期（afterGap/gap、单证据、0% 用量），
     // 并把滑动-idle 期的异常样本逐条堆积；早期版本还把零用量 stub（observedTransition/gap）单独入史。

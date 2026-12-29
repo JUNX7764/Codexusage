@@ -6,6 +6,8 @@ struct QuotaObservation: Codable, Equatable {
     let usedPercent: Double
     let resetAt: Date
     let planType: String?
+    // 仅标记来自五分钟慢速档的观测。旧文件和前台样本均省略此字段。
+    var background: Bool?
     var isValid: Bool {
         requestStartedAt <= observedAt && usedPercent.isFinite && (0...100).contains(usedPercent)
             && [requestStartedAt, observedAt, resetAt].allSatisfy { $0.timeIntervalSince1970.isFinite }
@@ -42,6 +44,10 @@ struct QuotaCyclePolicy {
     var meaningfulDrop: Double = 1
     var confirmationMinDelay: TimeInterval = 10
     var confirmationMaxDelay: TimeInterval = 180
+    // 后台间隔 300s，允许定时器偏移和队列等待。不得放宽用卡归因的时限。
+    func confirmationLimit(_ first: QuotaObservation, _ next: QuotaObservation) -> TimeInterval {
+        first.background == true || next.background == true ? 420 : confirmationMaxDelay
+    }
     var maximumContinuousGap: TimeInterval = 15 * 60
     var heartbeatInterval: TimeInterval = 5 * 60
 }
@@ -127,7 +133,12 @@ struct QuotaCycleReducer {
         let sliding = elapsed > 0 && elapsed <= policy.maximumContinuousGap &&
             abs(resetDrift - elapsed) <= 3 && previous.planType == sample.planType &&
             previous.usedPercent == sample.usedPercent && resetDrift > 0
-        if sliding && (state.pendingTransition == nil || state.pendingTransition?.reason == .anomaly || state.pendingTransition?.reason == .gap) {
+        // 上一次响应可能只是待确认的新窗口。不能把它的 0% 和移动截止写回仍有用量的旧轮。
+        let samePlan = current.evidence.last?.planType == sample.planType
+        let idle = current.lastObservedUsedPercent == 0 && sample.usedPercent == 0
+        if sliding && samePlan && current.lastObservedUsedPercent == sample.usedPercent &&
+            (state.pendingTransition == nil || (idle && (state.pendingTransition?.reason == .anomaly ||
+                                                        state.pendingTransition?.reason == .gap))) {
             current.expectedResetAt = sample.resetAt
             current.lastObservedAt = sample.observedAt
             current.lastObservedUsedPercent = sample.usedPercent
@@ -138,7 +149,6 @@ struct QuotaCycleReducer {
             state.previous = sample
             return
         }
-        let samePlan = current.evidence.last?.planType == sample.planType
         if samePlan, let redemption = state.redemptions.last(where: {
             $0.status == .reset && $0.baselineCycleID == current.id &&
             $0.originalRequestedAt != nil && sample.requestStartedAt >= $0.responseAt &&
@@ -151,17 +161,13 @@ struct QuotaCycleReducer {
             state.previous = sample
             return
         }
-        // .gap 二段确认：观测缺口候选须下一个稳定采样证实（resetAt 稳定、确认窗口 10~180s）才真正关闭。
-        // 滑动 resetAt 期间每个新采样的 reset 都在漂移，候选被逐轮替换，永不关闭——与 GLM 的
-        // pending 替换语义一致，修复「每 15 分钟关闭一轮伪周期」的缺陷。
-        // 注意：delay 上限（confirmationMaxDelay）与轮询节奏（~120-130s）硬耦合——reset 已稳定但
-        // 轮询持续 >180s 时，候选在「清除→重武装」中循环、gap 永不关闭（无伪周期，仅关闭延迟）；
-        // 若未来调整轮询间隔，需同步评估确认窗口上下限。
+        // 滑动空窗可以移动新候选，但不能覆盖上一轮的最后用量。截止稳定且未回落再结算。
         if let pending = state.pendingTransition, pending.reason == .gap {
             let stable = abs(sample.resetAt.timeIntervalSince(pending.first.resetAt)) <= policy.resetJitter
                 && sample.planType == pending.first.planType
             let delay = sample.observedAt.timeIntervalSince(pending.first.observedAt)
-            if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationMaxDelay && samePlan {
+            if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationLimit(pending.first, sample)
+                && samePlan && sample.usedPercent >= pending.first.usedPercent {
                 if current.evidence.allSatisfy({ $0.usedPercent == 0 }) {
                     // 口径：全程 0% 的窗口不产生历史柱——真实重置边界已由前一周期的自然到期保留，
                     // 锚定即「缺口后首次观测」；与迁移剔除签名同一取舍。丢弃旧 current（不压入 closed），
@@ -206,7 +212,7 @@ struct QuotaCycleReducer {
                 let stable = pending.first.planType != nil && sample.planType == pending.first.planType &&
                     abs(sample.resetAt.timeIntervalSince(pending.first.resetAt)) <= policy.resetJitter &&
                     sample.usedPercent >= pending.first.usedPercent
-                if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationMaxDelay {
+                if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationLimit(pending.first, sample) {
                     close(&state, first: pending.first, reason: .unconfirmed, kind: .afterPlanChange)
                     current = state.current!
                     current.lastObservedAt = sample.observedAt
@@ -226,7 +232,7 @@ struct QuotaCycleReducer {
         if let pending = state.pendingTransition, pending.reason == .early || pending.reason == .natural {
             let delay = sample.observedAt.timeIntervalSince(pending.first.observedAt)
             let stable = abs(sample.resetAt.timeIntervalSince(pending.first.resetAt)) <= policy.resetJitter
-            if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationMaxDelay && sample.usedPercent >= pending.first.usedPercent && (pending.reason == .natural || sample.usedPercent < current.lastObservedUsedPercent) && samePlan {
+            if stable && delay >= policy.confirmationMinDelay && delay <= policy.confirmationLimit(pending.first, sample) && sample.usedPercent >= pending.first.usedPercent && (pending.reason == .natural || sample.usedPercent < current.lastObservedUsedPercent) && samePlan {
                 close(&state, first: pending.first, reason: pending.reason == .natural ? .natural : .earlyUnknown, kind: .observedTransition)
                 current = state.current!
                 current.lastObservedAt = sample.observedAt
@@ -244,7 +250,7 @@ struct QuotaCycleReducer {
                 state.previous = sample
                 return
             }
-            if delay > policy.confirmationMaxDelay || !stable { state.pendingTransition = nil }
+            if delay > policy.confirmationLimit(pending.first, sample) || !stable { state.pendingTransition = nil }
             else { state.previous = sample; return }
         }
         if changed && sample.resetAt > current.expectedResetAt && sample.observedAt >= current.expectedResetAt && samePlan {

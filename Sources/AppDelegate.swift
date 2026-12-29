@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var accountSource: AccountSource = .cli
     private var accountGeneration = 0
     // 账号切换（Sources/AccountSwitcher.swift）：托管账号凭据存 App 私有存储，绝不读写 ~/.codex/auth.json；
-    // 非当前账号的摘要供菜单和用量进度展示，不写周期历史；登录流程同一时刻只跑一个
+    // 后台摘要供菜单和用量进度展示，同一响应的有效 7 天窗口按身份独立入账；登录流程同一时刻只跑一个
     private let managedAccounts = ManagedAccountStore()
     private var accountSummaries: [String: AccountSummary] = [:]
     private lazy var accountWindowOwners = AccountWindowOwners(defaults: visualPreview ? nil : .standard)
@@ -705,7 +705,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     return
                 }
-                self.rememberSummary(response.result, key: key, identity: CodexAuth.identity(current))
+                let identity = CodexAuth.identity(current)
+                let now = Date()
+                self.rememberSummary(response.result, key: key, identity: identity, now: now)
+                if let identity, identity == CodexAuth.identity(other.snapshot),
+                   let sample = QuotaHistoryAdapter.observation(response.result, requestStartedAt: response.startedAt,
+                                                                observedAt: now) {
+                    self.quotaHistoryCoordinator?.observeBackground(sample, identity: identity)
+                }
                 self.rebuildMenu()
             })
         }

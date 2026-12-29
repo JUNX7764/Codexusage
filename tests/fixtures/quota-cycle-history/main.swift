@@ -45,6 +45,149 @@ func sample(_ seconds: Double, _ used: Double, _ reset: Double = 604800, plan: S
 let reducer = QuotaCycleReducer(policy: QuotaCyclePolicy())
 var state = QuotaCycleState()
 switch CommandLine.arguments[1] {
+case "slidingGapRecovery":
+    reducer.ingest(sample(0, 25), into: &state)
+    reducer.ingest(sample(40000, 0, 644800), into: &state)
+    check(state.pendingTransition?.reason == .gap, "do not close on a single drop")
+    reducer.ingest(sample(40010, 0, 644810), into: &state)
+    check(state.closed.map(\.lastObservedUsedPercent) == [25] && state.closed.first?.end == .gap,
+          "a moving zero must not overwrite a used window")
+    for i in 2...250 {
+        let seconds = Double(i * 10) + 40000
+        reducer.ingest(sample(seconds, 0, seconds + 604800), into: &state)
+    }
+    reducer.ingest(sample(42510, 4, 647300), into: &state)
+    check(state.closed.count == 1 && state.current?.lastObservedUsedPercent == 4, "one idle period, one new window")
+    reducer.ingest(sample(50000, 3, 654800), into: &state)
+    reducer.ingest(sample(50010, 2, 654800), into: &state)
+    check(state.closed.count == 1 && state.current?.lastObservedUsedPercent == 4, "falling second sample cannot confirm")
+case "slowConfirmation":
+    func slow(_ value: QuotaObservation) -> QuotaObservation {
+        var adjusted = value
+        adjusted.background = true
+        return adjusted
+    }
+    for (deadline, plan, reason) in [(604800.0, "plus", QuotaCycleEnd.earlyUnknown),
+                                      (260, "plus", .natural), (604800, "pro", .unconfirmed)] {
+        var s = QuotaCycleState()
+        reducer.ingest(sample(0, 53, deadline), into: &s)
+        reducer.ingest(slow(sample(300, 0, 605100, plan: plan)), into: &s)
+        reducer.ingest(slow(sample(600, 2, 605100, plan: plan)), into: &s)
+        check(s.closed.map(\.end) == [reason], "background confirmation for \(reason)")
+    }
+    for (firstSlow, nextSlow, delay, confirm) in [(true, false, 420.0, true), (false, true, 300, true),
+                                               (true, true, 421, false), (false, false, 190, false)] {
+        var s = QuotaCycleState()
+        let first = sample(2000, 0, 606800), second = sample(2000 + delay, 4, 606800)
+        reducer.ingest(sample(0, 55), into: &s)
+        reducer.ingest(firstSlow ? slow(first) : first, into: &s)
+        reducer.ingest(nextSlow ? slow(second) : second, into: &s)
+        check((s.closed.count == 1) == confirm, "confirmation deadline")
+    }
+    reducer.ingest(sample(0, 55), into: &state)
+    reducer.record(QuotaRedemptionEvidence(operationHash: "event", originalRequestedAt: t, responseAt: t,
+        status: .reset, baselineCycleID: state.current?.id), into: &state)
+    reducer.ingest(slow(sample(182, 0, 604982)), into: &state)
+    check(state.closed.isEmpty, "do not enlarge the redemption window")
+    for n in 1...20 {
+        let seconds = Double(182 + 300 * n)
+        reducer.ingest(slow(sample(seconds, 0, seconds + 604800)), into: &state)
+    }
+    check(state.closed.isEmpty && state.current?.lastObservedUsedPercent == 55, "unanchored zero never absorbs usage")
+    reducer.ingest(slow(sample(6482, 3, 610982)), into: &state)
+    check(state.closed.map(\.end) == [.gap], "stable deadline confirmed after idle background")
+case "storeRecovery":
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = QuotaCycleStore(root: root) { try $0.write(to: $1, options: .atomic) }
+    let key = String(repeating: "c", count: 64)
+    func collapsed(_ samples: [QuotaObservation]) -> QuotaCycleState {
+        var s = QuotaCycleState()
+        reducer.ingest(samples.first!, into: &s)
+        let last = samples.last!
+        s.current?.evidence = samples
+        s.current?.lastObservedUsedPercent = last.usedPercent
+        s.current?.expectedResetAt = last.resetAt
+        s.current?.lastObservedAt = last.observedAt
+        s.previous = last
+        s.lastRequestStartedAt = last.requestStartedAt
+        return s
+    }
+    do {
+        let values = [sample(0, 1), sample(300, 25), sample(40000, 0, 644800), sample(60000, 0, 664800),
+                      sample(62000, 1, 664800), sample(64000, 93, 664800), sample(190000, 0, 794800), sample(210000, 4, 794800)]
+        var old = collapsed(values)
+        reducer.ingest(sample(220000, 0, 824800), into: &old)
+        try store.save(old, accountKey: key)
+        let fixed = try store.load(accountKey: key)
+        let reloaded = try store.load(accountKey: key)
+        check(reloaded == fixed, "stable grouping and IDs even before persistence")
+        check(fixed.closed.map(\.lastObservedUsedPercent) == [25, 93] && fixed.current?.lastObservedUsedPercent == 4, "decode real gaps")
+        check(fixed.closed.allSatisfy { $0.incomplete && $0.end == .gap } && fixed.current?.startKind == .afterGap,
+              "do not infer a precise transition")
+        check(fixed.closed.flatMap(\.evidence) + fixed.current!.evidence == values, "every observation kept exactly once")
+        check(fixed.current?.id == old.current?.id && fixed.pendingTransition == old.pendingTransition, "baseline ID and candidate kept")
+        try store.save(fixed, accountKey: key)
+        let again = try store.load(accountKey: key)
+        check(again == fixed, "no repeated split")
+        reducer.ingest(sample(220020, 2, 824800), into: &old)
+        old.closed[0].end = .redeemed
+        old.redemptions = [QuotaRedemptionEvidence(operationHash: QuotaCycleCoordinator.operationHash("test"),
+            originalRequestedAt: t, responseAt: t, status: .reset, baselineCycleID: old.closed[0].id)]
+        try store.save(old, accountKey: key)
+        let historical = try store.load(accountKey: key)
+        check(historical.closed.map(\.end) == [.gap, .gap, .redeemed] && historical.current == old.current &&
+              historical.closed.last?.id == old.closed[0].id && historical.redemptions == old.redemptions, "retain original end and attribution")
+        for tail in [[sample(2000, 0, 606800)], [sample(2000, 0, 606800), sample(2300, 0, 607100)],
+                     [sample(2000, 0, 604920), sample(2300, 5, 604920)], [sample(2000, 0, 604000), sample(2400, 3, 604000)],
+                     [sample(2000, 0, 606800), sample(2200, 3, 606800, plan: "pro")],
+                     [sample(2000, 0, 606800), sample(2200, 3, 604800)],
+                     [sample(100, 0, 604960), sample(300, 5, 604960)],
+                     [sample(2000, 24, 606800), sample(2300, 25, 606800)]] {
+            let before = collapsed([sample(0, 25)] + tail)
+            try store.save(before, accountKey: key)
+            let after = try store.load(accountKey: key)
+            check(after == before, "ambiguous observations must stay grouped")
+        }
+    } catch { check(false, "recovery: \(error)") }
+case "backgroundPartitions":
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let delivery = TestDelivery()
+    let c = QuotaCycleCoordinator(root: root, writer: { try delivery.write($0, to: $1) },
+        schedule: { delivery.schedule($0) }, deliver: { delivery.receive($0) })
+    func drain() {
+        let signal = DispatchSemaphore(value: 0)
+        c.drain { signal.signal() }
+        check(signal.wait(timeout: .now() + 5) == .success, "background drain")
+        delivery.deliver()
+    }
+    let a = "account:a|workspace", b = "account:b|workspace"
+    c.activate(accountIdentity: a, generation: 1)
+    c.observe(sample(0, 88), identity: a, generation: 1)
+    drain()
+    delivery.reset()
+    c.observeBackground(sample(100, 90), identity: a)
+    c.observeBackground(sample(100, 91), identity: "token:unstable")
+    c.observeBackground(sample(0, 22), identity: b)
+    c.observeBackground(sample(300, 23), identity: b)
+    c.observeBackground(sample(100, 80), identity: b)
+    c.observeBackground(sample(2000, 0, 606800), identity: b)
+    drain()
+    check(delivery.snapshots.isEmpty && delivery.writes == 4, "background writes isolated and stale response ignored")
+    c.observeBackground(sample(2300, 2, 606800), identity: b)
+    c.activate(accountIdentity: b, generation: 2)
+    drain()
+    let saved = delivery.snapshots.last!.state
+    check(saved.closed.map(\.lastObservedUsedPercent) == [23] && saved.current?.lastObservedUsedPercent == 2,
+          "switch sees the queued write")
+    check(saved.previous?.background == true, "background cadence preserved")
+    c.activate(accountIdentity: a, generation: 3)
+    drain()
+    check(delivery.snapshots.last?.state.current?.lastObservedUsedPercent == 88, "foreground remained unchanged")
+    do {
+        let store = QuotaCycleStore(root: root) { _, _ in fatalError("read only") }
+        let bState = try store.load(accountKey: QuotaCycleCoordinator.accountKey(b)!)
+        check(bState == saved, "reload isolated background history")
+    } catch { check(false, "background reload: \(error)") }
 case "firstObservation":
     reducer.ingest(sample(0, 43), into: &state)
     check(state.current?.lastObservedUsedPercent == 43, "used percentage")

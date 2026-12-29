@@ -87,3 +87,15 @@ class QuotaCycleHistoryTest(unittest.TestCase):
 
     def test_migration_invalid_v1(self):
         self.run_case('migrationInvalidV1')
+
+    def test_sliding_gap_recovery(self):
+        self.run_case('slidingGapRecovery')
+
+    def test_slow_confirmation(self):
+        self.run_case('slowConfirmation')
+
+    def test_store_recovery(self):
+        self.run_case('storeRecovery')
+
+    def test_background_partitions(self):
+        self.run_case('backgroundPartitions')

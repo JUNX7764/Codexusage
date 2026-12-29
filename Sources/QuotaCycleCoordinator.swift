@@ -122,14 +122,30 @@ final class QuotaCycleCoordinator: Sendable {
         guard accepts(key, generation, token) else { return }
         queue.async {
             guard self.accepts(key, generation, token) else { return }
-            var p = self.partition(key)
-            let before = p.state
-            self.reducer.ingest(sample, into: &p.state)
-            guard before != p.state else { return }
-            self.save(&p, key: key, at: sample.observedAt)
-            self.partitions.withLock { [p] in $0[key] = p }
-            self.publish(QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved), key: key, generation: generation, token: token)
+            if let snapshot = self.ingest(sample, key: key) {
+                self.publish(snapshot, key: key, generation: generation, token: token)
+            }
         }
+    }
+    // 调用方已经复核凭据、代次、请求票据和后台名单。只入原账号队列，不改选择、不发布到当前面板。
+    // 若紧接着切入该账号，activate 的读取排在本次写入之后。
+    func observeBackground(_ sample: QuotaObservation, identity: String) {
+        guard let key = Self.accountKey(identity), selection.withLock({ $0.key != key }) else { return }
+        queue.async {
+            var slow = sample
+            slow.background = true
+            _ = self.ingest(slow, key: key)
+        }
+    }
+    private func ingest(_ sample: QuotaObservation, key: String) -> QuotaCycleSnapshot? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        var p = partition(key)
+        let before = p.state
+        reducer.ingest(sample, into: &p.state)
+        guard before != p.state else { return nil }
+        save(&p, key: key, at: sample.observedAt)
+        partitions.withLock { [p] in $0[key] = p }
+        return QuotaCycleSnapshot(state: p.state, isLoading: false, isSaved: p.saved)
     }
     // A confirmed operation remains a fact for its original partition after a switch.
     func recordRedemption(_ evidence: QuotaRedemptionEvidence, identity: String, generation: Int,
