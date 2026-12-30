@@ -91,6 +91,41 @@ enum PanelMotionRegression {
             base.light < 0.10 && base.bounce > 0.10 && resting(view)
     }
 
+    private static func barHover(_ hero: EmberQuotaSection) -> Bool {
+        guard let light = hero.light, let window = hero.window, let row = hero.readings.first,
+              let second = hero.readings.dropFirst().first else { return false }
+        let meter = row.meter
+        let center = meter.convert(CGPoint(x: meter.bounds.midX, y: meter.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: center, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        }
+        let enter = event(.mouseEntered), exit = event(.mouseExited)
+        guard meter.trackingAreas.contains(where: { ($0.owner as? NSView) === meter }),
+              second.meter.onBarEnter == nil, light.activeStart == nil else { return false }
+        row.mouseEntered(with: enter)
+        guard meter.showsComparison, light.activeStart == nil else { return false }
+        meter.mouseExited(with: exit)
+        meter.mouseEntered(with: enter)
+        let start = light.activeStart
+        guard (start != nil) == PanelMotion.allowsLight else { return false }
+        waitFrame(0.085)
+        meter.mouseEntered(with: enter)
+        guard light.activeStart == start, illumination(light) else { return false }
+        meter.mouseEntered(with: enter)
+        guard light.activeStart == nil else { return false }
+        meter.mouseExited(with: exit)
+        meter.mouseEntered(with: enter)
+        guard (light.activeStart != nil) == PanelMotion.allowsLight else { return false }
+        meter.mouseExited(with: exit)
+        row.mouseExited(with: exit)
+        waitFrame(PanelMotion.glow + 0.1)
+        PanelMotion.$simplified.withValue(true) { meter.mouseEntered(with: enter) }
+        meter.mouseExited(with: exit)
+        return light.activeStart == nil && resting(light)
+    }
+
     /// 快速反向时比较同一视口内的位置，不能直接比较新旧文档的 y 坐标。
     private static func fold(in root: NSView, id: PanelCardID, toggle: () -> Bool) -> Bool {
         guard PanelMotion.allowsLight else { return true }
@@ -306,6 +341,10 @@ enum PanelMotionRegression {
             guard panel.verifyOpeningForPreview(anchoredTo: anchor, byHover: hover, check: staticOpening)
             else { return fail(hover ? "hover opening" : "click reopening") }
             print("Static panel opening and refresh", hover ? "hover" : "click", "PASS")
+        }
+        if ember && PanelPreview.emberSample {
+            guard let hero = views(EmberQuotaSection.self).first, barHover(hero) else { return fail("main bar hover") }
+            print("Ember bar hover: PASS (enter, hold, re-enter, reduced)")
         }
         // 改变风格是用户的明确操作，保留并验证卡片、额度、图表及品牌图的过渡。
         guard capture("opening"), panel.selectDesignForPreview(ember ? .classic : .ember),

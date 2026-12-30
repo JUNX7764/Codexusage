@@ -223,6 +223,7 @@ final class EmberQuotaSection: NSView {
         if let primary = readings.first, !primary.quota.unavailable {
             let art = EmberLight(percent: primary.quota.liveRemaining)
             light = art
+            primary.meter.onBarEnter = { [weak art] in art?.illuminate() }
             addSubview(art, positioned: .below, relativeTo: root)
             NSLayoutConstraint.activate([
                 art.leadingAnchor.constraint(equalTo: leadingAnchor), art.trailingAnchor.constraint(equalTo: trailingAnchor),

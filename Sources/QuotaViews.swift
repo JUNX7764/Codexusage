@@ -178,6 +178,34 @@ final class QuotaProgressView: NSView {
     private(set) var showsComparison = false
     var onInteraction: ((Bool) -> Void)?
 
+    // 整行负责折算和固定。只有指针进入主条画布才点亮标志。
+    var onBarEnter: (() -> Void)?
+    private var barTracking: NSTrackingArea?
+    private var insideBar = false
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard onBarEnter != nil, barTracking == nil, let window, !visibleRect.isEmpty else { return }
+        // 后台刷新可能在指针下重建额度卡，原地停留不算再次移入。
+        insideBar = visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        barTracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        guard !insideBar else { return }
+        insideBar = true
+        onBarEnter?()
+    }
+    override func mouseExited(with event: NSEvent) { insideBar = false }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, let barTracking {
+            removeTrackingArea(barTracking)
+            self.barTracking = nil
+            insideBar = false
+        }
+    }
+
     init(model: UsagePanelModel.Quota, remaining: Int?, muted: Bool, style: Style = .classic) {
         self.style = style
         let diameter: CGFloat = style == .classic ? 3.2 : Metrics.dotDiameter
