@@ -4,7 +4,8 @@ import Foundation
 enum QuotaPace {
     case fiveHour, sevenDay
 
-    private var duration: TimeInterval { self == .fiveHour ? 18_000 : 604_800 }
+    /// 5H / 7D 完整窗口时长；菜单栏匀速参考线与面板共用同一来源。
+    var duration: TimeInterval { self == .fiveHour ? 18_000 : 604_800 }
     var divisions: Int { self == .fiveHour ? 5 : 7 }
 
     /// 按完整窗口的标准速度折算余量。重置时间只影响进度差，不截断节余。

@@ -491,6 +491,178 @@ enum CodexOfflineRegression {
             try expect(neutralInkCount(darkImage, white: true) > 0,
                        "dark appearance override did not draw light menu bar text")
 
+            // 菜单栏匀速进度差六档：d = 剩余 − 参考，边界逐一核对；新鲜 0% 强制红。
+            let paceEdges: [(Int, MenuBarPaceTier)] = [
+                (16, .cyan), (15, .green), (6, .green), (5, .normal), (1, .normal), (0, .normal),
+                (-1, .yellow), (-5, .yellow), (-6, .orange), (-15, .orange), (-16, .red)
+            ]
+            for (difference, expected) in paceEdges {
+                try expect(MenuBarPaceTier.tier(remaining: 50 + difference, reference: 50) == expected,
+                           "wrong menu bar pace tier for difference \(difference)")
+            }
+            for reference in [0, 1, nil] as [Int?] {
+                try expect(MenuBarPaceTier.tier(remaining: 0, reference: reference) == .red,
+                           "fresh 0% must stay red regardless of the reference")
+            }
+            try expect(MenuBarPaceTier.tier(remaining: nil, reference: 50) == .normal
+                       && MenuBarPaceTier.tier(remaining: 50, reference: nil) == .normal
+                       && MenuBarPaceTier.tier(remaining: nil, reference: nil) == .normal,
+                       "missing remaining or reference must fall back to normal")
+            // 参考线与面板 QuotaPace.fraction + Comparison.reference 完全同口径；非法输入无参考线。
+            let paceOrigin = Date(timeIntervalSince1970: 2_000_000)
+            for pace in [QuotaPace.fiveHour, .sevenDay] {
+                for ratio in [0.0, 0.001, 0.125, 0.5, 0.7455, 0.999, 1.0] {
+                    let reset = paceOrigin.addingTimeInterval(pace.duration * ratio)
+                    let expected = pace.fraction(reset: reset, now: paceOrigin, fresh: true).map { Int(($0 * 100).rounded()) }
+                    try expect(MenuBarPaceTier.reference(reset: reset, duration: pace.duration, now: paceOrigin) == expected,
+                               "menu bar reference diverged from the panel for a \(Int(pace.duration))s window at \(ratio)")
+                }
+            }
+            let paceMonth = 2_592_000.0
+            try expect(MenuBarPaceTier.reference(reset: paceOrigin.addingTimeInterval(paceMonth / 2), duration: paceMonth,
+                                                 now: paceOrigin) == 50,
+                       "30-day window midpoint should reference 50%")
+            for duration in [0.0, -60, Double.infinity, Double.nan] {
+                try expect(MenuBarPaceTier.reference(reset: paceOrigin.addingTimeInterval(60), duration: duration,
+                                                     now: paceOrigin) == nil,
+                           "invalid window duration must not produce a reference")
+            }
+            try expect(MenuBarPaceTier.reference(reset: nil, duration: paceMonth, now: paceOrigin) == nil
+                       && MenuBarPaceTier.reference(reset: paceOrigin, duration: paceMonth, now: paceOrigin) == nil
+                       && MenuBarPaceTier.reference(reset: paceOrigin.addingTimeInterval(-1), duration: paceMonth, now: paceOrigin) == nil
+                       && MenuBarPaceTier.reference(reset: paceOrigin.addingTimeInterval(paceMonth + 1), duration: paceMonth,
+                                                    now: paceOrigin) == nil,
+                       "reference must be nil without a reset, at or past the reset, or beyond the window")
+            // lastOK 对齐：两次拉取之间 now 推进不改变速度色也不产生 ⚠；若改用 now，参考线会后移并跨档。
+            let paceReset = barNow.addingTimeInterval(9_000)   // 5 小时窗口半程，采样时刻参考 50
+            func paced(_ usedPercent: Double?, now: Date, stale: Bool = false, reset: Date? = paceReset,
+                       error: String? = nil) -> StackImage.Line {
+                StackImage.Line.quota(label: "5H", usedPercent: usedPercent, stale: stale, reset: reset,
+                                      now: now, paceDuration: QuotaPace.fiveHour.duration,
+                                      error: error, lastOK: barNow)
+            }
+            let paceEarly = paced(45, now: barNow.addingTimeInterval(60))
+            let paceLate = paced(45, now: barNow.addingTimeInterval(240))
+            try expect(paceEarly.label == "5H" && paceEarly.value == "55%" && paceEarly.paceTier == .normal
+                       && paceLate.label == "5H" && paceLate.paceTier == paceEarly.paceTier,
+                       "pace tier drifted between two renders of the same reading")
+            let paceUnanchored = StackImage.Line.quota(label: "5H", usedPercent: 45, stale: false, reset: paceReset,
+                                                       now: barNow.addingTimeInterval(240), paceDuration: QuotaPace.fiveHour.duration)
+            try expect(paceUnanchored.paceTier == .green,
+                       "control sample: a render-time reference would have crossed a tier boundary")
+            // 报错：首次失败立即带 ⚠，旧值保留采样时刻的速度色（而非回退白），且不随 now 漂移。
+            let paceFailed = paced(30, now: barNow.addingTimeInterval(30), error: "timeout")
+            try expect(paceFailed.label == "⚠ 5H" && paceFailed.value == "70%" && paceFailed.paceTier == .cyan
+                       && paced(30, now: barNow.addingTimeInterval(200), error: "timeout").paceTier == .cyan,
+                       "an error must warn at once while keeping the sampled pace color")
+            let paceStale = paced(80, now: barNow.addingTimeInterval(900), stale: true)
+            let paceStaleEmpty = paced(nil, now: barNow.addingTimeInterval(900), stale: true)
+            try expect(paceStale.label == "⚠ 5H" && paceStale.value == "20%" && paceStale.paceTier == .red
+                       && paceStaleEmpty.label == "⚠ 5H" && paceStaleEmpty.value == "--" && paceStaleEmpty.remaining == nil,
+                       "stale data must warn while keeping its sampled pace color")
+            let paceNoReset = paced(50, now: barNow, reset: nil)
+            let paceElapsed = paced(50, now: paceReset.addingTimeInterval(1))
+            try expect(paceNoReset.label == "⚠ 5H" && paceNoReset.value == "50%" && paceNoReset.paceTier == .normal,
+                       "a missing reset must warn instead of guessing a pace color")
+            try expect(paceElapsed.label == "⚠ 5H" && paceElapsed.value == "--" && paceElapsed.remaining == nil,
+                       "an elapsed reset must withhold the value")
+            // 真值表：⚠ 当且仅当过期、报错、已过重置、无值或算不出参考线；无 ⚠ 的白色必为 0 ≤ d ≤ 5 且剩余 > 0。
+            let percents: [Double?] = [nil, 100, 70, 50, 30]
+            let resets: [Date?] = [paceReset, nil]
+            var paceTruthCases = 0
+            for usedPercent in percents {
+                for reset in resets {
+                    for stale in [false, true] {
+                        for hasError in [false, true] {
+                            for elapsed in [false, true] {
+                                let now = elapsed ? paceReset.addingTimeInterval(1) : barNow.addingTimeInterval(60)
+                                let line = paced(usedPercent, now: now, stale: stale, reset: reset,
+                                                 error: hasError ? "timeout" : nil)
+                                let reference = MenuBarPaceTier.reference(reset: reset, duration: QuotaPace.fiveHour.duration,
+                                                                          now: barNow)
+                                let expectWarning = stale || hasError || elapsed || line.remaining == nil || reference == nil
+                                try expect(line.label.hasPrefix("⚠ ") == expectWarning,
+                                           "warning channel diverged from its inputs")
+                                paceTruthCases += 1
+                                guard !line.label.hasPrefix("⚠ ") else { continue }
+                                guard let remaining = line.remaining, let reference else {
+                                    throw Failure(description: "unwarned menu bar line lacks a value or reference")
+                                }
+                                try expect(line.value == "\(remaining)%", "unwarned menu bar value must match its remaining")
+                                if line.paceTier == .normal {
+                                    try expect(remaining > 0 && (0...5).contains(remaining - reference),
+                                               "a white menu bar percentage must mean fresh and on pace")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try expect(paceTruthCases == 80, "pace truth table must cover 80 input combinations")
+            // 像素级：六档数字与底部细条同源取色并按该外观解析；含 ⚠ 的单行不画细条。
+            // 剩余量本身多数落在与速度档相反的旧档（15% 本是红、80%/90% 本是绿），证明细条不再按剩余量取色。
+            let paceSamples: [(MenuBarPaceTier, Int)] = [
+                (.cyan, 15), (.green, 15), (.normal, 50), (.yellow, 80), (.orange, 90), (.red, 80)
+            ]
+            func paceInk(_ color: NSColor, _ appearance: NSAppearance) -> [CGFloat]? {
+                var ink: [CGFloat]?
+                appearance.performAsCurrentDrawingAppearance {
+                    guard let c = color.usingColorSpace(.sRGB) else { return }
+                    ink = [c.redComponent, c.greenComponent, c.blueComponent]
+                }
+                return ink
+            }
+            // NSImage → tiff 会按当前显示器的色彩描述文件匹配后再标回 sRGB，读回的色值与源色
+            // 可能相差超过 0.05；期望值因此取同一管线渲染的纯色样张（含 alpha），而不是直接读源色。
+            func paceSwatch(_ color: NSColor, _ appearance: NSAppearance) -> [CGFloat] {
+                let image = NSImage(size: NSSize(width: 4, height: 4), flipped: false) { rect in
+                    appearance.performAsCurrentDrawingAppearance { color.setFill(); rect.fill() }
+                    return true
+                }
+                guard let rep = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)),
+                      let c = rep.colorAt(x: 1, y: 1)?.usingColorSpace(.sRGB) else { return [] }
+                return [c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent]
+            }
+            func close(_ a: [CGFloat]?, _ b: [CGFloat]) -> Bool {
+                a.map { zip($0, b).allSatisfy { abs($0 - $1) <= 0.05 } } ?? false
+            }
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                let appearance = NSAppearance(named: name)!
+                let labelInk = paceInk(.labelColor, appearance)
+                try expect(labelInk.map { close(paceInk(MenuBarPaceTier.normal.color(for: appearance), appearance), $0) } == true,
+                           "normal pace tier must resolve to the system label color for \(name.rawValue)")
+                for (tier, remaining) in paceSamples {
+                    let expected = paceSwatch(tier.color(for: appearance), appearance)
+                    let line = StackImage.Line(label: "7D", value: "\(remaining)%", remaining: remaining, paceTier: tier)
+                    let image = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = image.tiffRepresentation, let rep = NSBitmapImageRep(data: data), !expected.isEmpty
+                    else { throw Failure(description: "missing paced menu bar image") }
+                    let scale = CGFloat(rep.pixelsWide) / image.size.width
+                    let width = Int((image.size.width - 1) * scale)
+                    let y = rep.pixelsHigh - Int(4 * scale) - 1
+                    let fill = Int(CGFloat(width) * CGFloat(remaining) / 100)
+                    var matched = false
+                    // 系统 labelColor 自带约 0.85 的透明度，实心阈值取 0.8；底槽只有 0.22。
+                    for x in 0..<fill {
+                        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent >= 0.8 else { continue }
+                        if close([c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent], expected) { matched = true }
+                    }
+                    // 采样点落在填充内：紧随其后的像素只剩约 22% 的底槽。
+                    let beyond = fill + 2
+                    try expect(fill >= 3 && matched && beyond < width
+                               && (rep.colorAt(x: beyond, y: y)?.alphaComponent ?? 1) < 0.5,
+                               "\(tier) fill did not use its own tier color for \(name.rawValue)")
+                }
+                for line in [paceFailed, paceStale, paceStaleEmpty, paceNoReset, paceElapsed] {
+                    let image = StackImage.make(line1: line, line2: nil, appearance: appearance)
+                    guard let data = image.tiffRepresentation, let rep = NSBitmapImageRep(data: data)
+                    else { throw Failure(description: "missing warned menu bar image") }
+                    let y = rep.pixelsHigh - Int(4 * CGFloat(rep.pixelsHigh) / image.size.height) - 1
+                    try expect((rep.colorAt(x: rep.pixelsWide / 2, y: y)?.alphaComponent ?? 1) == 0,
+                               "warned menu bar line must not draw a remaining quota bar")
+                }
+            }
+
             var previewCreatedStore = false
             let previewHistory = QuotaHistoryStartup.make(visualPreview: true) {
                 previewCreatedStore = true

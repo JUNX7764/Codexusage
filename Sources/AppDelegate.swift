@@ -78,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchAgentLabel = "com.local.codex-usage"
     // 深浅主题切换重画（GlmUsage 同款）：菜单栏是彩色非模板图，不随系统明暗自动变色。
     // setImage 也会再次触发 KVO 通知，用明暗主题快照与渲染键去重防止 renderBar↔KVO 反馈循环与 5s 空转重画。
+    // 剩余量已由百分比文案唯一决定，键里只保留文案与速度档位：任一变化都必须重绘。
     private struct RenderedBarKey: Equatable {
         let dark: Bool
         let appDark: Bool
@@ -85,8 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let line1Value: String
         let line2Label: String
         let line2Value: String
-        let remaining5h: Int?
-        let remaining7d: Int?
+        let paceTier1: MenuBarPaceTier?
+        let paceTier2: MenuBarPaceTier?
         let singleWindow: Bool
         let bell: Bool
         let toolTip: String
@@ -1261,16 +1262,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 外观不一致既可能是按钮粘滞，也可能是深色壁纸或双屏的正常状态。
     /// 因此只重建不缓存的动态颜色图片，让实际菜单栏绘制上下文决定颜色。
-    /// 只调 renderBarImage()，不触发 status.json 写入。
+    /// 直接走 renderBarImage()，由 RenderedBarKey 去重：键未变不 setImage，也不写 status.json。
+    /// 速度色已对齐最后成功采样时刻，不会在两次拉取之间自行跨档；这里重绘只为外观对账，
+    /// 以及跨过重置时刻或 600s 过期阈值后 5s 内补上 ⚠ / -- / 收起细条，不必等下一次数据刷新。
     private func reconcileBarAppearance() {
-        guard let button = statusItem?.button else { return }
-        let appDark = isDark(NSApp.effectiveAppearance)
-        let buttonDark = isDark(button.effectiveAppearance)
-        if buttonDark != appDark {
-            renderBarImage()
-        } else {
-            renderBarIfThemeChanged()
-        }
+        renderBarImage()
     }
 
     /// 仅当按钮解析出的明暗主题与上次渲染快照不同时才重画（防止 setImage↔KVO 循环）
@@ -1327,22 +1323,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 菜单栏图片 + toolTip 渲染，不写磁盘。供外观对账定时器（每 5s）直接调用。
-    /// 经 RenderedBarKey 去重：明暗、双行文案、剩余档位、单双窗或 toolTip 均未变化时直接跳过，
+    /// 经 RenderedBarKey 去重：明暗、双行文案、速度档位、单双窗或 toolTip 均未变化时直接跳过，
     /// 避免深色壁纸/双屏等外观差异场景下每 5s 空转重建 NSImage。
     /// 菜单栏的两行（单行时 line2 为 nil）：5H/7D 两行；Pro 无 5 小时窗口时只画 7D；
-    /// 套餐只有其它时长窗口（如 Free 的 30 天）时只画那一行
+    /// 套餐只有其它时长窗口（如 Free 的 30 天）时只画那一行。
+    /// 数字按匀速参考线取六档速度色：窗口时长来自 QuotaPace 或其它窗口自身，报错与最后成功
+    /// 时间一并交给 Line.quota 决定 ⚠ 通道，参考线对齐采样时刻。
     private func barLines() -> (line1: StackImage.Line, line2: StackImage.Line?) {
         let now = Date()
-        func line(_ label: String, usedPercent: Double?, stale: Bool, reset: Date?) -> StackImage.Line {
+        func line(_ label: String, usedPercent: Double?, stale: Bool, reset: Date?,
+                  duration: TimeInterval, error: String?, lastOK: Date?) -> StackImage.Line {
             StackImage.Line.quota(label: label, usedPercent: usedPercent, stale: stale,
-                                  reset: reset, now: now)
+                                  reset: reset, now: now, paceDuration: duration,
+                                  error: error, lastOK: lastOK)
         }
         if let other = usage.otherWindow, showsOnlyOtherWindow {
-            return (line(other.barLabel, usedPercent: other.usedPercent, stale: otherWindowStale, reset: other.reset), nil)
+            return (line(other.barLabel, usedPercent: other.usedPercent, stale: otherWindowStale,
+                         reset: other.reset, duration: other.seconds, error: usage.quotaError,
+                         lastOK: otherWindowLastOK), nil)
         }
-        let seven = line("7D", usedPercent: usage.sevenDay?.usedPercent, stale: sevenDayStale, reset: usage.sevenDay?.reset)
+        let seven = line("7D", usedPercent: usage.sevenDay?.usedPercent, stale: sevenDayStale,
+                         reset: usage.sevenDay?.reset, duration: QuotaPace.sevenDay.duration,
+                         error: usage.sevenDayError, lastOK: sevenDayLastOK)
         if usage.fiveHourNotApplicable { return (seven, nil) }
-        let five = line("5H", usedPercent: usage.fiveHour?.usedPercent, stale: fiveHourStale, reset: usage.fiveHour?.reset)
+        let five = line("5H", usedPercent: usage.fiveHour?.usedPercent, stale: fiveHourStale,
+                        reset: usage.fiveHour?.reset, duration: QuotaPace.fiveHour.duration,
+                        error: usage.fiveHourError, lastOK: fiveHourLastOK)
         return (five, seven)
     }
 
@@ -1370,8 +1376,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             line1Value: line1.value,
             line2Label: line2?.label ?? "",
             line2Value: line2?.value ?? "",
-            remaining5h: line1.remaining,
-            remaining7d: line2?.remaining,
+            paceTier1: line1.paceTier,
+            paceTier2: line2?.paceTier,
             singleWindow: line2 == nil,
             bell: panelController.tiboAlerts.bell != nil,
             toolTip: toolTip
