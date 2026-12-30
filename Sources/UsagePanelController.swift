@@ -956,6 +956,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             login.state = model?.loginItem.state ?? (isPreviewMode ? .on : .off)
             menu.addItem(login)
         }
+        let repository = NSMenuItem(title: "GitHub 仓库", action: #selector(openGitHubRepository), keyEquivalent: "")
+        repository.target = self
+        repository.toolTip = UpdateCheck.repositoryURL.absoluteString
+        menu.addItem(repository)
         menu.addItem(.separator())
         let quitTitle = PanelPreview.emberApp ? "退出暖光预览" : (TiboPreview.demo ? "退出 Tibo 演示" : "退出 CodexUsage")
         let quit = NSMenuItem(title: quitTitle, action: #selector(AppDelegate.onQuit), keyEquivalent: "q")
@@ -963,6 +967,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         quit.target = NSApp.delegate
         menu.addItem(quit)
         return menu
+    }
+
+    @objc private func openGitHubRepository() {
+        if !NSWorkspace.shared.open(UpdateCheck.repositoryURL) {
+            setUpdateMessage("无法打开 GitHub 仓库", dismissAfter: 3)
+        }
     }
 
     @objc private func selectDesign(_ item: NSMenuItem) {
@@ -3551,7 +3561,11 @@ extension UsagePanelController {
         let menu = makePanelSettingsMenu()
         let common = ["外观与布局", "面板样式\t\(design.title)", "背景样式\t\(backgroundStyle.menuTitle)",
                       "卡片显示与排序…", "", "通用设置", "悬停自动展开", "悬停时隐藏邮箱", "重置动态提醒"]
-        let actions = PanelPreview.emberApp ? ["", "退出暖光预览"] : ["开机自启", "", "退出 CodexUsage"]
+        let actions = PanelPreview.emberApp ? ["GitHub 仓库", "", "退出暖光预览"] : ["开机自启", "GitHub 仓库", "", "退出 CodexUsage"]
+        guard let repository = menu.item(withTitle: "GitHub 仓库"), repository.isEnabled,
+              repository.target === self, repository.action == #selector(openGitHubRepository),
+              repository.toolTip == "https://github.com/JUNX7764/Codexusage",
+              menu.items.dropLast().last?.isSeparatorItem == true else { return fail("repository menu") }
         guard menu.items.map(\.title) == common + actions,
               !menu.items[0].isEnabled, !menu.items[5].isEnabled, menu.items[3].isEnabled,
               menu.items[3].action == #selector(showCardSettings), menu.items[3].target === self,

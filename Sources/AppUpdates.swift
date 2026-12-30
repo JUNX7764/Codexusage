@@ -300,7 +300,8 @@ enum BuildInfo {
 /// 「分支动没动」，不代表存在可安装的新版本。
 enum UpdateCheck {
     static let apiURL = URL(string: "https://api.github.com/repos/JUNX7764/Codexusage/releases?per_page=20")!
-    static let releasesPage = URL(string: "https://github.com/JUNX7764/Codexusage/releases")!
+    static let repositoryURL = URL(string: "https://github.com/JUNX7764/Codexusage")!
+    static let releasesPage = repositoryURL.appendingPathComponent("releases", isDirectory: false)
     /// GitHub 匿名限额 60 次/小时/IP，30 分钟一查仅 2 次/小时；ETag/304 条件请求不耗配额
     static let interval: TimeInterval = 30 * 60
 
