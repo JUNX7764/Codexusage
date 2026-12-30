@@ -92,8 +92,7 @@ enum PanelMotionRegression {
     }
 
     private static func barHover(_ hero: EmberQuotaSection) -> Bool {
-        guard let light = hero.light, let window = hero.window, let row = hero.readings.first,
-              let second = hero.readings.dropFirst().first else { return false }
+        guard let light = hero.light, let window = hero.window, let row = hero.readings.first else { return false }
         let meter = row.meter
         let center = meter.convert(CGPoint(x: meter.bounds.midX, y: meter.bounds.midY), to: nil)
         func event(_ type: NSEvent.EventType) -> NSEvent {
@@ -103,21 +102,23 @@ enum PanelMotionRegression {
         }
         let enter = event(.mouseEntered), exit = event(.mouseExited)
         guard meter.trackingAreas.contains(where: { ($0.owner as? NSView) === meter }),
-              second.meter.onBarEnter == nil, light.activeStart == nil else { return false }
+              hero.readings.dropFirst().allSatisfy({ $0.meter.onBarEnter == nil }),
+              meter.visibleRect.intersection(meter.bounds) == meter.visibleRect, light.activeStart == nil else { return false }
         row.mouseEntered(with: enter)
         guard meter.showsComparison, light.activeStart == nil else { return false }
         meter.mouseExited(with: exit)
         meter.mouseEntered(with: enter)
         let start = light.activeStart
-        guard (start != nil) == PanelMotion.allowsLight else { return false }
+        let shouldLight = PanelMotion.allowsLight && (row.quota.liveRemaining ?? 0) > 0
+        guard (start != nil) == shouldLight else { return false }
         waitFrame(0.085)
         meter.mouseEntered(with: enter)
-        guard light.activeStart == start, illumination(light) else { return false }
+        guard light.activeStart == start, !shouldLight || illumination(light) else { return false }
         meter.mouseEntered(with: enter)
         guard light.activeStart == nil else { return false }
         meter.mouseExited(with: exit)
         meter.mouseEntered(with: enter)
-        guard (light.activeStart != nil) == PanelMotion.allowsLight else { return false }
+        guard (light.activeStart != nil) == shouldLight else { return false }
         meter.mouseExited(with: exit)
         row.mouseExited(with: exit)
         waitFrame(PanelMotion.glow + 0.1)
@@ -202,6 +203,10 @@ enum PanelMotionRegression {
                   let action = target.action, NSApp.sendAction(action, to: target.target, from: target) else { return false }
             let rows = descendants(root).compactMap { $0 as? EmberReading }
             return rows.map { $0.value.stringValue } == expected && rows.allSatisfy { !$0.meter.isTransitioning }
+        }
+        if CommandLine.arguments.contains("--visual-preview-ember-pro") {
+            guard switchTab("quota-account-managed:preview-team", expected: ["86%", "64%"]) else { return false }
+            waitFrame(PanelMotion.travel + 0.06)
         }
         guard let original = bar()?.lensPosition, switchTab("quota-account-cli", expected: ["72%"]) else { return false }
         waitFrame(0.074)
@@ -344,7 +349,7 @@ enum PanelMotionRegression {
         }
         if ember && PanelPreview.emberSample {
             guard let hero = views(EmberQuotaSection.self).first, barHover(hero) else { return fail("main bar hover") }
-            print("Ember bar hover: PASS (enter, hold, re-enter, reduced)")
+            print("Ember bar hover: PASS (enter, hold, re-enter, reduced)", hero.readings.first?.quota.title ?? "")
         }
         // 改变风格是用户的明确操作，保留并验证卡片、额度、图表及品牌图的过渡。
         guard capture("opening"), panel.selectDesignForPreview(ember ? .classic : .ember),

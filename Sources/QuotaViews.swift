@@ -182,11 +182,10 @@ final class QuotaProgressView: NSView {
     var onBarEnter: (() -> Void)?
     private var barTracking: NSTrackingArea?
     private var insideBar = false
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        guard onBarEnter != nil, barTracking == nil, let window, !visibleRect.isEmpty else { return }
+    private func installBarTracking() {
+        guard onBarEnter != nil, barTracking == nil, let window, !bounds.isEmpty else { return }
         // 后台刷新可能在指针下重建额度卡，原地停留不算再次移入。
-        insideBar = visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        insideBar = bounds.intersection(visibleRect).contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
         addTrackingArea(area)
         barTracking = area
@@ -199,7 +198,8 @@ final class QuotaProgressView: NSView {
     override func mouseExited(with event: NSEvent) { insideBar = false }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil, let barTracking {
+        if window != nil { installBarTracking() }
+        else if let barTracking {
             removeTrackingArea(barTracking)
             self.barTracking = nil
             insideBar = false
@@ -226,6 +226,7 @@ final class QuotaProgressView: NSView {
         }
         comparison = muted ? nil : QuotaOverview.comparison(for: model)
         super.init(frame: .zero)
+        if style == .emberPrimary { clipsToBounds = true }
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         focusRingType = .default
@@ -340,6 +341,7 @@ final class QuotaProgressView: NSView {
     }
     override func layout() {
         super.layout()
+        installBarTracking()
         let value = CGFloat(max(0, min(100, remaining ?? 0))) / 100
         let height = style.trackHeight
         let barY = (bounds.height - height) / 2 + (ember ? 0 : 1)
