@@ -19,8 +19,16 @@
 复制下面整段，直接发给你的 Agent（Claude Code / Codex / Kimi Code 等）即可自动安装：
 
 ```text
-请帮我在本机 Mac 安装 CodexUsage 最新正式版（只装官方 Release，不要从源码编译）：用 curl 从 https://github.com/JUNX7764/Codexusage/releases/latest/download/CodexUsage.dmg 下载到临时目录并挂载 DMG，把 CodexUsage.app 拷入「应用程序」（若本机已装在 ~/Applications/CodexUsage.app 则原位替换已有副本，保持原名 CodexUsage.app 不改名，确保同一位置只有一份）。拷入前如有旧版在跑，只结束该 App 对应路径的进程；完成后卸载 DMG，用 codesign --verify --deep --strict 校验签名并核对 Bundle ID 为 com.local.codex-usage，再用 open 启动。
-此安装包为 ad-hoc 签名、未经 Apple 公证：不要执行关闭 SIP 或全局关闭 Gatekeeper 的命令。若出现 macOS 安全拦截或权限弹窗，请停下交给我本人在「系统设置 → 隐私与安全性」点「仍要打开」或亲自确认，不要替我输密码。启动后确认它是菜单栏常驻工具（Dock 无图标）、进程在运行、菜单栏图标已出现，并告诉我如何切换面板样式、如何添加账号以及在哪里检查更新。全程不要打印或上传任何 token、API Key 或 auth 文件内容。
+请帮我在本机 Mac 安装 CodexUsage 最新正式版（只装官方 Release，不要从源码编译）。
+安装包页面：https://github.com/JUNX7764/Codexusage/releases/latest
+用 curl 下载其中的 CodexUsage.dmg 到临时目录并挂载，把 CodexUsage.app 拷入「应用程序」。
+若已装在 ~/Applications/CodexUsage.app 则原位替换；保持原名不改名，同一位置只留一份。
+拷入前若有旧版在跑，只结束该 App 对应路径进程；完成后卸载 DMG。
+用 codesign --verify --deep --strict 校验签名，并核对 Bundle ID 为 com.local.codex-usage，再用 open 启动。
+本包为 ad-hoc 签名、未经 Apple 公证：不要关闭 SIP 或全局关闭 Gatekeeper。
+若出现安全拦截或权限弹窗，停下交给我本人去「隐私与安全性」点「仍要打开」，不要替我输密码。
+启动后确认它是菜单栏常驻工具（Dock 无图标）、进程在运行、菜单栏图标已出现。
+然后告诉我如何切换面板样式、如何添加账号、在哪里检查更新；不要打印任何 token 或凭据。
 ```
 
 > 安装包说明：默认开启匿名装机统计（不含账号与用量），关闭方法见文末「[隐私与统计](#隐私与统计)」。
@@ -43,7 +51,7 @@
 百分比数字按「比匀速参考慢还是快」分六档变色（`d = 实际剩余% − 匀速应有剩余%`，取整后的整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png" width="980" alt="菜单栏六档速度配色：青 >15、绿 5～15、白 0～5、黄 -5～-1、橙 -15～-6、红 <-15">
+  <img src="docs/images/menubar-color-scale.png" width="100%" alt="菜单栏六档速度配色：青 >15、绿 5～15、白 0～5、黄 -5～-1、橙 -15～-6、红 <-15">
 </p>
 
 | 菜单栏元素 | 代表什么 |
