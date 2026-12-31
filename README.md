@@ -2,7 +2,7 @@
 
 在 Mac 菜单栏查看 Codex 的 **5 小时和 7 天剩余额度**。点开面板，可以对比多个账号的重置时间，查看当前账号的用量趋势，以及本机各工具消耗的 Token。
 
-**[下载 CodexUsage.dmg](https://github.com/JUNX7764/Codexusage/releases/latest/download/CodexUsage.dmg)** · [v2.0.3 更新说明](https://github.com/JUNX7764/Codexusage/releases/tag/v2.0.3) · macOS 13 及以上 · Apple Silicon / Intel
+**[下载 CodexUsage.dmg](https://github.com/JUNX7764/Codexusage/releases/latest/download/CodexUsage.dmg)** · [v2.0.4 更新说明](https://github.com/JUNX7764/Codexusage/releases/tag/v2.0.4) · macOS 13 及以上 · Apple Silicon / Intel
 
 **默认使用暖光 · 探索版**　新安装、从 1.x 升级或在 v2.0.0 中未切换过样式时，默认打开暖光面板。已保存的样式会保留。可随时在右上角 **⚙ → 面板样式** 切回经典。
 
