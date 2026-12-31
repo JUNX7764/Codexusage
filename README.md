@@ -21,14 +21,16 @@
 ```text
 请帮我在本机 Mac 安装 CodexUsage 最新正式版（只装官方 Release，不要从源码编译）。
 安装包页面：https://github.com/JUNX7764/Codexusage/releases/latest
-用 curl 下载其中的 CodexUsage.dmg 到临时目录并挂载，把 CodexUsage.app 拷入「应用程序」。
-若已装在 ~/Applications/CodexUsage.app 则原位替换；保持原名不改名，同一位置只留一份。
-拷入前若有旧版在跑，只结束该 App 对应路径进程；完成后卸载 DMG。
-用 codesign --verify --deep --strict 校验签名，并核对 Bundle ID 为 com.local.codex-usage，再用 open 启动。
-本包为 ad-hoc 签名、未经 Apple 公证：不要关闭 SIP 或全局关闭 Gatekeeper。
-若出现安全拦截或权限弹窗，停下交给我本人去「隐私与安全性」点「仍要打开」，不要替我输密码。
-启动后确认它是菜单栏常驻工具（Dock 无图标）、进程在运行、菜单栏图标已出现。
-然后告诉我如何切换面板样式、如何添加账号、在哪里检查更新；不要打印任何 token 或凭据。
+用 curl 下载 CodexUsage.dmg 并挂载，把 CodexUsage.app 拷入「应用程序」。
+若已装在 ~/Applications 则原位替换；保持原名 CodexUsage.app 不改名。
+确保同一位置只留一份；旧版在跑则只结束该路径进程。
+完成后卸载 DMG，运行 codesign --verify --deep --strict 校验签名。
+核对 Bundle ID 为 com.local.codex-usage 后，用 open 启动。
+本包为 ad-hoc 签名、未经 Apple 公证：不要关闭 SIP 或 Gatekeeper。
+若出现安全拦截，停下交给我本人去「隐私与安全性」点「仍要打开」。
+不要替我输密码；权限弹窗也交给我本人点击。
+启动后确认它是菜单栏常驻工具（Dock 无图标）且图标已出现。
+然后告诉我如何切换样式、添加账号、在哪里检查更新；勿打印凭据。
 ```
 
 > 安装包说明：默认开启匿名装机统计（不含账号与用量），关闭方法见文末「[隐私与统计](#隐私与统计)」。
@@ -51,7 +53,7 @@
 百分比数字按「比匀速参考慢还是快」分六档变色（`d = 实际剩余% − 匀速应有剩余%`，取整后的整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png" width="100%" alt="菜单栏六档速度配色：青 >15、绿 5～15、白 0～5、黄 -5～-1、橙 -15～-6、红 <-15">
+  <img src="docs/images/menubar-color-scale.png?v=2" width="100%" alt="菜单栏六档速度配色：青 >15、绿 5～15、白 0～5、黄 -5～-1、橙 -15～-6、红 <-15">
 </p>
 
 | 菜单栏元素 | 代表什么 |
