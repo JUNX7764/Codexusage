@@ -647,7 +647,7 @@ enum Fetcher {
             let postLink = nonEmpty(source?["url"] as? String).flatMap { Fmt.webURL($0) != nil ? $0 : nil }
             let day = nonEmpty(e["occurredOn"] as? String).flatMap { value -> String? in
                 guard value.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return nil }
-                return String(value.suffix(5))
+                return value
             }
             events.append(TiboEvent(
                 id: (e["id"] as? String) ?? "",
@@ -662,8 +662,9 @@ enum Fetcher {
                 link: postLink ?? nonEmpty(e["url"] as? String) ?? "",
                 evidence: evidence, announcementPostID: nonEmpty(original?["id"] as? String),
                 confirmedByTibo: evidence == .sourcePost && confirmation?["author"] as? String == "thsottiaux",
-                occurrenceDay: day,
-                audience: nonEmpty(presentation?["audienceZh"] as? String) ?? nonEmpty(e["scope"] as? String)
+                occurredOn: day,
+                audience: nonEmpty(presentation?["audienceZh"] as? String) ?? nonEmpty(e["scope"] as? String),
+                presentationExpired: presentation?["expired"] as? Bool ?? false
             ))
         }
         return (events, Fmt.parseDateValue(obj["checkedAt"]), nil)

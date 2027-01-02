@@ -100,8 +100,8 @@ struct TiboEvent {
     var status: String          // announced（预告中）/ confirmed（已确认）
     var title: String           // 中文标题，可直接展示
     var estimateLabel: String?  // 预估窗口中文文案（如 "北京时间 9月29日 03:00–9月30日 03:00"）
-    var estimateFrom: Date?     // 预估窗口开始时间（announced 排序键：窗口晚的排前面）
-    var estimateThrough: Date?  // 预估窗口结束时间（用于「窗口已过，待确认」标注）
+    var estimateFrom: Date?     // 预告归入历史时按预估窗口开始时间排序
+    var estimateThrough: Date?  // 窗口结束即退出预告位
     var presentationStatus: String? // presentation.status（页面层状态）：窗口已过大概率生效为 likely_completed
     var occurredAt: Date?       // confirmedAt ?? createdAt（updatedAt 是 AIHOT 每轮批量刷新的重建时间戳，不代表事件时间）
     var link: String            // 点击跳转：确认帖或预告原帖，缺省落 AIHOT 事件页
@@ -112,8 +112,10 @@ struct TiboEvent {
     var evidence: Evidence? = nil
     var announcementPostID: String? = nil
     var confirmedByTibo = false
-    var occurrenceDay: String? = nil
+    var occurredOn: String? = nil  // 保留完整的北京时间日期，跨年排序不能只用 MM-dd
+    var occurrenceDay: String? { occurredOn.map { String($0.suffix(5)) } }
     var audience: String? = nil
+    var presentationExpired = false
 }
 
 /// fetchTiboResets 的三态结果：200 新内容 / 304 内容未变（服务端自证数据仍有效）/ 失败
@@ -148,6 +150,7 @@ struct UsageData {
     var externalTools: [String: [ExternalTokenScanner.Stats]] = [:]
     var nowledgeUnreportedCalls: [Int64]?
     var nowledgeSampleDay: String?
+    var cindySampleDay: String?
     var sourceStatus: [String: UsageSourceStatus] = [:]
     var official: OfficialUsageSnapshot?
     var officialError: String?

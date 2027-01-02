@@ -425,6 +425,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     func update(model: UsagePanelModel) {
         let previous = self.model
         self.model = model
+        // 其他卡片也会触发重绘，不能等下一轮动态轮询才撤掉过期的预告详情。
+        if let focus = focusedTibo, !focus.alert.confirmed {
+            let key = focus.row?.eventKey ?? focus.alert.key
+            if focus.alert.expires <= Date() || model.tibo?.rows.contains(where: {
+                $0.kind == .pending && $0.eventKey == key
+            }) == true { focusedTibo = nil }
+        }
         let oldSource = previous?.quotaAccounts.first(where: \.isCurrent)?.source
         let newSource = model.quotaAccounts.first(where: \.isCurrent)?.source
         let switching = revealNextAccount || previous?.email != model.email ||
@@ -1526,6 +1533,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             NSColor.systemTeal,
             NSColor.systemPurple,
             NSColor.systemGreen,
+            NSColor.systemPink,
         ]
         for (itemIndex, item) in items.enumerated() where (item.total ?? 0) > 0 || item.status == .failed || item.missingCalls > 0 {
             let barColor = toolColors[itemIndex % toolColors.count]
@@ -2084,8 +2092,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func makeTiboSection(_ model: UsagePanelModel.TiboSection) -> NSView {
         let card = PanelCardView(padding: 8, continuous: usesEmber)
-        let history = model.rows.filter(\.confirmed)
-        let preview = model.rows.first { !$0.confirmed }
+        let history = model.rows.filter { $0.kind.isHistory }
+        let preview = model.rows.first { !$0.kind.isHistory }
         let inBanner = preview?.unreadKey.map { $0 == self.model?.tiboBanner?.key } ?? false
         let count = "历史 \(history.count) 条"
         let header: NSStackView
@@ -2147,7 +2155,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                     continue
                 }
                 let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
-                row.addArrangedSubview(PanelUI.symbol("checkmark.circle.fill", size: 12, color: .systemGreen))
+                row.addArrangedSubview(PanelUI.symbol(event.confirmed ? "checkmark.circle.fill" : "clock",
+                                                     size: 12, color: event.confirmed ? .systemGreen : .secondaryLabelColor))
                 row.addArrangedSubview(makeTiboItem(event, title: event.text))
                 row.addArrangedSubview(PanelUI.spacer())
                 PanelUI.addFullWidth(row, to: card.contentStack)
@@ -2231,7 +2240,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let button = makeActionButton(item, .plain, title: title)
             button.pointingHandCursor = true
             button.focusRingType = .default
-            button.toolTip = event.text
+            button.toolTip = event.toolTip
             button.identifier = event.viewID
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             button.setAccessibilityLabel(event.confirmed ? "已确认，\(event.text)" : event.text)
@@ -2239,7 +2248,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
         let label = PanelUI.label(title, size: 12)
         label.identifier = event.viewID
-        label.toolTip = event.text
+        label.toolTip = event.toolTip
         if event.confirmed { label.setAccessibilityLabel("已确认，\(event.text)") }
         return label
     }
@@ -3844,7 +3853,7 @@ extension UsagePanelController {
             guard !showingEmberSummary, tiboAlerts.banner == alert else { return fail("details consumed forecast") }
         }
         if panelLayout.isVisible(.tibo) {
-            let count = model?.tibo?.rows.filter(\.confirmed).count ?? 0
+            let count = model?.tibo?.rows.filter { $0.kind.isHistory }.count ?? 0
             guard !hasForecast(), cardViews().contains(where: {
                 ($0 as? NSTextField)?.stringValue == "历史 \(count) 条"
             }) else { return fail("duplicate forecast below banner") }
@@ -3898,7 +3907,7 @@ extension UsagePanelController {
         guard let changed = tiboAlerts.banner, changed.key != alert.key else { return fail("reschedule") }
         // 让面板夹具与上面的模拟改期一致，再用原生关闭按钮验证恢复摘要。
         if panelLayout.isVisible(.tibo) {
-            guard var fixture = model, let index = fixture.tibo?.rows.firstIndex(where: { !$0.confirmed })
+            guard var fixture = model, let index = fixture.tibo?.rows.firstIndex(where: { $0.kind == .forecast })
             else { return fail("missing forecast") }
             fixture.tibo?.rows[index].unreadKey = changed.key
             fixture.tibo?.rows[index].eventKey = event.alertKey
@@ -3924,7 +3933,7 @@ extension UsagePanelController {
               var fixture = model else { return fail("multiple notices") }
         let source = NSMenuItem()
         source.representedObject = URL(string: "https://x.com/demo/status/1")
-        fixture.tibo?.rows.append(.init(text: "额度重置已完成", confirmed: true, item: source,
+        fixture.tibo?.rows.append(.init(text: "额度重置已完成", kind: .confirmed, item: source,
             unreadKey: confirmed.alertKey, eventKey: confirmed.alertKey))
         update(model: fixture)
         if panelLayout.isVisible(.tibo) {
@@ -3971,7 +3980,7 @@ extension UsagePanelController {
         let previewURL = URL(string: "https://example.invalid/estimate")!
         let confirmURL = URL(string: "https://example.invalid/confirmed")!
         let earlierURL = URL(string: "https://example.invalid/earlier")!
-        var source = UsagePanelModel.TiboRow(text: "预告", confirmed: false, item: nil)
+        var source = UsagePanelModel.TiboRow(text: "预告", kind: .forecast, item: nil)
         guard source.sourceTitle == nil else { return false }
         source.item = actionLink(URL(string: "https://x.com/demo/status/1")!)
         guard source.sourceTitle == "查看原帖" else { return false }
@@ -3983,29 +3992,57 @@ extension UsagePanelController {
             .init(name: "较晚卡", expires: "2027-01-15 12:00", warning: false)
         ], notices: [], useTitle: "使用重置卡", useEnabled: true, accountTitle: "preview@example.invalid")
         fixture.tibo = .init(rows: [
-            .init(text: "预估 明天 15:00–20:00", confirmed: false, item: actionLink(previewURL)),
-            .init(text: "12-14 重置卡已发放", confirmed: true, item: actionLink(confirmURL))
+            .init(text: "预估 明天 15:00–20:00", kind: .forecast, item: actionLink(previewURL)),
+            .init(text: "12-14 重置卡已发放", kind: .confirmed, item: actionLink(confirmURL))
         ], notices: [])
         update(model: fixture)
-        guard detailCount() == 0, labels(.resetCards).contains("最早到期"), labels(.resetCards).contains("今天 10:00"),
-              labels(.resetCards).contains("preview@example.invalid"), tiboLinks() == [previewURL],
-              button(.resetCards, action: #selector(requestUseReset))?.isEnabled == true,
+        if usesEmber {
+            guard button(.resetCards, action: #selector(requestUseReset)) == nil else { return false }
+        } else {
+            guard labels(.resetCards).contains("最早到期"), labels(.resetCards).contains("今天 10:00"),
+                  labels(.resetCards).contains("preview@example.invalid"),
+                  button(.resetCards, action: #selector(requestUseReset))?.isEnabled == true else { return false }
+        }
+        guard detailCount() == 0, tiboLinks() == [previewURL],
               let resetToggle = button(.resetCards, action: #selector(toggleResetSummary(_:))) else { return false }
         resetToggle.performClick(nil)
         guard let tiboToggle = button(.tibo, action: #selector(toggleTiboSummary(_:))) else { return false }
         tiboToggle.performClick(nil)
         guard detailCount() == 2, tiboLinks() == [previewURL, confirmURL] else { return false }
 
-        fixture.tibo?.rows.append(.init(text: "12-12 额度重置已完成", confirmed: true, item: actionLink(earlierURL)))
+        fixture.tibo?.rows.append(.init(text: "12-12 额度重置已完成", kind: .confirmed, item: actionLink(earlierURL)))
         fixture.resetCards?.rows[0].expires = "今天 10:01"
         update(model: fixture)
         guard detailCount() == 2, tiboLinks() == [previewURL, confirmURL, earlierURL] else { return false }
+
+        // 从有效预告切换到混排历史，保留展开状态、来源链接和原预估时间。
+        let now = Date()
+        var inbox = TiboAlertState()
+        guard let alert = inbox.ingest([TiboPreview.announcement(now: now)], now: now, oneHour: false).first
+            else { return false }
+        focusedTibo = (alert, fixture.tibo?.rows.first)
+        var past = fixture
+        past.tibo?.rows = [
+            .init(text: "01-01 Codex 额度重置已完成", kind: .confirmed, item: actionLink(confirmURL)),
+            .init(text: "12-26 额度重置待确认", kind: .pending, item: actionLink(previewURL),
+                  eventKey: alert.key, pendingWindow: "北京时间 12月26日 03:39–05:00"),
+            .init(text: "12-15 额度重置已核实部分账户到账", kind: .confirmed, item: actionLink(earlierURL))
+        ]
+        update(model: past)
+        guard focusedTibo == nil, tiboLinks() == [confirmURL, previewURL, earlierURL],
+              labels(.tibo).contains("历史 3 条"), !labels(.tibo).contains("预计重置"),
+              content(.tibo).contains(where: { $0.toolTip?.contains("12月26日 03:39") == true }),
+              let fold = button(.tibo, action: #selector(toggleTiboSummary(_:))) else { return false }
+        if let output = CommandLine.arguments.first(where: { $0.hasPrefix("--visual-preview-output=") }),
+           !savePreviewImage(to: String(output.dropFirst("--visual-preview-output=".count))) { return false }
+        fold.performClick(nil)
+        guard tiboLinks().isEmpty, labels(.tibo).contains("暂无重置预告") else { return false }
 
         resetSummaryExpansion()
         fixture.resetCards?.rows[1].warning = true
         update(model: fixture)
         refreshPanelLayout()
-        guard detailCount() == 2, tiboLinks() == [previewURL] else { return false }
+        guard detailCount() == (usesEmber ? 0 : 2), tiboLinks() == [previewURL] else { return false }
 
         fixture.resetCards?.rows[1].warning = false
         fixture.resetCards?.hasUnresolvedRedemption = true
@@ -4407,19 +4444,24 @@ extension UsagePanelController {
             descendants(stack).compactMap { $0 as? ToolPeriodButton }
                 .filter { $0.accessibilityLabel()?.hasPrefix("工具明细") == true }.sorted { $0.tag < $1.tag }
         }
-        func memMatchesPeriod(_ index: Int) -> Bool {
+        func toolsMatchPeriod(_ index: Int) -> Bool {
             guard let card = renderedCards[.tools],
-                  let mem = model.tools[index].first(where: { $0.name == NowledgeUsageReader.name }) else { return false }
-            return descendants(card).compactMap { $0 as? NSTextField }.contains {
+                  let mem = model.tools[index].first(where: { $0.name == NowledgeUsageReader.name }),
+                  let cindy = model.tools[index].first(where: { $0.name == CindyUsageReader.name }),
+                  let total = cindy.total, total > 0 else { return false }
+            let fields = descendants(card).compactMap { $0 as? NSTextField }
+            guard fields.filter({ $0.stringValue == cindy.name }).count == 1,
+                  fields.contains(where: { $0.stringValue == Fmt.tokensAbbr(total) }) else { return false }
+            return fields.contains {
                 $0.stringValue == mem.name && $0.toolTip?.contains("共 \(index + 1) 次") == true
             }
         }
-        guard externalExpanded, periods().count == 3, memMatchesPeriod(0) else { return false }
+        guard externalExpanded, periods().count == 3, toolsMatchPeriod(0) else { return false }
         periods()[2].performClick(nil)
-        guard toolPeriod == 2, externalExpanded, expandedCodexBuckets == [0, 2], periods()[2].accessibilityValue() as? Int == 1, memMatchesPeriod(2) else { return false }
+        guard toolPeriod == 2, externalExpanded, expandedCodexBuckets == [0, 2], periods()[2].accessibilityValue() as? Int == 1, toolsMatchPeriod(2) else { return false }
         guard window.makeFirstResponder(periods()[1]) else { return false }
         window.sendEvent(space)
-        guard toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2], memMatchesPeriod(1) else { return false }
+        guard toolPeriod == 1, externalExpanded, expandedCodexBuckets == [0, 2], toolsMatchPeriod(1) else { return false }
         toggleExternal()
         guard !externalExpanded, periods().isEmpty, toolPeriod == 1 else { return false }
         toggleExternal()

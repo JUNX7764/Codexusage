@@ -86,12 +86,15 @@ struct UsagePanelModel: Equatable {
     }
     struct TiboRow: Equatable {
         var text: String
-        var confirmed: Bool   // 已确认发放，渲染时显示 checkmark.circle.fill
+        var kind: TiboDisplay.Kind
+        var confirmed: Bool { kind == .confirmed }
         var item: NSMenuItem?
         var unreadKey: String?
         var eventKey: String?
         var isCredit = false
         var audience: String? = nil
+        var pendingWindow: String? = nil
+        var toolTip: String { pendingWindow.map { text + "\n原预估时间 · " + $0 } ?? text }
         var viewID: NSUserInterfaceItemIdentifier? { eventKey.map { .init("tibo.item." + $0) } }
         var sourceTitle: String? {
             guard let url = item?.representedObject as? URL, let host = url.host?.lowercased() else { return nil }
@@ -103,8 +106,9 @@ struct UsagePanelModel: Equatable {
         }
         // item 是每轮新建的 NSMenuItem，指针比较会导致永远不等；按展示与链接属性比较
         static func == (l: TiboRow, r: TiboRow) -> Bool {
-            l.text == r.text && l.confirmed == r.confirmed && l.unreadKey == r.unreadKey
+            l.text == r.text && l.kind == r.kind && l.unreadKey == r.unreadKey
                 && l.eventKey == r.eventKey && l.isCredit == r.isCredit && l.audience == r.audience
+                && l.pendingWindow == r.pendingWindow
                 && UsagePanelModel.sameMenuItem(l.item, r.item)
         }
     }

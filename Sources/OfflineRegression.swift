@@ -181,6 +181,7 @@ enum CodexOfflineRegression {
             try AccountUsageScannerRegression.run(root: root)
             try AccountUsageRegression.run()
             try NowledgeUsageRegression.run(in: root)
+            try CindyUsageRegression.run(in: root)
             try TiboAlertRegression.run()
             try ResetExpiryRegression.run()
             try expect(ResetExpiryHint(remaining: 0) == nil && ResetExpiryHint(remaining: 259_201) == nil &&
@@ -972,6 +973,11 @@ enum CodexOfflineRegression {
             try expect(overnightUsage.today(on: "2026-11-21").total == nil, "failed Mem read without cache appeared complete")
             overnightUsage.nowledgeSampleDay = "2026-11-21"
             try expect(overnightUsage.today(on: "2026-11-21").total == 50, "same-day cached Mem read should be retained")
+            overnightUsage.sourceStatus[CindyUsageReader.name] = .failed
+            overnightUsage.cindySampleDay = "2026-11-20"
+            try expect(overnightUsage.today(on: "2026-11-21").total == nil, "failed Cindy read used a previous-day sample")
+            overnightUsage.cindySampleDay = "2026-11-21"
+            try expect(overnightUsage.today(on: "2026-11-21").total == 50, "same-day cached Cindy read should be retained")
             overnightUsage.externalSampleDay = "2026-11-20"
             try expect(overnightUsage.today(on: "2026-11-21").total == nil, "stale external value leaked into today after failure")
 
@@ -1058,9 +1064,9 @@ enum CodexOfflineRegression {
                                   "from": "2026-09-28T03:00:00.000+08:00",
                                   "through": "2026-09-29T23:00:00.000+08:00"],
                      "posts": [], "url": "https://aihot.news/codex-reset"],
-                    // 第 4 条预告：超出 3 条上限，记录时间也最早，展示时必须被截断
+                    // 未提供窗口的旧预告按创建时间回到历史。
                     ["id": "t6", "type": "direct_reset", "status": "announced",
-                     "title": "超出上限的预告", "createdAt": "2026-09-19T00:00:00.000+08:00",
+                     "title": "更早的无窗口预告", "createdAt": "2026-09-19T00:00:00.000+08:00",
                      "posts": [], "url": "https://aihot.news/codex-reset"],
                     // presentation=likely_completed：窗口已过大概率已生效（AIHOT 页面按
                     // 「已生效」渲染），窗口再晚也不占预告行
@@ -1107,15 +1113,13 @@ enum CodexOfflineRegression {
             try expect(emptyTibo.events?.isEmpty == true && emptyTibo.error == nil,
                        "valid empty tibo event list was rejected")
 
-            // 展示行：预告行只显示「预估 <窗口>」，announced 按窗口开始时间倒序只取
-            // 最近 1 条（无预估回退标题，不带事件标题）；窗口未过不标「待确认」、已过
-            // 必须标；已确认取最近一条
+            // 同时进行的两个窗口只摘要较晚开始的一条。已过期预告与确认记录混排。
             guard let duringWindow = Fmt.isoFrac.date(from: "2026-09-29T12:00:00.000+08:00"),
                   let afterWindow = Fmt.isoFrac.date(from: "2026-10-01T12:00:00.000+08:00") else {
                 throw Failure(description: "tibo display fixture dates failed to parse")
             }
             let rowsDuring = TiboDisplay.rows(tiboEvents, now: duringWindow)
-            try expect(rowsDuring.count == 3
+            try expect(rowsDuring.count == 5 && rowsDuring[0].kind == .forecast
                        && rowsDuring[0].text == "预估 北京时间 9月29日 03:00–9月30日 03:00",
                        "latest-window announced tibo row did not render estimate-only text")
             try expect(!rowsDuring[0].text.contains("Tibo 预告将重置额度"),
@@ -1124,28 +1128,28 @@ enum CodexOfflineRegression {
                        "pending marker shown while estimate window still open")
             try expect(rowsDuring[1].confirmed && rowsDuring[1].text.contains("额度重置已完成")
                        && rowsDuring[2].confirmed && rowsDuring[2].text.contains("重置卡已发放")
-                       && rowsDuring.map(\.link) == [tiboEvents[0].link, tiboEvents[6].link, tiboEvents[1].link],
+                       && rowsDuring.prefix(3).map(\.link) == [tiboEvents[0].link, tiboEvents[6].link, tiboEvents[1].link],
                        "confirmed tibo history must keep both events and links, latest first")
-            try expect(!rowsDuring.contains { $0.text.contains("已过窗口的旧预告")
-                                               || $0.text.contains("10月1日") },
-                       "likely_completed announcement rendered as a pending row")
-            try expect(!rowsDuring.contains { $0.text.contains("9月28日")
-                                               || $0.text.contains("超出上限的预告")
-                                               || $0.text.contains("预告但未给窗口") },
-                       "non-latest announced rows were not dropped to a single row")
-            // 钉排序与回退：数组里 t5 在前也必须取窗口更晚的 t1；单独的无预估预告回退标题
+            try expect(rowsDuring.compactMap { $0.event?.id } == ["t1", "t8", "t2", "t4", "t6"]
+                       && rowsDuring.suffix(2).allSatisfy { $0.kind == .pending && !$0.confirmed },
+                       "expired undated windows, overlapping forecasts or future likely completion misclassified")
             let shuffledAnnounced = [tiboEvents[3], tiboEvents[0]]
             try expect(TiboDisplay.rows(shuffledAnnounced, now: duringWindow)[0].text
                            == "预估 北京时间 9月29日 03:00–9月30日 03:00",
                        "announced pick not by latest estimate window")
-            try expect(TiboDisplay.rows([tiboEvents[2]], now: duringWindow)[0].text == "预告但未给窗口",
+            let noWindow = tiboEvents[2]
+            guard let created = noWindow.occurredAt else { throw Failure(description: "missing announcement time") }
+            try expect(TiboDisplay.rows([noWindow], now: created + 86_399).first?.text == "预告但未给窗口"
+                       && TiboDisplay.rows([noWindow], now: created + 86_400).first?.kind == .pending,
                        "announced tibo row without estimate did not fall back to title")
             let rowsAfter = TiboDisplay.rows(tiboEvents, now: afterWindow)
-            try expect(rowsAfter[0].text.contains("窗口已过，待确认"),
-                       "expired tibo estimate window was not marked pending")
+            try expect(rowsAfter.compactMap { $0.event?.id } == ["t7", "t8", "t1", "t5", "t2", "t4", "t6"]
+                       && rowsAfter.filter { $0.kind == .pending }.count == 5
+                       && rowsAfter.allSatisfy { $0.confirmed || ($0.kind == .pending && $0.text.contains("待确认")) },
+                       "expired forecasts must join history by window start without acquiring confirmation")
             try expect(TiboDisplay.rows([], now: duringWindow).first?.text == "暂无重置动态",
                        "empty tibo events did not render the placeholder")
-            // 有事件但全部被过滤（仅剩窗口已过的 likely_completed 预告）→ 占位行不留空白卡
+            // 窗口仍在未来的推算完成记录不作为预告置顶，也不能当作已确认。
             let filteredOut = [TiboEvent(id: "t-only-expired", type: "direct_reset", status: "announced",
                 title: "重置卡已发放", estimateLabel: "北京时间 11月13日 07:00–10:00",
                 estimateFrom: Fmt.isoFrac.date(from: "2026-11-13T07:00:00.000+08:00"),

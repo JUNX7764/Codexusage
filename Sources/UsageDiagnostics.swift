@@ -28,7 +28,7 @@ func onceMode() {
     }
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
-        let result = ExternalTokenScanner.scan(nowledgeSource: .local)
+        let result = ExternalTokenScanner.scan(nowledgeSource: .local, cindySource: .local)
         results.withLock { $0.external = result }
         group.leave()
     }

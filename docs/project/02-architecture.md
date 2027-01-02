@@ -26,7 +26,7 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 | `ResetRedemptionStore` | 分账号保存待核对的用卡请求，使用原操作标识恢复 |
 | `AccountQuotaScheduler` / `AccountRequestFreshness` | 后台摘要并发限制、同账号请求合并及乱序响应过滤 |
 | `TokenScanner` | 增量读取 Codex JSONL / zstd 会话并统计模型用量 |
-| `ExternalTokenScanner` | 只读扫描 Proma、Claude Code、Hermes 和 Nowledge Mem，合计与工具明细共享文件归属 |
+| `ExternalTokenScanner` | 只读扫描 Proma、Claude Code、Hermes、Nowledge Mem 和 Cindy，合计、趋势和工具明细共享来源数据 |
 | `OfficialUsageReader` | 原生只读获取账号累计和日桶，并核对身份快照 |
 | `DailyUsageChart` / `UsageComparison` | 日图交互和受数据完整性约束的比较计算 |
 | `QuotaCycleReducer` / `QuotaCycleStore` / `QuotaCycleCoordinator` | 额度观测状态机、账户隔离存储与代际校验 |
@@ -82,7 +82,9 @@ CodexUsage 是 macOS 13+、universal 双架构（Apple Silicon + Intel）的原�
 
 ### 本地用量
 
-Codex / 外部工具会话与数据库 → 只读增量扫描 → 本地缓存 → 今日、近 7 日、近 30 日及模型汇总。
+Codex / 外部工具会话与数据库 → 只读扫描 → 本地缓存 → 今日、近 7 日、近 30 日及模型汇总。
+
+`CindyUsageReader` 每轮重读 Cindy 的本地用量日表，以新快照替换旧快照。外部扫描器将同一份按日、按模型的结果用于工具行与本机汇总。账号估算和请求级响应统计继续使用原有来源。
 
 原始会话来源保持只读。缓存和诊断状态仅写入 `~/Library/Application Support/CodexUsage`，不上传会话正文。
 

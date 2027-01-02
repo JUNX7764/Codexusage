@@ -482,13 +482,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if scope == .full {
             group.enter()
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                // Codex CLI 本机会话与外部用量（Proma、Claude Code、Hermes、Nowledge Mem）都是纯本地扫描，
+                // Codex CLI 本机会话与外部用量（Proma、Claude Code、Hermes、Nowledge Mem、Cindy）都是纯本地扫描，
                 // 串在同一 utility 块里，互不争抢也只进出一个 group 名额
                 let sampleTime = Date()
                 let zone = TimeZone.current
                 let day = LocalScanDay.key(sampleTime, timeZone: zone)
                 let r = TokenScanner.scan(now: sampleTime, timeZone: zone)
-                let e = ExternalTokenScanner.scan(now: sampleTime, nowledgeSource: .local, timeZone: zone)
+                let e = ExternalTokenScanner.scan(now: sampleTime, nowledgeSource: .local, cindySource: .local, timeZone: zone)
                 DispatchQueue.main.async { [weak self] in
                     defer { group.leave() }
                     if let self, self.refreshEpoch == epoch {
@@ -1174,6 +1174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.externalTools = result.tools
         usage.nowledgeUnreportedCalls = result.nowledgeUnreportedCalls
         usage.nowledgeSampleDay = result.nowledgeSampleDay
+        usage.cindySampleDay = result.cindySampleDay
         usage.extToday = result.today
         usage.ext7d = result.seven
         usage.ext30d = result.thirty
@@ -1205,9 +1206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.tiboCheckedAt = r.checkedAt
         tiboLastOK = r.lastOK
         usage.tiboError = r.error
+        let now = Date()
+        panelController.clearStaleTiboSnapshot(events: r.value ?? [], now: now)
         if r.error == nil, let events = r.value {
-            let now = Date()
-            panelController.clearStaleTiboSnapshot(events: events, now: now)
             panelController.tiboAlerts.ingest(events, now: now)
         } else {
             panelController.tiboAlerts.expire()
@@ -1612,13 +1613,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var tiboSection: UsagePanelModel.TiboSection?
         if let events = usage.tiboEvents {
-            let now = Date()
+            let now = quotaNow
             var display = TiboDisplay.rows(events, now: now)
             // 卡片只摘要一条预告，但每条未读预告都必须能定位到自己的原帖。
-            let mainKey = display.first(where: { !$0.confirmed })?.event?.alertKey
+            let mainKey = display.first(where: { $0.kind == .forecast })?.event?.alertKey
             for event in events where event.status == "announced" && event.alertKey != mainKey {
                 guard panelController.tiboAlerts.unread.contains(where: { $0.matches(event) }),
-                      let extra = TiboDisplay.rows([event], now: now).first, extra.event != nil else { continue }
+                      let extra = TiboDisplay.rows([event], now: now).first, extra.kind == .forecast else { continue }
                 display.append(extra)
             }
             let rows = display.map { row -> UsagePanelModel.TiboRow in
@@ -1632,9 +1633,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     link.identifier = key.map { NSUserInterfaceItemIdentifier($0) }
                     return link
                 }
-                return UsagePanelModel.TiboRow(text: row.text, confirmed: row.confirmed, item: item, unreadKey: key,
+                return UsagePanelModel.TiboRow(text: row.text, kind: row.kind, item: item, unreadKey: key,
                                                eventKey: row.event?.alertKey, isCredit: row.event?.type == "reset_credit",
-                                               audience: row.event?.audience)
+                                               audience: row.event?.audience,
+                                               pendingWindow: row.kind == .pending ? row.event?.estimateLabel : nil)
             }
             tiboSection = UsagePanelModel.TiboSection(rows: rows, notices: [])
         } else if let error = usage.tiboError {
@@ -1777,7 +1779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return self.accountWindowOwners.windows(for: owner, current: window, now: quotaNow)
             }
         let codexPeriods = [today.local, usage.tokens7d, usage.tokens30d]
-        let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name]
+        let sources = ["Proma", "Claude Code", "Hermes", NowledgeUsageReader.name, CindyUsageReader.name]
         let model = UsagePanelModel(
             updateItem: updateItem,
             title: TiboPreview.enabled ? "Codex 用量 · 模拟" : "Codex 用量", plan: (!visualPreview && authUsesAPIKey) ? "API Key" : (usage.planType ?? "Unknown"),
@@ -1786,7 +1788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quotaAccounts: overview,
             resetCards: resetSection,
             tibo: tiboSection,
-            tiboBanner: panelController.tiboAlerts.banner,
+            tiboBanner: panelController.tiboAlerts.banner.flatMap { $0.expires > quotaNow ? $0 : nil },
             codexTokens: codexSection, localTrend: trend,
             responseSection: responseSection,
             cacheSection: cacheSection,
@@ -1801,7 +1803,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 else if usage.tokensError != nil { rows.append(.init(name: "Codex", total: nil, input: nil, output: nil, status: .failed)) }
                 for name in sources {
                     let mem = name == NowledgeUsageReader.name
-                    let dayMatches = today.externalDayMatches && (!mem || usage.nowledgeSampleDay == usage.externalSampleDay)
+                    let dayMatches = today.externalDayMatches
+                        && (!mem || usage.nowledgeSampleDay == usage.externalSampleDay)
+                        && (name != CindyUsageReader.name || usage.cindySampleDay == usage.externalSampleDay)
                     if let values = usage.externalTools[name], values.count == 3, period != 0 || dayMatches {
                         let value = values[period]
                         let missing = mem && usage.nowledgeUnreportedCalls?.count == 3 ? usage.nowledgeUnreportedCalls?[period] : nil
@@ -2380,17 +2384,20 @@ extension AppDelegate {
         let external = [usage.extToday!, usage.ext7d!, usage.ext30d!]
         usage.localTrend = LocalUsageTrend.preview(now: now, local: [usage.tokensToday!, usage.tokens7d!, usage.tokens30d!],
                                                   external: external, partial: arguments.contains("--visual-preview-states"))
-        // 将现有模拟量按模型分给两个工具，保持各周期工具明细与合计完全一致。
-        for (tool, model) in [("Proma", "gpt-5.6-sol"), (NowledgeUsageReader.name, "gpt-5.5")] {
+        // 两个工具使用相同模型，工具明细和模型合计应始终对齐。
+        for (tool, model, share) in [("Proma", "gpt-5.6-sol", 0.25), (CindyUsageReader.name, "gpt-5.6-sol", 0.75),
+                                     (NowledgeUsageReader.name, "gpt-5.5", 1.0)] {
             usage.externalTools[tool] = external.map {
-                let value = $0.models[model]!
+                let sum = $0.models[model]!
+                let value = ModelTokenUsage(input: sum.input * share, output: sum.output * share, total: sum.total * share)
                 return ExternalTokenScanner.Stats(input: value.input, output: value.output, models: [model: value])
             }
         }
         usage.nowledgeSampleDay = usage.externalSampleDay
+        usage.cindySampleDay = usage.externalSampleDay
         usage.nowledgeUnreportedCalls = [1, 2, 3]
         usage.sourceStatus = ["Codex": .available, "Proma": .available, NowledgeUsageReader.name: .available,
-                              "Claude Code": .absent, "Hermes": .absent]
+                              CindyUsageReader.name: .available, "Claude Code": .absent, "Hermes": .absent]
         if arguments.contains("--visual-preview-pro") { usage.planType = "pro"; usage.fiveHour = nil; usage.fiveHourNotApplicable = true }
         if arguments.contains("--visual-preview-events") || arguments.contains("--visual-preview-hover-fixture"),
            let reset = usage.sevenDay?.reset?.timeIntervalSince1970 {

@@ -97,6 +97,15 @@ enum TiboAlertRegression {
         cards.estimateThrough = end + 86_400
         let pair = multiple.ingest([preview, cards], now: now, oneHour: true)
         try expect(Set(pair.map(\.key)) == [preview.alertKey, cards.alertKey], "independent forecasts")
+        let windows = [cards, preview]
+        for sample in [now, start, end - 1] {
+            let rows = TiboDisplay.rows(windows, now: sample)
+            try expect(rows.count == 1 && rows.first?.kind == .forecast && rows.first?.event?.id == preview.id,
+                       "most imminent or already running window must precede a later forecast")
+        }
+        let atEnd = TiboDisplay.rows(windows, now: end)
+        try expect(atEnd.map(\.kind) == [.forecast, .pending] && atEnd.last?.event?.id == preview.id,
+                   "at the exact deadline the previous forecast must return to history")
         let change = multiple.ingest([cards, revised], now: now + 300, oneHour: true)
         try expect(change.count == 1 && change[0].matches(revised) && multiple.unread.count == 2 &&
             multiple.unread.contains { $0.matches(cards) }, "a revision must leave other forecasts intact")
@@ -142,6 +151,15 @@ enum TiboAlertRegression {
             receipt.audience == "部分账号" && receipt.link.hasSuffix("/review") && !receipt.resolves(forecast) &&
             source.evidence == .sourcePost && !source.confirmedByTibo && source.link.hasSuffix("/confirmation") &&
             source.resolves(forecast), "confirmation must link by announcement post, never just by time")
+        let unresolved = TiboDisplay.rows([receipt, forecast], now: end)
+        try expect(unresolved.map(\.kind) == [.confirmed, .pending] && unresolved.last?.link == forecast.link,
+                   "unrelated same-day receipt must preserve the pending event and its original link")
+        try expect(TiboDisplay.rows([forecast, source], now: end).map(\.kind) == [.confirmed],
+                   "matched post must replace the pending history row")
+        var otherType = source
+        otherType.type = "reset_credit"
+        try expect(TiboDisplay.rows([otherType, forecast], now: end).map(\.kind) == [.confirmed, .pending],
+                   "a different kind of confirmation cannot consume this forecast")
         let store = MemoryDefaults(suiteName: "TiboEvidence.\(UUID().uuidString)")!
         let mixed = TiboAlertCenter(defaults: store)
         mixed.ingest([forecast], now: now)
@@ -184,6 +202,8 @@ enum TiboAlertRegression {
         let done = alternate.ingest([same], now: now + 300, oneHour: false)
         try expect(done.count == 1 && done[0].confirmed && alternate.unread == done,
                    "same ID announcement-to-confirmation change")
+        try expect(TiboDisplay.rows([preview, same], now: end).map(\.kind) == [.confirmed],
+                   "same event confirmed later must not appear in history twice")
 
         try expect(snapshot.isSuperseded(by: [same], now: now + 300),
                    "viewed forecast should not survive same-ID confirmation")
@@ -217,6 +237,44 @@ enum TiboAlertRegression {
         backfill.occurredAt = now - 90_000
         try expect(missing.ingest([likely, backfill], now: now + 1200, oneHour: true).isEmpty,
                    "no alert for guessed completion or backfill")
+        try checkHistoryOrder()
+    }
+
+    private static func checkHistoryOrder() throws {
+        // 12 月 26 日预告的进展仍是 in_progress，但已过窗。核实日期与收录日期可能跨年。
+        let feed: [[String: Any]] = [
+            ["id": "dec26", "type": "direct_reset", "status": "announced", "title": "上次进展",
+             "presentation": ["status": "in_progress", "expired": true],
+             "estimate": ["from": "2026-12-25T19:39:35.000Z", "through": "2026-12-25T21:00:00.000Z"],
+             "url": "https://example.invalid/dec26"],
+            ["id": "dec25", "type": "direct_reset", "status": "confirmed", "title": "部分账号到账",
+             "occurredOn": "2026-12-25", "createdAt": "2027-01-02T01:00:00.000+08:00"],
+            ["id": "jan1", "type": "direct_reset", "status": "confirmed", "title": "额度重置已完成",
+             "confirmedAt": "2027-01-01T09:10:43.000+08:00"],
+            ["id": "dec27", "type": "direct_reset", "status": "confirmed", "title": "额度重置已完成",
+             "confirmedAt": "2026-12-27T09:21:52.000+08:00"]
+        ]
+        guard let events = Fetcher.parseTiboResets(["events": feed]).events, events.count == feed.count,
+              let windowStart = events[0].estimateFrom,
+              let now = Fmt.iso("2027-01-02T19:00:00.000+08:00") else {
+            throw Failure(description: "Tibo history fixture parse")
+        }
+        let rows = TiboDisplay.rows(events, now: now)
+        guard rows.map(\.kind) == [.confirmed, .confirmed, .pending, .confirmed],
+              rows.compactMap({ $0.event?.id }) == ["jan1", "dec27", "dec26", "dec25"],
+              rows[2].text.contains("12-26"), rows[2].text.contains("待确认"),
+              !rows[2].confirmed, rows[2].link.hasSuffix("/dec26") else {
+            throw Failure(description: "Tibo mixed history must use Beijing event dates across the year boundary")
+        }
+        // 单独验证上游过期标志与本机时钟，任一方明确过期均不能置顶。
+        let within = windowStart + 1
+        var plain = feed[0]
+        plain["presentation"] = ["status": "expired_unconfirmed"]
+        guard TiboDisplay.rows([events[0]], now: within).first?.kind == .pending,
+              let marked = Fetcher.parseTiboResets(["events": [plain]]).events,
+              TiboDisplay.rows(marked, now: within).first?.kind == .pending else {
+            throw Failure(description: "Tibo upstream expired forecast must never appear as current")
+        }
     }
 }
 

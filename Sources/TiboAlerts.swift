@@ -102,7 +102,7 @@ extension TiboEvent {
     }
 
     var canNotifyForecast: Bool {
-        status == "announced" && (presentationStatus == nil || presentationStatus == "announced")
+        status == "announced" && !presentationExpired && (presentationStatus == nil || presentationStatus == "announced")
     }
 
     func resolves(_ forecast: TiboEvent) -> Bool {
@@ -116,7 +116,7 @@ extension TiboEvent {
         return announcementPostID != nil && self.announcementPostID == announcementPostID
     }
 
-    fileprivate var forecastEnd: Date? {
+    var forecastEnd: Date? {
         estimateThrough ?? estimateFrom ?? occurredAt.map { $0 + 86_400 }
     }
 

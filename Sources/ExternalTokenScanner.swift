@@ -17,6 +17,7 @@ import Darwin
 //      累计行，只读查询后与持久化快照做差，delta 按行 last_seen 归日；首次运行把
 //      存量累计值归入各自 last_seen 当天（自动回填近 30 天窗口）。
 //   3) Nowledge Mem：只读独立模型计量账本，按调用发生时的模型及来源识别，避免重复扫 Codex 会话。
+//   4) Cindy：只读 Codex 引擎的本地日表，整份替换。导入的历史会话和归档均不再扫描。
 // 增量策略与 TokenScanner 同思路：offset 记已消费字节、未变化文件只 stat、追加只读
 // 新增字节、只消费到最后一个完整换行；31 天外日聚合清理；~/.proma、~/.claude、
 // ~/.hermes 全程只读，绝不写入。
@@ -41,6 +42,7 @@ enum ExternalTokenScanner {
         /// 无法将这些调用归属到具体模型，因此只显示缺数提示。
         var nowledgeUnreportedCalls: [Int64]?
         var nowledgeSampleDay: String?
+        var cindySampleDay: String?
         var dailyTotals: [String: Double] = [:]
 
         func hasSample(on day: String) -> Bool {
@@ -76,6 +78,7 @@ enum ExternalTokenScanner {
         var knownRoots: [String: Date]?
         var knownHermes: Date?
         var nowledge: NowledgeUsageReader.State?
+        var cindy: CindyUsageReader.State?
     }
 
     static let fileRoots = [
@@ -139,7 +142,7 @@ enum ExternalTokenScanner {
     }
 
     /// 全量刷新入口（GUI 每 5 分钟与 token 统计同周期调用；--once 单次）。
-    /// Nowledge Mem 来源由生产入口显式提供，--self-test 用临时目录做封闭回归。
+    /// 独立账本由生产入口显式提供，--self-test 用临时目录做封闭回归。
     static func scan(roots: [String] = fileRoots,
                      hermesDB: String? = hermesDBPath,
                      statePath: String = defaultStatePath,
@@ -147,17 +150,19 @@ enum ExternalTokenScanner {
                      hermesFailAfterRows: Int? = nil,
                      legacyStatePath: String? = nil,
                      nowledgeSource: NowledgeUsageReader.Source? = nil,
+                     cindySource: CindyUsageReader.Source? = nil,
                      timeZone: TimeZone = .current) -> Result {
         stateCache.withLock { cached in
             scanLocked(roots: roots, hermesDB: hermesDB, statePath: statePath, now: now,
                        hermesFailAfterRows: hermesFailAfterRows, legacyStatePath: legacyStatePath,
-                       nowledgeSource: nowledgeSource, timeZone: timeZone, stateCache: &cached)
+                       nowledgeSource: nowledgeSource, cindySource: cindySource, timeZone: timeZone, stateCache: &cached)
         }
     }
 
     private static func scanLocked(roots: [String], hermesDB: String?, statePath: String, now: Date,
                                    hermesFailAfterRows: Int?, legacyStatePath: String?,
-                                   nowledgeSource: NowledgeUsageReader.Source?, timeZone: TimeZone,
+                                   nowledgeSource: NowledgeUsageReader.Source?, cindySource: CindyUsageReader.Source?,
+                                   timeZone: TimeZone,
                                    stateCache: inout [String: CachedState]) -> Result {
         var pathCache: [String: String] = [:]
         let legacyPath = legacyStatePath ?? (statePath == defaultStatePath ? statePath.replacingOccurrences(of: "-v6.json", with: "-v5.json") : nil)
@@ -246,6 +251,12 @@ enum ExternalTokenScanner {
                                                                 now: now, calendar: calendar)
             if nowledgeStatus != .failed || nowledge != nil { st.nowledge = nowledge }
         }
+        var cindyStatus: UsageSourceStatus = .absent
+        var cindy: CindyUsageReader.State?
+        if let cindySource {
+            (cindy, cindyStatus) = CindyUsageReader.scan(cindySource, previous: st.cindy, now: now, calendar: calendar)
+            if cindyStatus != .failed || cindy != nil { st.cindy = cindy }
+        }
         // 同一份文件集合同时供总量与工具明细使用。目录改指新位置后，旧目标的
         // 缓存不得再计入。暂不可读的目录仍沿用其已确认快照。
         let sourceNames = ["Proma", "Proma", "Claude Code"]
@@ -259,7 +270,7 @@ enum ExternalTokenScanner {
             let name = owner < sourceNames.count ? sourceNames[owner] : "Other"
             parts[name, default: State()].files[path] = state
         }
-        var r = buckets(st, now: now, formatter: df, nowledge: nowledge)
+        var r = buckets(st, now: now, formatter: df, nowledge: nowledge, cindy: cindy)
         for (name, part) in parts {
             let values = buckets(part, now: now, formatter: df)
             r.tools[name] = [values.today, values.seven, values.thirty]
@@ -316,12 +327,18 @@ enum ExternalTokenScanner {
             r.tools[NowledgeUsageReader.name] = [values.today, values.seven, values.thirty]
             r.nowledgeSampleDay = nowledge.sampleDay
         }
+        if cindySource != nil { r.sourceStatus[CindyUsageReader.name] = cindyStatus }
+        if let cindy {
+            let values = buckets(State(), now: now, formatter: df, cindy: cindy)
+            r.tools[CindyUsageReader.name] = [values.today, values.seven, values.thirty]
+            r.cindySampleDay = cindy.sampleDay
+        }
         let failed = r.sourceStatus.values.contains(.failed)
         if failed {
             // 同一来源可挂多个 root（Proma 两条目录）：名字级状态任一失败即 degraded；
             // 但只要有可读 root（数据已在 r.buckets）或 Hermes 可读就不算「均不可读」，
             // 名字级 contains(.available) 会被同名后写 root 覆盖，不能作为部分可读依据
-            r.isPartial = anyRootReadable || hermesOK == true || nowledgeStatus == .available
+            r.isPartial = anyRootReadable || hermesOK == true || nowledgeStatus == .available || cindyStatus == .available
             r.error = r.isPartial ? "部分外部来源不可读" : "外部用量来源均不可读"
         }
         if st != original || !stateExists || usedLegacy || primaryCorrupt {
@@ -714,7 +731,7 @@ enum ExternalTokenScanner {
 
     /// 按日聚合 → 今日/近7天/近30天（含今天共 7/30 个日历日，与 TokenScanner 一致）
     private static func buckets(_ st: State, now: Date, formatter df: DateFormatter,
-                                nowledge: NowledgeUsageReader.State? = nil) -> Result {
+                                nowledge: NowledgeUsageReader.State? = nil, cindy: CindyUsageReader.State? = nil) -> Result {
         let todayKey = df.string(from: now)
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = df.timeZone
@@ -741,13 +758,17 @@ enum ExternalTokenScanner {
         if let hermes = st.hermes {
             mergeDays(hermes.days, models: hermes.daysByModel)
         }
-        if let nowledge {
-            for (day, values) in nowledge.days {
-                mergeModels(values.models, on: day)
-                for model in values.models.values where model.count == 2 {
-                    add(model, to: &allDays[day, default: [0, 0]])
-                }
+        func mergeLedger(_ models: [String: [Double]], on day: String) {
+            mergeModels(models, on: day)
+            for model in models.values where model.count == 2 {
+                add(model, to: &allDays[day, default: [0, 0]])
             }
+        }
+        if let nowledge {
+            for (day, values) in nowledge.days { mergeLedger(values.models, on: day) }
+        }
+        if let cindy {
+            for (day, models) in cindy.days { mergeLedger(models, on: day) }
         }
         var r = Result()
         for (day, v) in allDays where v.count >= 2 && day >= d30Key && day <= todayKey {

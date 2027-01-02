@@ -95,6 +95,7 @@ extension UsageData {
         let externalReady = externalMatches && external != nil
             && !sourceStatus.values.contains(.pending)
             && (sourceStatus[NowledgeUsageReader.name] != .failed || nowledgeSampleDay == day)
+            && (sourceStatus[CindyUsageReader.name] != .failed || cindySampleDay == day)
         return TodayUsage(local: local, external: external, externalDayMatches: externalMatches,
                           complete: localReady && externalReady)
     }

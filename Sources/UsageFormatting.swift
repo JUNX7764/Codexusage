@@ -143,40 +143,61 @@ enum Fmt {
 // MARK: - Tibo 重置动态菜单区块（AIHOT codex-resets）
 
 enum TiboDisplay {
-    /// 只摘要最近一个预告。确认可能沿用事件 ID，也可能带着同一个预告帖另发。
-    /// 过窗、推算和到账回执均不代表当前账号已恢复额度。
-    typealias Row = (text: String, link: String, confirmed: Bool, event: TiboEvent?)
+    enum Kind {
+        case forecast, pending, confirmed, placeholder
+        var isHistory: Bool { self == .pending || self == .confirmed }
+    }
+
+    struct Row {
+        let text: String
+        let kind: Kind
+        var event: TiboEvent? = nil
+        var link: String { event?.link ?? "" }
+        var confirmed: Bool { kind == .confirmed }
+    }
+
     static func rows(_ events: [TiboEvent], now: Date) -> [Row] {
-        guard !events.isEmpty else { return [("暂无重置动态", "", false, nil)] }
-        var out: [Row] = []
+        guard !events.isEmpty else { return [Row(text: "暂无重置动态", kind: .placeholder)] }
         let confirmed = events.filter { $0.status == "confirmed" && ($0.occurredAt ?? now) <= now }
-        for e in events.filter({ e in
-            e.status == "announced" && e.presentationStatus != "likely_completed" &&
-            !confirmed.contains { $0.resolves(e) }
-        })
-            .sorted(by: windowDesc).prefix(1) {
-            var s = e.estimateLabel.map { "预估 \($0)" } ?? e.title
-            if e.presentationStatus == "expired_unconfirmed" || (e.estimateThrough.map { $0 < now } ?? false) {
-                s += "（窗口已过，待确认）"
+        let beijing = TimeZone(identifier: "Asia/Shanghai")!
+        var history: [(day: String, time: Date, row: Row)] = []
+        func appendHistory(_ event: TiboEvent, kind: Kind, at date: Date?, title: String) {
+            // 部分到账可能只给 occurredOn，不能按收录日期排在其他重置前面。
+            let dateKey = date.map { LocalScanDay.key($0, timeZone: beijing) }
+            let day = (kind == .confirmed ? event.occurredOn : nil) ?? dateKey ?? ""
+            let text = day.isEmpty ? title : "\(day.suffix(5)) \(title)"
+            let time = dateKey == day ? date ?? .distantPast : .distantPast
+            history.append((day, time, Row(text: text, kind: kind, event: event)))
+        }
+        for event in confirmed {
+            appendHistory(event, kind: .confirmed, at: event.occurredAt, title: event.title)
+        }
+        var active: TiboEvent?
+        var upcoming: TiboEvent?
+        for event in events where event.status == "announced" {
+            // 同一事件或同一预告帖有确认时只保留确认。相邻日期或窗口重叠均不能证明到账。
+            guard !confirmed.contains(where: { $0.resolves(event) }) else { continue }
+            let start = event.estimateFrom ?? event.occurredAt
+            if event.presentationExpired || event.presentationStatus == "expired_unconfirmed"
+                || event.forecastEnd.map({ $0 <= now }) == true {
+                let title = event.type == "reset_credit" ? "重置卡发放待确认" : "额度重置待确认"
+                appendHistory(event, kind: .pending, at: event.estimateFrom ?? event.estimateThrough ?? event.occurredAt, title: title)
+                continue
             }
-            out.append((text: s, link: e.link, confirmed: false, event: e))
+            guard event.presentationStatus != "likely_completed", let end = event.forecastEnd,
+                  event.estimateFrom.map({ $0 < end || event.estimateThrough == nil }) ?? true else { continue }
+            if let start, start > now {
+                if start < (upcoming?.estimateFrom ?? upcoming?.occurredAt ?? .distantFuture) { upcoming = event }
+            } else if active == nil || (start ?? .distantPast) > (active?.estimateFrom ?? active?.occurredAt ?? .distantPast) {
+                active = event
+            }
         }
-        for event in confirmed.sorted(by: timeDesc) {
-            let day = event.occurrenceDay ?? event.occurredAt.map { Fmt.day($0) } ?? ""
-            out.append((text: (day.isEmpty ? "" : day + " ") + event.title, link: event.link, confirmed: true, event: event))
+        history.sort { $0.day == $1.day ? $0.time > $1.time : $0.day > $1.day }
+        var out = history.map(\.row)
+        if let event = active ?? upcoming {
+            let text = event.estimateLabel.map { "预估 \($0)" } ?? event.title
+            out.insert(Row(text: text, kind: .forecast, event: event), at: 0)
         }
-        // 有事件但不满足任何展示条件（如仅剩窗口已过的 likely_completed 预告）→ 占位行，
-        // 不能让卡片只剩标题的空白（与 AIHOT 页「当前没有等待生效的重置」同语义）
-        if out.isEmpty { return [("暂无等待生效的重置", "", false, nil)] }
-        return out
-    }
-
-    /// announced 排序键：预估窗口开始时间（缺窗口回退 occurredAt）
-    private static func windowDesc(_ a: TiboEvent, _ b: TiboEvent) -> Bool {
-        (a.estimateFrom ?? a.occurredAt ?? .distantPast) > (b.estimateFrom ?? b.occurredAt ?? .distantPast)
-    }
-
-    private static func timeDesc(_ a: TiboEvent, _ b: TiboEvent) -> Bool {
-        (a.occurredAt ?? .distantPast) > (b.occurredAt ?? .distantPast)
+        return out.isEmpty ? [Row(text: "暂无等待生效的重置", kind: .placeholder)] : out
     }
 }
